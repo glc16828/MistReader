@@ -1,4 +1,4 @@
-# 雾漫 · MistReader 2.0
+# 雾漫 · MistReader 3.0
 
 [![Android](https://github.com/glc16828/MistReader/actions/workflows/android.yml/badge.svg)](https://github.com/glc16828/MistReader/actions/workflows/android.yml)
 
@@ -7,38 +7,43 @@ Android 8.0 及以上的漫画阅读器。支持本地导入、自定义图源�
 ## 开始使用
 
 - **本地导入**　点首页加号选择 CBZ、ZIP 或多张图片。应用会把图片复制到私有目录，按文件名自然排序。移出书架会删除应用内的本地副本。
-- **在线搜索**　在图源页粘贴链接或选择 JSON 文件。新图源默认关闭，点启用后即可搜索。最多同时启用六个来源。点图源右侧的更多按钮可测试搜索或移除单条规则。
+- **在线搜索**　点首页右上角的图层图标，粘贴链接或选择 JSON 文件。新图源默认关闭，可单独启用或批量启用筛选结果。启用数量不限，最多并发八个搜索任务。点图源右侧的更多按钮可测试搜索或移除单条规则。
 - **离线阅读**　在作品详情中点「离线阅读」，勾选有权保存的章节。书架右上角可打开下载管理。整章下载完成后，移除图源也能在下载管理中阅读。下载时请保持应用开启，中断的章节需重新下载。
 - **书架**　作品详情右上角可收藏。书架支持搜索、按标题或阅读顺序排列，以及在读、未读、本地和书签筛选。历史页可以删除单条记录。
 - **阅读器**　点画面中央隐藏工具栏，点页码跳转。可设置条漫、左右方向翻页、画面亮度、音量键翻页及隐藏工具栏时的页码。书签记录具体章节和页数。
-- **偏好设置**　首页右上角可开关沉浸阅读、屏幕常亮、触感反馈、玻璃折射和减少动态效果。Android 13 及以上在支持的设备上使用原生着色器处理导航高光边缘，其他设备使用半透明高光。
+- **偏好设置**　从底栏「设置」可开关沉浸阅读、屏幕常亮、触感反馈、玻璃折射和减少动态效果。Android 13 及以上在支持的设备上使用原生着色器处理导航高光边缘，其他设备使用半透明高光。
+
+## 3.0 更新
+
+- 全部应用页面使用 Kotlin 与 Jetpack Compose，首页、书架、历史、设置和独立搜索按钮共用悬浮导航。首页两秒内连续返回两次回到桌面。
+- 阅读时默认隐藏系统栏。顶部显示书名和书签，底部分开放置页码进度和翻页操作。Android 12 及以上支持背景模糊，Android 13 及以上支持边缘着色器。实际效果随设备和系统设置而异。
+- 阅读亮度默认根据环境光自动调节，可改用系统亮度或手动模式。只调整当前窗口，退出阅读后恢复系统设置。
+- 增加条漫自动滚动、可选页间距、章节定位、翻页衔接、已下载筛选和图片缓存清理。清理缓存不删除离线章节。
 
 ## 数据与隐私
 
 无内置图源和预填地址。请只导入可信配置。使用在线功能后，设备直接请求对应站点，对方可以接收 IP、搜索词和图片请求。支持明文 HTTP，建议优先使用 HTTPS。规则解析器不会执行图源附带的脚本。详见[图源格式](docs/sources.md)。
 
-2.0 使用独立应用 ID `cn.mist.reader.next`，可与 1.x 并存。两个版本的书架、图源、历史和下载互相独立。清除应用数据或卸载会删除该版本的本机数据。
+3.0 沿用 2.0 的应用 ID `cn.mist.reader.next`，可与 1.x 并存。同签名覆盖升级会尝试从旧版本地存储读取书架、历史、图源、书签与下载。首次启动请等待迁移完成，保留自己的原始文件。清除应用数据或卸载会删除该版本的本机数据。
 
 ## 构建与测试
 
-使用 JDK 17、Android SDK 34 和项目内的 Gradle 8.4 Wrapper。
+使用 JDK 17、Android SDK 35 和项目内的 Gradle 8.4 Wrapper。
 
 ```sh
-./gradlew :app:assembleDebug :app:assembleRelease
-python -m pip install playwright==1.51.0
-python -m playwright install chromium
 python tests/smoke.py
+./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
 ```
 
-Windows 使用 gradlew.bat。已有 Chrome 时可设置 CHROME_BIN 指向浏览器程序，跳过 Chromium 下载。测试使用本地模拟数据，覆盖启动、导航、书架、书签、阅读进度、搜索、下载及移除来源后的离线阅读。
+Windows 使用 gradlew.bat。项目检查、JUnit 规则测试和 Robolectric 界面测试均使用本地模拟数据。真机验证建议覆盖光线传感器、刘海屏、音量键、长条图片、旧版迁移和低端设备动画。
 
 GitHub Actions 生成 MistReader-debug 和 MistReader-release-unsigned。后者需要开发者自行签名。项目不包含签名密钥。自动构建的调试包与维护者签名的安装包不能相互覆盖。
 
 ## 维护
 
-- SettingsActivity.kt 使用 Jetpack Compose，Main.java 负责 Android 系统桥接、文件、网络与着色器。
-- assets 目录的 ui.js 管理页面和导航，library.js 管理书架与来源，reader.js 处理阅读设置与书签，offline.js 处理下载，rules.js 解析规则。
-- glass.js 和 motion.js 负责交互动画，lens.agsl 负责导航边缘折射。提交前请阅读 [AGENTS.md](AGENTS.md)。
+- Main.kt、Screens.kt 和 Reader.kt 负责窗口、页面和阅读视图。Glass.kt 负责背景采样、边缘折射和动画。
+- Core.kt 负责规则和网络，Library.kt 保存书架、章节和离线文件。Migration.kt 只在检测到旧数据时用不显示的 WebView 读取旧版本机数据库。该组件禁止联网，不加载网站，不执行图源脚本。
+- 贡献前请阅读 [AGENTS.md](AGENTS.md)。
 
 ## 许可与致谢
 
