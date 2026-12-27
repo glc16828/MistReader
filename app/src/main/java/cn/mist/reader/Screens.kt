@@ -1,3 +1,5 @@
+@file:OptIn(coil.annotation.ExperimentalCoilApi::class)
+
 package cn.mist.reader
 
 import androidx.activity.compose.*

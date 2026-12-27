@@ -23,8 +23,8 @@ class Main : ComponentActivity() {
     val keys = MutableSharedFlow<Int>(extraBufferCapacity = 5)
     lateinit var images: ImageLoader
 
-    override fun onCreate(state: Bundle?) {
-        super.onCreate(state)
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         images =
             ImageLoader.Builder(this)

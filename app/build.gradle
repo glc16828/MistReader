@@ -42,3 +42,9 @@ dependencies {
     testImplementation 'androidx.compose.ui:ui-test-junit4'
     debugImplementation 'androidx.compose.ui:ui-test-manifest'
 }
+
+tasks.withType(Test).configureEach {
+    systemProperty 'robolectric.dependency.repo.url', 'https://maven-central.storage-download.googleapis.com/maven2/'
+    maxHeapSize = '2g'
+    testLogging { events 'passed', 'failed'; exceptionFormat 'full' }
+}
