@@ -53,7 +53,10 @@ class ImportDeviceTest {
             }
             await(activity) { !it.importing && !it.sourcesSaving && it.providers.any { p -> p.name == name } }
             activity.onActivity { host ->
-                assertTrue(host.lib.providers.first { it.name == name }.usable)
+                val imported=host.lib.providers.first { it.name == name }
+                assertTrue(imported.usable)
+                assertFalse(host.lib.testingSources)
+                assertFalse(host.lib.sourceInfo.containsKey(imported.id))
                 assertTrue(host.lib.providerFile.baseFile.isFile)
                 assertTrue(host.lib.providerFile.readFully().isNotEmpty())
             }
@@ -91,6 +94,10 @@ class ImportDeviceTest {
             await(activity) { !it.importing && it.previewSources.size == 848 }
             activity.onActivity { it.lib.confirmSourceImport() }
             await(activity) { !it.importing && !it.sourcesSaving && it.providers.count { p -> p.name.startsWith(prefix) } == 848 }
+            activity.onActivity { host ->
+                assertFalse(host.lib.testingSources)
+                assertTrue(host.lib.providers.filter { it.name.startsWith(prefix) }.none{it.id in host.lib.sourceInfo})
+            }
             androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().waitForIdleSync()
             activity.recreate()
             await(activity) { it.ready && it.providers.count { p -> p.name.startsWith(prefix) } == 848 }

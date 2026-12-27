@@ -35,18 +35,18 @@ class Appearance(context:Context) {
     // 0 = optical + blur, 1 = blur only, 2 = static tint.
     var quality by mutableIntStateOf(prefs.getInt("appearance_quality",0).coerceIn(0,2))
         private set
-    var palette by mutableIntStateOf(prefs.getInt("appearance_palette",0).coerceIn(0,6))
+    var palette by mutableIntStateOf(prefs.getInt("appearance_palette",0).coerceIn(0,7))
         private set
     var compactDock by mutableStateOf(prefs.getBoolean("appearance_compact",true))
         private set
     fun selectTheme(v:Int) { theme=v.coerceIn(0,2);prefs.edit().putInt("appearance_theme",theme).apply() }
     fun selectQuality(v:Int) {quality=v.coerceIn(0,2);prefs.edit().putInt("appearance_quality",quality).apply()}
-    fun selectPalette(v:Int) {palette=v.coerceIn(0,6);prefs.edit().putInt("appearance_palette",palette).apply()}
+    fun selectPalette(v:Int) {palette=v.coerceIn(0,7);prefs.edit().putInt("appearance_palette",palette).apply()}
     fun selectCompact(v:Boolean){compactDock=v;prefs.edit().putBoolean("appearance_compact",v).apply()}
     fun reload(){
         theme=prefs.getInt("appearance_theme",0).coerceIn(0,2)
         quality=prefs.getInt("appearance_quality",0).coerceIn(0,2)
-        palette=prefs.getInt("appearance_palette",0).coerceIn(0,6)
+        palette=prefs.getInt("appearance_palette",0).coerceIn(0,7)
         compactDock=prefs.getBoolean("appearance_compact",true)
     }
     fun primary(dark:Boolean):Color = when(palette){
@@ -56,6 +56,8 @@ class Appearance(context:Context) {
         4 -> if(dark) Color(0xffffce9a) else Color(0xff925621)
         5 -> if(dark) Color(0xff91d1d6) else Color(0xff216f77)
         6 -> if(dark) Color(0xfff1b4cf) else Color(0xff9b476b)
+        // Black accent is independent of the light/dark background mode.
+        7 -> if(dark) Color(0xffe4e4e4) else Color(0xff242424)
         else -> if(dark) Color(0xffffa6a3) else Color(0xffa33b4d)
     }
 }
@@ -121,6 +123,10 @@ class Main : ComponentActivity() {
                         background = darkBase,
                         surface = if(pure) Color(0xff131313) else Color(0xff212121),
                         surfaceVariant = Color(0xff303030),
+                        surfaceContainerLowest=if(pure)Color.Black else Color(0xff151515),
+                        surfaceContainerLow=Color(0xff1c1c1c), surfaceContainer=Color(0xff222222),
+                        surfaceContainerHigh=Color(0xff2b2b2b), surfaceContainerHighest=Color(0xff343434),
+                        surfaceTint=Color.Transparent,
                         onSurface = Color(0xfff0f0f0),
                         onBackground = Color(0xfff0f0f0),
                         onSurfaceVariant = Color(0xffbdbdbd),
@@ -136,6 +142,9 @@ class Main : ComponentActivity() {
                         background = softWhite,
                         surface = Color.White,
                         surfaceVariant = Color(0xffeeeeef),
+                        surfaceContainerLowest=Color.White, surfaceContainerLow=Color(0xfff9f9f9),
+                        surfaceContainer=Color(0xfff5f5f5), surfaceContainerHigh=Color(0xffefefef),
+                        surfaceContainerHighest=Color(0xffe8e8e8), surfaceTint=Color.Transparent,
                         onSurface = Color(0xff212121),
                         onBackground=Color(0xff212121),
                         onSurfaceVariant = Color(0xff646464),

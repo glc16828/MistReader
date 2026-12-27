@@ -65,13 +65,21 @@ class Library(val host: Main, val scope: CoroutineScope) {
     val providerFile = AtomicFile(File(files, "providers.json"))
     val writes = Dispatchers.IO.limitedParallelism(1)
     private val sourceLock = Mutex()
+    private val recommendationPrefs = host.getSharedPreferences("recommendation_cache", Context.MODE_PRIVATE)
     private val discovery = DiscoveryController(scope, fetch = { task ->
         // Only actual enabled sources; search-only fallback is explicitly labelled in the UI.
         network {
             if(task.rule!=null) Network.discover(task.provider,task.rule)
-            else Network.search(task.provider,"漫画",1).take(24)
+            else Network.search(task.provider,"漫画",1).take(HOME_BOOK_LIMIT)
         }
-    })
+    }, readCache={ recommendationPrefs.getString("good_rows","[]") ?: "[]" },
+        writeCache={ value -> recommendationPrefs.edit().putString("good_rows",value).apply() },
+        healthPriority={ id -> when(sourceInfo[id]?.status) {
+            "正常" -> 10
+            "失败" -> -10
+            "待检查" -> -2
+            else -> 0
+        } })
     val discoverySections:List<DiscoverySection> get()=discovery.sections
     val discoveryLoading:Boolean get()=discovery.loading
     val discoveryCapableSources:Int get()=discovery.capableSources
@@ -80,8 +88,11 @@ class Library(val host: Main, val scope: CoroutineScope) {
     fun refreshDiscovery()=discovery.refresh()
     fun loadMoreDiscovery()=discovery.loadMore()
     private fun onDiscoverySourcesChanged() {
-        if(ready) discovery.sourcesChanged(providers.filter { it.active &&
-            sourceReasons.containsKey(it.id) && sourceReasons[it.id]==null })
+        if(ready) {
+            discovery.setHomeVisible(screen==Screen.Home)
+            discovery.sourcesChanged(providers.filter { it.active &&
+                sourceReasons.containsKey(it.id) && sourceReasons[it.id]==null })
+        }
     }
     private val chapterFingerprints=LinkedHashMap<String,Pair<Map<String,String>,String>>()
     private var sourceTestJob: Job? = null
@@ -95,8 +106,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
     var sourceReasons by mutableStateOf<Map<String, String?>>(emptyMap())
         private set
     val failedSourceIds: Set<String>
-        get() = (sourceReasons.filterValues { it != null }.keys +
-            sourceInfo.filterValues { it.status == "失败" || it.status == "不兼容" }.keys)
+        get() = sourceInfo.filterValues { it.status == "失败" }.keys
             .intersect(providers.map { it.id }.toSet())
     var sourceTestDone by mutableIntStateOf(0)
         private set
@@ -198,9 +208,12 @@ class Library(val host: Main, val scope: CoroutineScope) {
     var pages by mutableStateOf<List<String>>(emptyList())
     var pos by mutableIntStateOf(0)
     var requestId by mutableIntStateOf(0)
+    var readerRefreshRequestId by mutableIntStateOf(-1)
+        private set
     var busy by mutableStateOf(false)
     var error by mutableStateOf("")
     var loading: Job? = null
+    private var loadingGeneration=0
     var transfer: Job? = null
     var progress by mutableStateOf("")
     var importing by mutableStateOf(false)
@@ -561,17 +574,38 @@ class Library(val host: Main, val scope: CoroutineScope) {
         busy=true
         val oldChapters=chapters
         val initialScreen=screen
+        val originalPart=part
+        val originalPage=pos
+        val originalOffset=scrollOffset
+        val originalChapter=oldChapters.getOrNull(originalPart)
+        val generation=++loadingGeneration
         loading?.cancel()
         loading=scope.launch {
             try {
                 val provider=source(target)
                 val (book,newChapters)=network { Network.catalog(provider,target) }
                 ensureActive()
-                if(current.id!=original.id || screen!=initialScreen) return@launch
+                if(generation!=loadingGeneration || current.id!=original.id || screen!=initialScreen) return@launch
                 fun match(c:Chapter):Chapter? {
                     val key=normalizeBookTitle(c.name)
                     return newChapters.singleOrNull { normalizeBookTitle(it.name)==key }
                 }
+                // Reader migrations must have a unique chapter match and successfully load the
+                // replacement pages before changing the visible book. A failed target leaves
+                // the original chapter and its pictures untouched.
+                val mappedReaderChapter=if(initialScreen==Screen.Reader) {
+                    requireNotNull(originalChapter?.let(::match)) { "目标图源没有唯一匹配的当前章节，已保留原阅读页" }
+                } else null
+                val mappedReaderPages=if(mappedReaderChapter!=null) {
+                    val local=saved.find{it.book.id==book.id && chapterKey(it.chapter)==chapterKey(mappedReaderChapter)}
+                    val items=if(local!=null) List(local.count){"/local/"+local.folder+"/"+it}
+                        else network { Network.pages(provider,book,mappedReaderChapter) }
+                    require(items.isNotEmpty()) {"目标图源没有画页，已保留原阅读页"}
+                    items
+                } else null
+                ensureActive()
+                if(generation!=loadingGeneration || current.id!=original.id || screen!=initialScreen ||
+                    (initialScreen==Screen.Reader && part!=originalPart))return@launch
                 val oldProgress=history.find { it.book.id==original.id }
                 val progress=oldProgress?.let { spot -> match(spot.chapter)?.let { spot.copy(book=book,chapter=it) } }
                 val transferredMarks=marks.filter { it.book.id==original.id }.mapNotNull { spot ->
@@ -593,14 +627,24 @@ class Library(val host: Main, val scope: CoroutineScope) {
                         .putString("marks",gson.toJson(nextMarks)).putString("bookMeta",gson.toJson(nextMeta)).commit()) { "迁移记录保存失败" }
                 }
                 shelf=nextShelf;history=nextHistory;marks=nextMarks;bookMeta=nextMeta
-                if (current.id == original.id && screen == initialScreen) {
+                if (generation==loadingGeneration && current.id == original.id && screen == initialScreen) {
                     current=book;chapters=newChapters;offlineOnly=false;error="";sheet=""
+                    if(mappedReaderChapter!=null && mappedReaderPages!=null) {
+                        part=newChapters.indexOf(mappedReaderChapter)
+                        pos=originalPage.coerceIn(mappedReaderPages.indices)
+                        scrollOffset=if(pos==originalPage)originalOffset.coerceAtLeast(0)else 0
+                        pages=mappedReaderPages
+                        requestId++
+                        readerRefreshRequestId=-1
+                        applyReaderOverrides(this@Library,book.id)
+                        saveHistory()
+                    }
                 }
                 scheduleBackup()
                 notify("已换源，匹配迁移 ${transferredMarks.size} 个书签" + if(oldProgress!=null && progress==null) "；阅读章节未匹配，原记录保留" else "")
             } catch(e:CancellationException) { throw e }
-            catch(e:Exception) { notify("换源失败：${e.message.orEmpty()}") }
-            finally { if(current.id==original.id || current.id==target.id) busy=false }
+            catch(e:Exception) { if(generation==loadingGeneration) notify("换源失败：${sourceDiagnostic(e.message)}") }
+            finally { if(generation==loadingGeneration) busy=false }
         }
     }
 
@@ -732,7 +776,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
                             "mode" -> if(v.isNumber) editor.putInt(key, v.asInt.coerceIn(0, 7))
                             "light" -> if(v.isNumber) editor.putInt(key,if(v.asInt==2)2 else 1)
                             "appearance_theme","appearance_quality" -> if(v.isNumber) editor.putInt(key,v.asInt.coerceIn(0,2))
-                            "appearance_palette" -> if(v.isNumber) editor.putInt(key,v.asInt.coerceIn(0,6))
+                            "appearance_palette" -> if(v.isNumber) editor.putInt(key,v.asInt.coerceIn(0,7))
                             "reader.profile","reader.bookProfiles","reader.scrolls","reader.ratios" ->
                                 if(v.isString) safeReaderSetting(key,v.asString)?.let { editor.putString(key,it) }
                             "searchConcurrency" -> if(v.isNumber) editor.putInt(key,v.asInt.coerceIn(2,8))
@@ -863,6 +907,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
         if (screen != Screen.Reader && dest == Screen.Reader) applyReaderOverrides(this, current.id)
         sheet = ""
         screen = dest
+        if(ready) discovery.setHomeVisible(dest==Screen.Home)
         lastBack = 0
         autoScroll = 0
     }
@@ -894,6 +939,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
             return
         }
         if (screen == Screen.Reader || screen == Screen.Detail) {
+            loadingGeneration++
             loading?.cancel()
             busy = false
             error = ""
@@ -932,6 +978,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
         error = ""
         go(Screen.Detail)
         offlineOnly = offline
+        loadingGeneration++
         loading?.cancel()
         busy = true
         loading =
@@ -980,12 +1027,18 @@ class Library(val host: Main, val scope: CoroutineScope) {
             notify("已到章节边界")
             return
         }
+        val keepPrevious=refresh && screen==Screen.Reader && i==part && pages.isNotEmpty()
+        val previousPages=if(keepPrevious)pages else emptyList()
+        val previousPos=pos
+        val previousOffset=scrollOffset
+        val refreshedPaths=if(keepPrevious)pages.distinct()else emptyList()
+        val generation=++loadingGeneration
         loading?.cancel()
         go(Screen.Reader)
         applyReaderOverrides(this, current.id)
         busy = true
         part = i
-        pages = emptyList()
+        if(!keepPrevious) pages = emptyList()
         error = ""
         val b = current
         val c = chapters[i]
@@ -1000,26 +1053,50 @@ class Library(val host: Main, val scope: CoroutineScope) {
                             else {
                                 val fingerprint=if(!incognito)chapterCacheSourceFingerprint(b) else null
                                 val temporary=rollingChapterCache(this@Library)
-                                if(refresh && fingerprint!=null)temporary.invalidateMetadata(b,c,fingerprint)
                                 val cached=if(!refresh && fingerprint!=null)
                                     temporary.pages(b,c,fingerprint,allowPartial=!offlineOnly) else null
                                 cached ?: run {
                                     require(!offlineOnly) { "离线文件已删除" }
-                                    fetchChapterForCache(b,c)
+                                    val fetched=fetchChapterForCache(b,c)
+                                    require(fetched.isNotEmpty()) { "没有画页" }
+                                    // Refresh may fail due to a temporary network outage. Only
+                                    // invalidate the old temporary cache after replacement metadata
+                                    // has been confirmed; never delete permanent downloads.
+                                    if(refresh && fingerprint!=null){
+                                        try {
+                                            temporary.invalidateMetadata(b,c,fingerprint)
+                                            for(path in refreshedPaths)temporary.invalidateImage(path)
+                                        }catch(e:CancellationException){throw e}
+                                        catch(_:Exception){ /* visible images still force a fresh request */ }
+                                    }
+                                    fetched
                                 }
                             }
                     require(items.isNotEmpty()) { "没有画页" }
+                    ensureActive()
+                    if(generation!=loadingGeneration || screen!=Screen.Reader || current.id!=b.id || part!=i)return@launch
                     pos = p.coerceIn(items.indices)
                     scrollOffset = if (pos == p) offset.coerceAtLeast(0) else 0
                     pages = items
                     requestId++
+                    readerRefreshRequestId=if(refresh)requestId else -1
                     saveHistory()
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    error = e.message ?: "无法加载画页"
+                    if(generation==loadingGeneration && current.id==b.id && part==i){
+                        val diagnostic=sourceDiagnostic(e.message)
+                        if(keepPrevious){
+                            pages=previousPages
+                            pos=previousPos.coerceIn(previousPages.indices)
+                            scrollOffset=previousOffset.coerceAtLeast(0)
+                            readerRefreshRequestId=-1
+                            notify("刷新失败：$diagnostic，已保留当前阅读页")
+                        }else error=diagnostic
+                    }
+                } finally {
+                    if(generation==loadingGeneration)busy=false
                 }
-                busy = false
             }
     }
 
@@ -1058,7 +1135,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
                         if (fresh.isEmpty()) exhaustedSources.add(provider.id)
                         result = "${fresh.size} 部"
                     } catch (e: CancellationException) { throw e }
-                    catch (e: Exception) { result = e.message ?: "请求失败" }
+                    catch (e: Exception) { result = sourceDiagnostic(e.message) }
                     finally {
                         if (gen == searchGeneration && isActive) {
                             reports = reports + "${provider.name} · $result · ${System.currentTimeMillis()-start} ms"
@@ -1084,19 +1161,19 @@ class Library(val host: Main, val scope: CoroutineScope) {
     private fun summary(old: List<Provider>, incoming: List<Provider>, usable: Int): String {
         val ids = old.map { it.id }.toSet()
         val duplicates = incoming.count { it.id in ids }
-        return "读取 ${incoming.size} 条 · 新增 ${incoming.size - duplicates} · 重复 $duplicates · 规则通过 $usable · 不兼容 ${incoming.size - usable}"
+        return "读取 ${incoming.size} 条 · 新增 ${incoming.size - duplicates} · 重复 $duplicates · 原生规则通过 $usable · 原生待适配 ${incoming.size - usable}"
     }
 
     private suspend fun commitImported(data: List<Provider>) {
         val old = providers
         val usable = withContext(Dispatchers.IO) { data.count { runCatching { it.usable }.getOrDefault(false) } }
-        val merged = commitSources { existing -> mergeImportedSources(existing,data) }
+        commitSources { existing -> mergeImportedSources(existing,data) }
         importSummary = summary(old, data, usable)
         previewSources = emptyList()
         sourceText = ""
         notify("保存成功，$importSummary")
-        val ids = data.map { it.id }.toSet()+sourceTestPendingIds
-        testSources(merged.filter { it.id in ids })
+        // Online source tests are user-initiated only. Home's lightweight recommendation
+        // fetch is independent of full search/catalog/page health diagnostics.
     }
 
     fun importSource(uri: Uri? = null) {
@@ -1164,7 +1241,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
         val generation = ++sourceTestGeneration
         val selected = items.distinctBy { it.id }
         val ids = selected.map { it.id }.toSet()
-        val incompatible = selected.mapNotNull { p -> sourceReasons[p.id]?.let { p.id to SourceHealth("不兼容",it) } }.toMap()
+        val incompatible = selected.mapNotNull { p -> sourceReasons[p.id]?.let { p.id to SourceHealth("原生待适配",it) } }.toMap()
         val candidates = selected.filterNot { it.id in incompatible }
         testingSources = candidates.isNotEmpty()
         sourceTestPendingIds = candidates.map { it.id }.toMutableSet()
@@ -1191,7 +1268,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
                                 val health = try {
                                     val reason = sourceReasons[provider.id] ?: if (!sourceReasons.containsKey(provider.id))
                                         withContext(Dispatchers.Default) { provider.unsupportedReason } else null
-                                    if (reason != null) SourceHealth("不兼容",reason)
+                                    if (reason != null) SourceHealth("原生待适配",reason)
                                     else {
                                         stage = "搜索"
                                         val words = if (word.isBlank()) listOf("漫画","冒险","恋爱") else listOf(word.trim())
@@ -1227,7 +1304,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
                                 } catch(e: CancellationException) { throw e }
                                 catch(e: Exception) {
                                     val status = sourceFailureStatus(e.message,e is SourceContentFailure)
-                                    SourceHealth(status, "$stage：${e.message.orEmpty().take(120)}",System.currentTimeMillis()-start)
+                                    SourceHealth(status, "$stage：${sourceDiagnostic(e.message)}",System.currentTimeMillis()-start)
                                 }
                                 if (generation != sourceTestGeneration) return@launch
                                 // A result for old rules must never be displayed after an edit/delete.

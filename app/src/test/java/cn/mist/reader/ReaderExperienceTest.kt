@@ -57,6 +57,20 @@ class ReaderProfileTest {
         assertNull(readerRetryDelay(2))
         assertNull(readerRetryDelay(100))
     }
+    @Test fun readerProgressRailMapsContinuousPositionAndClampsEdges() {
+        assertEquals(0f, readerProgressValue(-30f, 116f, 8f, 11), .001f)
+        assertEquals(0f, readerProgressValue(8f, 116f, 8f, 11), .001f)
+        assertEquals(2.5f, readerProgressValue(33f, 116f, 8f, 11), .001f)
+        assertEquals(5f, readerProgressValue(58f, 116f, 8f, 11), .001f)
+        assertEquals(10f, readerProgressValue(108f, 116f, 8f, 11), .001f)
+        assertEquals(10f, readerProgressValue(160f, 116f, 8f, 11), .001f)
+    }
+    @Test fun readerProgressRailHandlesDisabledAndInvalidGeometry() {
+        assertEquals(0f, readerProgressValue(50f, 100f, 8f, 1), .001f)
+        assertEquals(0f, readerProgressValue(50f, 0f, 8f, 10), .001f)
+        assertEquals(0f, readerProgressValue(Float.NaN, 100f, 8f, 10), .001f)
+        assertEquals(0f, readerProgressValue(5f, 10f, 8f, 10), .001f)
+    }
     @Test fun sanitizeProfile() {
         val p = ReaderProfile(mode=100,manual=Float.NaN,wide=9,preload=-1,fit=9).normalized()
         assertEquals(7,p.mode)

@@ -34,6 +34,13 @@ class RulesTest {
     }
 
     @Test
+    fun managementNavigationUsesOneScreen() {
+        assertTrue(usesDirectManagementNavigation(Screen.Settings,Screen.Sources))
+        assertTrue(usesDirectManagementNavigation(Screen.Sources,Screen.Settings))
+        assertFalse(usesDirectManagementNavigation(Screen.Home,Screen.Reader))
+    }
+
+    @Test
     fun selectors() {
         val n = Rules.root("<ul id='books'><li><a href='/one'>第一话</a></li></ul>")
         val li = Rules.values(n, "@css:#books li", true).single()
@@ -82,9 +89,13 @@ class NativeTest {
             ui.activity.lib.go(Screen.Sources)
         }
         ui.waitUntil(12000){ui.activity.lib.sourceReasons.size==2 && !ui.activity.lib.sourcesSaving}
-        ui.onNodeWithText("已选 1 个图源").assertExists()
-        // Clear the automatically selected failure, then long-press any normal source.
+        ui.onNodeWithText("已选 1 个图源").assertDoesNotExist()
+        ui.onNodeWithText("原生规则待适配",substring=true).assertExists()
+        ui.onNodeWithContentDescription("图源管理菜单").performClick()
+        ui.onNodeWithText("选择全部图源").assertExists().performClick()
+        ui.onNodeWithText("已选 2 个图源").assertExists()
         ui.onNodeWithContentDescription("退出选择").performClick()
+        // Static native incompatibility is not a confirmed network failure; long-press to select.
         ui.onNodeWithText("界面检测测试").performTouchInput { longClick() }
         ui.onNodeWithText("已选 1 个图源").assertExists()
         ui.onNodeWithText("失败图源测试").performClick()
@@ -110,6 +121,16 @@ class NativeTest {
         ui.onNodeWithText("取消").performClick()
         ui.runOnIdle { assertEquals(2,ui.activity.lib.providers.size) }
         shot("sources")
+        ui.runOnIdle { ui.activity.lib.go(Screen.Discover) }
+        ui.onNodeWithText("图源网站").assertExists()
+        ui.onNodeWithText("失败图源测试").assertExists()
+        ui.onNodeWithText("失败图源测试").performClick()
+        ui.runOnIdle {
+            val intent=org.robolectric.Shadows.shadowOf(ui.activity).nextStartedActivity
+            assertEquals(android.content.Intent.ACTION_VIEW,intent.action)
+            assertEquals("https://test.invalid/",intent.data.toString().let{if(it.endsWith("/"))it else "$it/"})
+        }
+        shot("discover")
         ui.runOnIdle { ui.activity.lib.persistSources(emptyList()) }
         ui.waitUntil(12000){!ui.activity.lib.sourcesSaving}
     }
@@ -160,8 +181,22 @@ class NativeTest {
         ui.onNodeWithText("浅色",substring=false).performClick()
         ui.onNodeWithText("杏茶").performClick()
         ui.runOnIdle { assertEquals(4, ui.activity.appearance.palette) }
+        ui.onNodeWithText("墨黑").performClick()
+        ui.runOnIdle {
+            assertEquals(7, ui.activity.appearance.palette)
+            assertFalse(ui.activity.lib.dark)
+            assertEquals(androidx.compose.ui.graphics.Color(0xff242424), ui.activity.appearance.primary(false))
+        }
         ui.onNodeWithText("暖雾").performClick()
         ui.onNodeWithContentDescription("返回设置").performClick()
+        // Direct settings → sources → settings should return without popping to Home.
+        repeat(2) {
+            ui.onNodeWithText("图源管理").performClick()
+            ui.runOnIdle { assertEquals(Screen.Sources,ui.activity.lib.screen) }
+            ui.onNodeWithContentDescription("返回").performClick()
+            ui.onNodeWithText("图源管理").assertExists()
+            ui.runOnIdle { assertEquals(Screen.Settings,ui.activity.lib.screen) }
+        }
         ui.onNodeWithText("关于雾漫").performClick()
         ui.onNodeWithText("检查更新").assertExists()
         ui.onNodeWithText("项目地址").assertExists()
@@ -174,8 +209,12 @@ class NativeTest {
         shot("detail")
         ui.onNodeWithText("开始阅读").performClick()
         ui.waitUntil(5000) { ui.activity.lib.pages.size == 4 }
-        ui.onNodeWithContentDescription("书签").performClick()
-        ui.runOnIdle { assertEquals(1, ui.activity.lib.marks.size) }
+        ui.onNodeWithContentDescription("换源").assertExists()
+        ui.onNodeWithContentDescription("刷新").assertExists()
+        ui.onNodeWithContentDescription("阅读进度").assertExists()
+        ui.onNodeWithContentDescription("书签").assertDoesNotExist()
+        // Bookmark retention no longer depends on top bar placement.
+        ui.runOnIdle { ui.activity.lib.mark(); assertEquals(1,ui.activity.lib.marks.size) }
         shot("reader")
         ui.onNodeWithText("章节").performClick()
         ui.onNodeWithText("章节列表 ·",substring=true).assertExists()
@@ -184,8 +223,14 @@ class NativeTest {
         ui.onNodeWithText("单页").performClick()
         ui.onNodeWithText("下一页").performClick()
         ui.waitForIdle()
+        ui.runOnIdle { assertEquals(1, ui.activity.lib.pos) }
+        ui.onNodeWithContentDescription("刷新").performClick()
+        ui.waitUntil(5000) { !ui.activity.lib.busy && ui.activity.lib.pages.size == 4 }
+        ui.runOnIdle { assertEquals(1, ui.activity.lib.pos) }
+        ui.onNodeWithContentDescription("阅读进度").performSemanticsAction(
+            androidx.compose.ui.semantics.SemanticsActions.SetProgress) { it(2f) }
+        ui.waitUntil(5000) { ui.activity.lib.pos == 2 }
         ui.runOnIdle {
-            assertEquals(1, ui.activity.lib.pos)
             ui.activity.lib.back()
             ui.activity.lib.back()
         }

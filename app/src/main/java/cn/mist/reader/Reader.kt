@@ -30,6 +30,11 @@ import androidx.compose.ui.*
 import androidx.compose.ui.draw.*
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerInputChange
+import androidx.compose.ui.input.key.*
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.input.KeyboardType
@@ -342,6 +347,15 @@ fun ReaderDialogs(l: Library) {
                             if (it > 0) dismiss()
                         }
                     }
+                    if (l.pages.isNotEmpty() && l.part in l.chapters.indices) {
+                        val marked = l.marks.any { it.book.id == b.id &&
+                            chapterKey(it.chapter) == chapterKey(l.chapters[l.part]) && it.page == l.pos }
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Link(if (marked) "移除书签" else "添加书签") { l.mark() }
+                            Spacer(Modifier.weight(1f))
+                            Link("我的书签") { l.sheet = "marks" }
+                        }
+                    }
                     ReaderOptions(l, true)
                     if (b.sid.isNotBlank() && !l.offlineOnly) Link("下载章节") { l.sheet = "download" }
                 }
@@ -438,7 +452,7 @@ fun ReaderDialogs(l: Library) {
         "marks" ->
             Panel("我的书签", dismiss) {
                 val marks = l.marks.filter { it.book.id == b.id }
-                if (marks.isEmpty()) Hint("点击阅读页右上角的书签，保存当前页。")
+                if (marks.isEmpty()) Hint("打开阅读设置，点击添加书签，保存当前页。")
                 LazyColumn {
                     items(marks) { s ->
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -639,7 +653,11 @@ fun Reader(l: Library) {
         else if (l.error.isNotEmpty()) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(l.error, color = if (profile.background == 1) Color.Black else Color.White)
-                Link("重试") { l.read(l.part, refresh = true) }
+                Link("重试") { l.read(l.part, l.pos, l.scrollOffset, refresh = true) }
+                if (l.current.sid.isNotBlank() && !l.offlineOnly) Link("换源") {
+                    l.sheet = "alternatives"
+                    l.findAlternatives(l.current)
+                }
                 Link("章节列表") { l.sheet = "chapters" }
                 Link("返回详情") { l.back() }
             }
@@ -660,6 +678,7 @@ private fun Reading(l: Library, landscape: Boolean) {
     val chapter = l.chapters[l.part]
     val bookId = l.current.id
     val readRequest = l.requestId
+    val refreshedPages = remember(readRequest) { mutableSetOf<String>() }
     val profile = readerState(l).profile
     val single = profile.mode != 0
     val rtl = readerRtl(profile.mode)
@@ -699,6 +718,35 @@ private fun Reading(l: Library, landscape: Boolean) {
         if (single) spreads.getOrNull(pager.settledPage)?.lastOrNull() ?: i
         else if (!list.canScrollForward && (list.firstVisibleItemIndex > start ||
                 list.firstVisibleItemScrollOffset > startOffset)) images.lastIndex else i
+
+    fun captureVisiblePosition(): Pair<Int, Int> {
+        seekGeneration++
+        moving?.cancel()
+        sliding = null
+        l.autoScroll = 0
+        val (page, offset) = if (single) {
+            val group = spreads[pager.settledPage.coerceIn(spreads.indices)]
+            (l.pos.takeIf { it in group } ?: group.first()) to 0
+        } else stripPosition()
+        l.pos = page
+        l.scrollOffset = offset
+        storeReaderScrollFor(l, bookId, chapter, page, offset)
+        l.saveHistory(displayedLast(page))
+        l.flushHistory()
+        flushReaderProgress(l)
+        return page to offset
+    }
+
+    fun refreshCurrent() {
+        val (page, offset) = captureVisiblePosition()
+        l.read(l.part, page, offset, refresh = true)
+    }
+
+    fun switchSource() {
+        captureVisiblePosition()
+        l.sheet = "alternatives"
+        l.findAlternatives(l.current)
+    }
 
     fun move(i: Int, onDone: () -> Unit = {}) {
         if (i !in images.indices) {
@@ -851,7 +899,8 @@ private fun Reading(l: Library, landscape: Boolean) {
     }
     // Small, cancellable look-ahead. Do not request pages from a mobile network when Wi-Fi only is set.
     LaunchedEffect(l.pos, profile.preload, profile.wifiPreload, profile.crop, profile.wide, single, foreground, wifi, l.incognito) {
-        if (foreground && !l.incognito && profile.preload > 0 && (!profile.wifiPreload || wifi)) {
+        if (foreground && !l.incognito && l.readerRefreshRequestId != readRequest &&
+            profile.preload > 0 && (!profile.wifiPreload || wifi)) {
             delay(220)
             val last = if (single) spreads.getOrNull(pager.settledPage)?.last() ?: l.pos else l.pos
             for (i in last + 1..minOf(images.lastIndex, last + profile.preload)) {
@@ -890,6 +939,8 @@ private fun Reading(l: Library, landscape: Boolean) {
                 ReaderPage(
                     l, images[i], profile, true,
                     Modifier.weight(1f).fillMaxHeight(), foreground = foreground,
+                    forceRefresh = l.readerRefreshRequestId == readRequest && images[i] !in refreshedPages,
+                    onFresh = { refreshedPages += images[i] },
                     onTap = { x,y -> tapPage((pane + x) / pages.size, y) },
                     onPalette = { if (i == l.pos) palette = it }
                 )
@@ -912,6 +963,8 @@ private fun Reading(l: Library, landscape: Boolean) {
                 ) {
                     items(images.size) { i ->
                         ReaderPage(l, images[i], profile, false, foreground = foreground,
+                            forceRefresh = l.readerRefreshRequestId == readRequest && images[i] !in refreshedPages,
+                            onFresh = { refreshedPages += images[i] },
                             onTap = { _,_ -> toggleTools() },
                             onPalette = { if (i == l.pos) palette = it })
                     }
@@ -936,12 +989,6 @@ private fun Reading(l: Library, landscape: Boolean) {
                         )
                         .padding(horizontal = 13.dp, vertical = 9.dp)
                 ) {
-                    val marked =
-                        l.marks.any {
-                            it.book.id == l.current.id &&
-                                it.chapter.url == chapter.url &&
-                                it.page == l.pos
-                        }
                     AnimatedVisibility(
                         tools,
                         Modifier.align(Alignment.TopCenter),
@@ -966,15 +1013,9 @@ private fun Reading(l: Library, landscape: Boolean) {
                                         color = Color.White.copy(.84f),
                                     )
                                 }
-                                Tool(Icons.Rounded.Bookmarks, "查看书签") { l.sheet = "marks" }
-                                Tool(
-                                    if (marked) Icons.Rounded.Bookmark
-                                    else Icons.Rounded.BookmarkBorder,
-                                    "书签",
-                                    color = if (marked) Color(0xffff7e99) else Color.White,
-                                ) {
-                                    l.mark()
-                                }
+                                ReaderTopAction(Icons.Rounded.SwapHoriz, "换源",
+                                    enabled = l.current.sid.isNotBlank() && !l.offlineOnly) { switchSource() }
+                                ReaderTopAction(Icons.Rounded.Refresh, "刷新") { refreshCurrent() }
                             }
                         }
                     }
@@ -997,30 +1038,32 @@ private fun Reading(l: Library, landscape: Boolean) {
                                     ) {
                                         if (l.part > 0) l.read(l.part - 1)
                                     }
-                                    LiquidSlider(
-                                        sliding ?: l.pos.toFloat(),
-                                        { seekGeneration++; moving?.cancel(); sliding = it },
-                                        Modifier.weight(1f),
-                                        enabled = images.size > 1,
-                                        valueRange = 0f..maxOf(1, images.lastIndex).toFloat(),
-                                        onValueChangeFinished = {
-                                            sliding?.let { target ->
+                                    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                                        ReaderProgressRail(
+                                            value = sliding ?: l.pos.toFloat(),
+                                            pageCount = images.size,
+                                            modifier = Modifier.weight(1f),
+                                            reduced = l.reduce,
+                                            preview = { seekGeneration++; moving?.cancel(); sliding = it },
+                                            commit = { target ->
+                                                val page = target.roundToInt().coerceIn(images.indices)
+                                                sliding = page.toFloat()
                                                 val generation = seekGeneration
-                                                move(target.roundToInt()) {
-                                                    if (seekGeneration == generation) sliding = null
-                                                }
-                                            }
-                                        },
-                                    )
-                                    Row(
-                                        Modifier.clip(CircleShape).background(Color.White.copy(.10f))
-                                            .clickable { l.sheet = "seek" }.padding(horizontal = 9.dp, vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Text("${(sliding?.roundToInt() ?: l.pos) + 1} / ${images.size}",
-                                            fontSize = 12.sp, maxLines = 1)
-                                        Icon(Icons.Rounded.GridView, "画页导航", Modifier.padding(start = 5.dp).size(15.dp),
-                                            tint = Color.White.copy(.8f))
+                                                move(page) { if (seekGeneration == generation) sliding = null }
+                                            },
+                                            cancel = { seekGeneration++; sliding = null },
+                                        )
+                                        Row(
+                                            Modifier.clip(RoundedCornerShape(14.dp))
+                                                .clickable { l.sheet = "seek" }
+                                                .padding(horizontal = 5.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text("${(sliding?.roundToInt() ?: l.pos) + 1} / ${images.size}",
+                                                color = Color.White.copy(.9f), fontSize = 12.sp, maxLines = 1)
+                                            Icon(Icons.Rounded.GridView, "画页导航", Modifier.padding(start = 4.dp).size(14.dp),
+                                                tint = Color.White.copy(.75f))
+                                        }
                                     }
                                     Tool(
                                         Icons.Rounded.SkipNext,
@@ -1091,6 +1134,138 @@ private fun Reading(l: Library, landscape: Boolean) {
     )
 }
 
+
+/** A 44 dp accessible target containing only a slender, continuous warm-white rail. */
+@Composable
+private fun ReaderProgressRail(
+    value: Float, pageCount: Int, modifier: Modifier = Modifier, reduced: Boolean,
+    preview: (Float) -> Unit, commit: (Float) -> Unit, cancel: () -> Unit,
+) {
+    val enabled = pageCount > 1
+    val end = (pageCount - 1).coerceAtLeast(0).toFloat()
+    val target = value.takeIf { it.isFinite() }?.coerceIn(0f, end) ?: 0f
+    var touching by remember { mutableStateOf(false) }
+    var focused by remember { mutableStateOf(false) }
+    var drawn by remember { mutableFloatStateOf(target) }
+    val onPreview by rememberUpdatedState(preview)
+    val onCommit by rememberUpdatedState(commit)
+    val onCancel by rememberUpdatedState(cancel)
+    val current by rememberUpdatedState(target)
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val insetPx = with(density) { 8.dp.toPx() }
+    val thumb by animateFloatAsState(if (touching) 4.5f else 3.2f,
+        if (reduced) snap() else spring(dampingRatio = 1f, stiffness = 650f), label = "阅读进度触点")
+    LaunchedEffect(target, touching, reduced) {
+        if (touching || reduced) drawn = target
+        else animate(drawn, target, animationSpec = spring(dampingRatio = 1f, stiffness = 680f)) { next, _ ->
+            if (!touching) drawn = next.coerceIn(0f, end)
+        }
+    }
+    fun select(next: Float): Boolean {
+        if (!enabled || !next.isFinite()) return false
+        val clamped = next.coerceIn(0f, end)
+        onPreview(clamped)
+        onCommit(clamped)
+        return true
+    }
+    Box(
+        modifier.height(44.dp)
+            .semantics {
+                contentDescription = "阅读进度"
+                stateDescription = "第 ${target.roundToInt() + 1} 页，共 ${pageCount.coerceAtLeast(1)} 页"
+                progressBarRangeInfo = ProgressBarRangeInfo(target, 0f..end.coerceAtLeast(1f),
+                    steps = (pageCount-2).coerceAtLeast(0))
+                if (enabled) setProgress { select(it) } else disabled()
+            }
+            .onKeyEvent { event ->
+                if (event.type != KeyEventType.KeyDown || !enabled) false
+                else when (event.key) {
+                    Key.DirectionLeft, Key.DirectionDown -> select(current.roundToInt().toFloat() - 1f)
+                    Key.DirectionRight, Key.DirectionUp -> select(current.roundToInt().toFloat() + 1f)
+                    else -> false
+                }
+            }
+            .onFocusChanged { focused = it.isFocused }
+            .focusable(enabled)
+            .then(if (!enabled) Modifier else Modifier.pointerInput(pageCount, insetPx) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    var committed = false
+                    fun track(change: PointerInputChange): Float {
+                        val v = readerProgressValue(change.position.x, size.width.toFloat(), insetPx, pageCount)
+                        drawn = v
+                        onPreview(v)
+                        return v
+                    }
+                    touching = true
+                    try {
+                        down.consume()
+                        track(down)
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (change.isConsumed || event.changes.count { it.pressed } > 1) break
+                            val next = track(change)
+                            change.consume()
+                            if (!change.pressed) {
+                                committed = true
+                                onCommit(next)
+                                break
+                            }
+                        }
+                    } finally {
+                        touching = false
+                        if (!committed) onCancel()
+                    }
+                }
+            }),
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(Modifier.fillMaxSize()) {
+            val left = insetPx.coerceAtMost(size.width / 2f)
+            val right = (size.width - left).coerceAtLeast(left)
+            val y = center.y
+            val x = left + (right-left) * if (end > 0f) (drawn/end).coerceIn(0f,1f) else 0f
+            val active = Color(0xfff6e6dd)
+            drawLine(Color.White.copy(alpha = .21f), Offset(left,y), Offset(right,y),
+                strokeWidth = 2.8.dp.toPx(), cap = StrokeCap.Round)
+            if (enabled) {
+                if (x > left) drawLine(active, Offset(left,y), Offset(x,y),
+                    strokeWidth = 2.8.dp.toPx(), cap = StrokeCap.Round)
+                if ((touching && !reduced) || focused)
+                    drawCircle(active.copy(alpha = if (focused) .23f else .13f), 8.dp.toPx(), Offset(x,y))
+                drawCircle(active, thumb.dp.toPx(), Offset(x,y))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReaderTopAction(
+    icon: androidx.compose.ui.graphics.vector.ImageVector, label: String,
+    enabled: Boolean = true, action: () -> Unit,
+) {
+    val tint = Color.White.copy(alpha = if (enabled) .95f else .32f)
+    Column(
+        Modifier.size(46.dp).clip(RoundedCornerShape(16.dp))
+            .clickable(enabled = enabled, role = Role.Button, onClick = action)
+            .semantics { contentDescription = label },
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Icon(icon, null, Modifier.size(21.dp), tint = tint)
+        Spacer(Modifier.height(1.dp))
+        Text(label, color = tint, fontSize = 10.sp, lineHeight = 12.sp)
+    }
+}
+
+internal fun readerProgressValue(x: Float, width: Float, inset: Float, pageCount: Int): Float {
+    if (pageCount <= 1 || !x.isFinite() || !width.isFinite() || width <= 0f) return 0f
+    val side = inset.takeIf { it.isFinite() }?.coerceIn(0f, width/2f) ?: 0f
+    val span = width - side*2f
+    if (span <= 0f) return 0f
+    return ((x-side)/span).coerceIn(0f,1f) * (pageCount-1).toFloat()
+}
 
 @Composable
 private fun rememberReaderForeground(l: Library): Boolean {

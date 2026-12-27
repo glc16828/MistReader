@@ -19,6 +19,8 @@ import androidx.activity.BackEventCompat
 import androidx.compose.ui.input.nestedscroll.*
 import androidx.compose.ui.unit.Velocity
 import android.content.ComponentName
+import android.content.Intent
+import android.net.Uri
 import android.content.pm.PackageManager
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -300,56 +302,64 @@ fun Header(l: Library, title: String) {
             Bubble(Icons.Rounded.Add, "添加漫画") { l.sheet = "import" }
         }
         if (page == Screen.Discover) {
-            Bubble(Icons.Rounded.Refresh, "刷新发现") { l.refreshDiscovery() }
             Bubble(Icons.Rounded.Layers, "图源") { l.go(Screen.Sources) }
         }
         if (page == Screen.History && l.history.isNotEmpty()) Link("清空") { l.sheet = "history" }
     }
 }
 
-/** No synthetic titles: recommendations come exclusively from a provider's
- * explicitly labelled browse feed. Empty or unsupported providers stay honest. */
+/** Publish only complete nonempty provider results. Network diagnostics are
+ * reserved for source management, never exposed as titles in the storefront. */
 @Composable
 fun Home(l: Library) {
-    val recommended=l.discoverySections.filter{it.kind==DiscoveryKind.Recommendation}
-    val sections=if(recommended.any{it.books.isNotEmpty()})recommended
-        else l.discoverySections.filter{it.searchFallback}.ifEmpty{recommended}
+    val sections=remember(l.discoverySections){
+        l.discoverySections.filter{
+            !it.loading&&it.error.isNullOrBlank()&&it.books.any(::realBook)&&
+                (it.kind==DiscoveryKind.Recommendation||it.searchFallback)
+        }
+    }
     val anyEnabled=l.providers.any{it.active}
     LazyColumn(
         Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(bottom=112.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-    ) {
+        contentPadding=PaddingValues(bottom=112.dp),
+        verticalArrangement=Arrangement.spacedBy(18.dp),
+    ){
         item(key="header"){Header(l,"推荐")}
         when{
-            !anyEnabled->item(key="no-sources"){
-                EmptyLibraryArt(
-                    icon=Icons.Rounded.AutoAwesome,
-                    title="等你发现好故事",
-                    message="导入并启用自己的漫画图源，推荐内容就会出现在这里。",
-                    actionTitle="导入图源",action={l.go(Screen.Sources)}
-                )
+            l.providers.isEmpty()->item(key="no-sources"){
+                EmptyLibraryArt(Icons.Rounded.AutoAwesome,"等你发现好故事",
+                    "导入并启用自己的漫画图源，推荐内容就会出现在这里。",
+                    "导入图源"){l.go(Screen.Sources)}
             }
-            sections.any{it.books.isNotEmpty()}->{
-                items(sections,key={it.id}){ section->
-                    DiscoveryRail(l,section,featured=section.books.isNotEmpty())
+            !anyEnabled->item(key="no-enabled"){
+                EmptyLibraryArt(Icons.Rounded.AutoAwesome,"还没有启用的图源",
+                    "启用支持原生阅读的图源来获取推荐，也可以在发现直接访问已导入的网站。",
+                    "管理图源"){l.go(Screen.Sources)}
+                Row(inset.fillMaxWidth(),horizontalArrangement=Arrangement.Center){
+                    Link("打开发现"){l.go(Screen.Discover)}
+                }
+            }
+            sections.isNotEmpty()->{
+                items(sections,key={it.id}){section->RecommendationRail(l,section)}
+                if(l.discoveryLoading)item(key="more-loading"){
+                    Row(inset.fillMaxWidth().padding(vertical=8.dp),
+                        horizontalArrangement=Arrangement.Center,verticalAlignment=Alignment.CenterVertically){
+                        CircularProgressIndicator(Modifier.size(17.dp),strokeWidth=2.dp)
+                        Spacer(Modifier.width(8.dp));Small("正在获取更多推荐")
+                    }
                 }
                 item(key="discover-more"){
-                    Box(inset){TileRow("探索更多漫画","查看图源提供的分类和榜单",Icons.Rounded.Explore){l.go(Screen.Discover)}}
+                    Box(inset){TileRow("探索更多漫画","浏览你导入的漫画网站",Icons.Rounded.Explore){l.go(Screen.Discover)}}
                 }
             }
-            l.discoveryLoading->item(key="loading"){
-                DiscoveryPlaceholder("正在寻找推荐","正在从已启用图源获取推荐栏目…",true)
-            }
+            l.discoveryLoading->item(key="loading"){RecommendationSkeleton()}
             else->item(key="no-recommendations"){
-                EmptyLibraryArt(Icons.Rounded.AutoAwesome,
-                    "暂无推荐栏目",
-                    if(l.discoveryCapableSources>0)"已启用图源暂未返回明确的推荐栏目。可以到发现查看实际可用内容。"
-                    else "当前已启用图源未提供声明式的推荐或发现规则。仍可以搜索漫画。",
-                    if(l.discoveryCapableSources>0)"打开发现" else "搜索漫画",
-                    {l.go(if(l.discoveryCapableSources>0)Screen.Discover else Screen.Search)})
-                if(l.discoveryCapableSources>0)Row(inset.fillMaxWidth(),horizontalArrangement=Arrangement.Center){
-                    Link("重新获取"){l.refreshDiscovery()}
+                EmptyLibraryArt(Icons.Rounded.AutoAwesome,"暂时没有可展示的推荐",
+                    "图源暂时无法连接，或未提供有效内容。稍后重试，或者直接打开漫画网站。",
+                    "重新获取"){l.refreshDiscovery()}
+                Row(inset.fillMaxWidth(),horizontalArrangement=Arrangement.Center){
+                    Link("打开发现"){l.go(Screen.Discover)}
+                    Link("搜索漫画"){l.go(Screen.Search)}
                 }
             }
         }
@@ -384,50 +394,39 @@ private fun EmptyLibraryArt(icon:androidx.compose.ui.graphics.vector.ImageVector
 }
 
 @Composable
-private fun DiscoveryPlaceholder(title:String,message:String,loading:Boolean){
-    Column(inset.fillMaxWidth().padding(vertical=30.dp),horizontalAlignment=Alignment.CenterHorizontally,
-        verticalArrangement=Arrangement.spacedBy(13.dp)){
-        if(loading)CircularProgressIndicator(Modifier.size(28.dp),strokeWidth=2.5.dp)
-        Text(title,fontSize=19.sp,fontWeight=FontWeight.SemiBold)
-        Text(message,color=mute,fontSize=13.sp,lineHeight=20.sp,textAlign=androidx.compose.ui.text.style.TextAlign.Center)
+private fun RecommendationSkeleton(){
+    val tint=MaterialTheme.colorScheme.surfaceVariant.copy(.66f)
+    Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(12.dp)){
+        Row(inset.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+            Text("正在获取推荐",fontSize=19.sp,fontWeight=FontWeight.SemiBold,modifier=Modifier.weight(1f))
+            CircularProgressIndicator(Modifier.size(18.dp),strokeWidth=2.dp)
+        }
+        Row(Modifier.fillMaxWidth().padding(horizontal=19.dp),horizontalArrangement=Arrangement.spacedBy(10.dp)){
+            repeat(3){
+                Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(7.dp)){
+                    Box(Modifier.fillMaxWidth().aspectRatio(.72f).background(tint,RoundedCornerShape(15.dp)))
+                    Box(Modifier.fillMaxWidth(.74f).height(13.dp).background(tint,RoundedCornerShape(6.dp)))
+                }
+            }
+        }
+        Box(inset){Small("正在从已启用图源获取实际漫画")}
     }
 }
 
 @Composable
-private fun DiscoveryRail(l:Library, section:DiscoverySection,featured:Boolean=false){
+private fun RecommendationRail(l:Library,section:DiscoverySection){
     val books=remember(section.books){section.books.filter(::realBook).distinctBy{it.id}}
+    // Source name appears once, even when the source repeats it in its feed title.
+    val source=section.providerName.trim()
+    val title=section.title.trim().ifBlank{if(section.searchFallback)"搜索精选" else "漫画推荐"}
     Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(8.dp)){
-        Row(inset.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
-            Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(3.dp)){
-                Text(section.title,fontSize=if(featured)24.sp else 21.sp,fontWeight=FontWeight.Bold,
-                    letterSpacing=(-.45).sp,maxLines=2,overflow=TextOverflow.Ellipsis)
-                Small(section.providerName)
-            }
-            if(section.loading)CircularProgressIndicator(Modifier.size(19.dp),strokeWidth=2.dp)
-            else if(!section.error.isNullOrBlank())Tool(Icons.Rounded.Refresh,"重试栏目"){l.refreshDiscovery()}
+        Column(inset.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(3.dp)){
+            Text(title,fontSize=23.sp,fontWeight=FontWeight.Bold,letterSpacing=(-.45).sp,
+                maxLines=2,overflow=TextOverflow.Ellipsis)
+            if(source.isNotEmpty()&&!title.contains(source,ignoreCase=true))Small(source)
         }
-        when{
-            books.isNotEmpty()->LazyRow(
-                contentPadding=PaddingValues(horizontal=19.dp),
-                horizontalArrangement=Arrangement.spacedBy(12.dp),
-            ){
-                itemsIndexed(books,key={_,book->book.id}){i,b->
-                    if(featured){
-                        FeaturedCover(l,b,"recommendation/${section.id}")
-                    }else{
-                        Box(Modifier.width(126.dp)){
-                            BookTile(l,b,anchorArea="discovery/${section.id}")
-                            if(section.kind==DiscoveryKind.Ranking){
-                                Text((i+1).toString().padStart(2,'0'),fontSize=12.sp,fontWeight=FontWeight.Bold,
-                                    color=Color.White,modifier=Modifier.align(Alignment.TopStart).padding(7.dp)
-                                        .clip(RoundedCornerShape(8.dp)).background(Color.Black.copy(.60f)).padding(7.dp,4.dp))
-                            }
-                        }
-                    }
-                }
-            }
-            section.loading->Box(inset.fillMaxWidth()){LinearProgressIndicator(Modifier.fillMaxWidth())}
-            else->Box(inset){Small(section.error?.take(120)?:"图源暂未返回条目")}
+        LazyRow(contentPadding=PaddingValues(horizontal=19.dp),horizontalArrangement=Arrangement.spacedBy(12.dp)){
+            items(books,key={it.id}){b->FeaturedCover(l,b,"recommendation/${section.id}")}
         }
     }
 }
@@ -457,43 +456,96 @@ private fun FeaturedCover(l:Library,b:Book,area:String){
     }
 }
 
+/** User-initiated external browser only. Source compatibility does not decide
+ * whether its public site can be visited: even web-only imports are listed. */
+private data class WebsiteEntry(val provider:Provider,val website:String?,val domain:String)
+
+private fun openSourceWebsite(l:Library,provider:Provider){
+    val url=publicSourceWebsite(provider)
+    if(url==null){l.notify("此图源没有安全可访问的网站地址");return}
+    runCatching{
+        l.host.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE))
+    }.onFailure{l.notify("没有可打开网站的浏览器")}
+}
+
 @Composable
 fun Discover(l:Library){
-    var filter by rememberSaveable{mutableIntStateOf(0)}
-    val anyEnabled=l.providers.any{it.active}
-    val selectedKind=when(filter){1->DiscoveryKind.Category;2->DiscoveryKind.Ranking;3->DiscoveryKind.Updates;else->null}
-    val sections=l.discoverySections.filter{selectedKind==null||it.kind==selectedKind}
+    var search by rememberSaveable{mutableStateOf("")}
+    val all=remember(l.providers){
+        l.providers.map{provider->
+            val site=publicSourceWebsite(provider)
+            WebsiteEntry(provider,site,site?.let{Uri.parse(it).host}.orEmpty())
+        }
+    }
+    val entries=remember(all,search){
+        val q=search.trim()
+        all.filter{q.isBlank()||it.provider.name.contains(q,true)||it.domain.contains(q,true)||
+            it.provider["bookSourceGroup"].contains(q,true)}
+    }
     Column(Modifier.fillMaxSize()){
         Header(l,"发现")
-        if(anyEnabled)Column(inset){
-            Filters(listOf("全部","分类","榜单","更新"),filter){filter=it}
-        }
-        LazyColumn(Modifier.weight(1f),contentPadding=PaddingValues(bottom=114.dp),
-            verticalArrangement=Arrangement.spacedBy(17.dp)){
-            if(!anyEnabled)item{
-                EmptyLibraryArt(Icons.Rounded.Explore,"世界很大，故事很多","添加自己的漫画图源，探索它实际提供的分类、榜单和更新。",
-                    "导入图源"){l.go(Screen.Sources)}
+        if(all.isEmpty()){
+            EmptyLibraryArt(Icons.Rounded.Language,"你自己的漫画网址导航",
+                "导入图源后，即使它暂不支持原生阅读，也可以从这里直接打开网站。",
+                "导入图源"){l.go(Screen.Sources)}
+        }else{
+            Column(inset.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(10.dp)){
+                Text("图源网站",fontSize=20.sp,fontWeight=FontWeight.SemiBold,letterSpacing=(-.3).sp)
+                Field(search,"搜索网站、图源名或分组"){search=it}
+                Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                    Small("${entries.size} 个图源 · ${entries.count{it.website!=null}} 个网址可打开")
+                    Spacer(Modifier.weight(1f))
+                    Small("轻触后在浏览器打开")
+                }
             }
-            else if(sections.isEmpty()){
-                item{
-                    DiscoveryPlaceholder(
-                        if(l.discoveryLoading)"正在获取栏目" else if(filter==0)"暂无发现内容" else "暂时没有此类栏目",
-                        if(filter!=0&&!l.discoveryLoading)"当前图源未提供这一类型的栏目，切换全部可查看其他内容。"
-                        else l.discoveryStatus.ifBlank{"仅展示图源实际提供的栏目；不会生成虚构榜单。"},
-                        l.discoveryLoading)
-                    if(!l.discoveryLoading)Row(inset.fillMaxWidth(),horizontalArrangement=Arrangement.Center){
-                        Link("重新获取"){l.refreshDiscovery()}
-                        Link("搜索漫画"){l.go(Screen.Search)}
+            LazyColumn(Modifier.weight(1f),contentPadding=PaddingValues(start=19.dp,end=19.dp,top=10.dp,bottom=112.dp),
+                verticalArrangement=Arrangement.spacedBy(8.dp)){
+                if(entries.isEmpty())item{
+                    Column(Modifier.fillMaxWidth().padding(vertical=36.dp),horizontalAlignment=Alignment.CenterHorizontally){
+                        Icon(Icons.Rounded.Search,null,modifier=Modifier.size(33.dp),tint=mute)
+                        Spacer(Modifier.height(10.dp));Small("没有匹配的网站")
+                        Link("清除搜索"){search=""}
                     }
                 }
-            }else{
-                items(sections,key={it.id}){section->DiscoveryRail(l,section)}
-            }
-            if(anyEnabled&&l.discoveryHasMore&&!l.discoveryLoading)item(key="more"){
-                Box(inset.fillMaxWidth(),contentAlignment=Alignment.Center){
-                    OutlinedButton(onClick=l::loadMoreDiscovery){Text("加载更多栏目")}
+                items(entries,key={it.provider.id}){entry->
+                    WebsiteRow(l,entry)
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun WebsiteRow(l:Library,entry:WebsiteEntry){
+    val p=entry.provider
+    val safe=entry.website!=null
+    val native=p.active&&l.sourceReasons.containsKey(p.id)&&l.sourceReasons[p.id]==null
+    val colors=MaterialTheme.colorScheme
+    val interaction=remember{MutableInteractionSource()}
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(if(pressed&&!l.reduce).982f else 1f,
+        if(l.reduce)snap()else spring(.97f,560f),label="网站入口")
+    Glass(Modifier.fillMaxWidth().graphicsLayer{scaleX=scale;scaleY=scale},radius=19.dp,panel=true){
+        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(19.dp))
+            .clickable(enabled=safe,interactionSource=interaction,indication=null,onClickLabel="打开网站"){
+                openSourceWebsite(l,p)
+            }.padding(horizontal=13.dp,vertical=13.dp),
+            verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)){
+            val ink=if(safe)accent else mute
+            Box(Modifier.size(43.dp).background(ink.copy(.095f),RoundedCornerShape(14.dp)),
+                contentAlignment=Alignment.Center){
+                Icon(if(safe)Icons.Rounded.Language else Icons.Rounded.LinkOff,null,
+                    modifier=Modifier.size(23.dp),tint=ink)
+            }
+            Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(3.dp)){
+                Line(p.name.ifBlank{"未命名图源"},true)
+                Small(if(safe)entry.domain.ifBlank{"公共网站"} else "网址不可安全打开")
+                if(safe)Text(if(native)"已启用原生图源" else "网页访问",fontSize=11.sp,
+                    color=if(native)accent else mute,maxLines=1)
+            }
+            Icon(if(safe)Icons.Rounded.OpenInNew else Icons.Rounded.Block,
+                if(safe)"打开网站" else "网址不可用",
+                modifier=Modifier.size(20.dp),tint=if(safe)colors.onSurfaceVariant else colors.error.copy(.8f))
         }
     }
 }
@@ -867,6 +919,13 @@ private fun NavigationPreview(l:Library,page:Screen){
     }
 }
 
+/** Management pages use a synchronous keyed handoff in either direction.
+ * They contain many inputs, launchers, and nested navigation state; composing
+ * a second live page underneath them causes stale content to flash at pop. */
+internal fun isDirectManagementScreen(screen:Screen)=screen==Screen.Settings||screen==Screen.Sources
+internal fun usesDirectManagementNavigation(from:Screen,to:Screen)=
+    isDirectManagementScreen(from)||isDirectManagementScreen(to)
+
 /**
  * Horizontal push/pop with background parallax. Android predictive-back
  * samples control the actual foreground displacement; a cancelled gesture
@@ -882,8 +941,12 @@ fun Root(l: Library) {
     val glassMenu=remember{GlassMenuHost()}
     val layoutSign=if(LocalLayoutDirection.current==LayoutDirection.Rtl)-1 else 1
     var swipeSign by remember{mutableFloatStateOf(layoutSign.toFloat())}
-    BackHandler(enabled=glassMenu.entry==null&&(l.screen==Screen.Home||l.sheet.isNotEmpty())){l.back()}
-    PredictiveBackHandler(enabled=glassMenu.entry==null&&l.screen!=Screen.Home&&l.sheet.isEmpty()) { events ->
+    val directBack=usesDirectManagementNavigation(l.screen,l.backPreview)
+    BackHandler(enabled=glassMenu.entry==null&&(l.screen==Screen.Home||l.sheet.isNotEmpty()||directBack)){l.back()}
+    // Do not instantiate a predictive Settings/Sources underlay. In particular
+    // its rememberSaveable section/search/list state would not be the retained
+    // screen's state, and the bottom dock would switch before the body.
+    PredictiveBackHandler(enabled=glassMenu.entry==null&&l.screen!=Screen.Home&&l.sheet.isEmpty()&&!directBack) { events ->
         val from=l.screen
         val destination=l.backPreview
         var lastTime=System.nanoTime()
@@ -922,7 +985,12 @@ fun Root(l: Library) {
             backVelocity=0f
         }
     }
-    LaunchedEffect(l.screen){delay(220);committedPop=null}
+    LaunchedEffect(l.screen){
+        if(isDirectManagementScreen(l.screen)){
+            backProgress=0f;backVelocity=0f;gestureActive=false
+        }
+        delay(220);committedPop=null
+    }
     val track=backProgress
     SystemDisplay(l)
     val holder=rememberSaveableStateHolder()
@@ -950,7 +1018,7 @@ fun Root(l: Library) {
             }
         }
         else if(l.screen==Screen.Reader)Box(Modifier.fillMaxSize()){
-            if(track>.001f&&!l.reduce)Box(Modifier.fillMaxSize().background(sceneBrush()).safeDrawingPadding()
+            if(track>.001f&&!l.reduce&&!directBack)Box(Modifier.fillMaxSize().background(sceneBrush()).safeDrawingPadding()
                 .graphicsLayer{translationX=-(1f-track)*size.width*.25f*swipeSign}.clearAndSetSemantics{}){
                 StaticGlass{NavigationPreview(l,l.backPreview)}
             }
@@ -958,12 +1026,41 @@ fun Root(l: Library) {
                 if(!l.reduce)translationX=size.width*track*swipeSign
             }){Reader(l)}
         }
+        else if(isDirectManagementScreen(l.screen)){
+            // One actual page, one saveable-state owner, no outgoing/incoming
+            // overlap and no sampled RenderNode that could contain the last
+            // management screen for a frame. Other destinations keep animation.
+            val page=l.screen
+            StaticGlass{
+                Box(Modifier.fillMaxSize().background(background).nestedScroll(scroll),contentAlignment=Alignment.TopCenter){
+                    key(page){
+                        CompositionLocalProvider(LocalCoverPage provides page.name,
+                            LocalCoverRoute provides coverRoute,LocalGlassMenu provides glassMenu){
+                            Box(Modifier.fillMaxSize().safeDrawingPadding(),contentAlignment=Alignment.TopCenter){
+                                Box(Modifier.widthIn(max=840.dp).fillMaxSize()){
+                                    holder.SaveableStateProvider(page.name){PageBody(l,page)}
+                                }
+                            }
+                        }
+                    }
+                    if(compact>.01f&&page in rootTabs){
+                        ProgressiveEdgeVeil(Modifier.align(Alignment.TopCenter).fillMaxWidth().height(58.dp),compact)
+                    }
+                    if(page in rootTabs)Dock(l,Modifier.align(Alignment.BottomCenter),compact)
+                    if(l.importing||l.sourcesSaving)LinearProgressIndicator(
+                        Modifier.align(Alignment.TopCenter).statusBarsPadding().fillMaxWidth())
+                    // Keep the source row's in-page action menu, but with static
+                    // material: this branch never reads a previous RenderNode.
+                    AnchoredGlassMenu(glassMenu,Modifier.matchParentSize())
+                }
+            }
+        }
         else Layered(l,
             body={
                 Box(Modifier.fillMaxSize().nestedScroll(scroll).clipToBounds(),contentAlignment=Alignment.TopCenter){
                     // The preceding page is visible as the user pulls the current page.
                     val preview=l.backPreview
-                    if(track>.001f && l.screen!=Screen.Home && preview!=l.screen && !l.reduce)
+                    if(track>.001f && l.screen!=Screen.Home && preview!=l.screen && !l.reduce && !directBack)
                         Box(Modifier.fillMaxSize().background(sceneBrush()).graphicsLayer{
                             translationX=-(1f-track)*size.width*.25f*swipeSign
                         }.clearAndSetSemantics{}.safeDrawingPadding(),contentAlignment=Alignment.TopCenter){

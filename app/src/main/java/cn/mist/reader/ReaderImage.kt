@@ -98,8 +98,8 @@ internal class ReaderImageTransform(
 
 internal fun readerImageRequest(
     l: Library, path: String, profile: ReaderProfile, paged: Boolean,
-    half: Int = 0, retry: Int = 0, prefetch: Boolean = false,
-): ImageRequest = request(l, path, allowRollingCache = retry == 0 || l.offlineOnly).newBuilder().apply {
+    half: Int = 0, retry: Int = 0, prefetch: Boolean = false, forceRefresh: Boolean = false,
+): ImageRequest = request(l, path, allowRollingCache = (!forceRefresh && retry == 0) || l.offlineOnly).newBuilder().apply {
     // Look-ahead warms the disk cache without keeping large decoded manga pages in memory.
     // On-screen requests retain a higher-resolution but bounded decode.
     when {
@@ -111,10 +111,13 @@ internal fun readerImageRequest(
     allowHardware(!transform && profile.background != 2)
     if (prefetch) memoryCachePolicy(CachePolicy.DISABLED)
     if (transform) transformations(ReaderImageTransform(profile.crop, paged && profile.wide == 1, half))
-    if (retry > 0) {
+    val online = path.startsWith("/img?") && !l.offlineOnly
+    // Target a single refreshed page and leave other books/chapters' cache entries intact.
+    // Explicit offline reading may still use a cached network page without making a network call.
+    if (retry > 0 || (forceRefresh && (online || !path.startsWith("/img?")))) {
         memoryCachePolicy(CachePolicy.WRITE_ONLY)
         diskCachePolicy(CachePolicy.WRITE_ONLY)
-        addHeader("Cache-Control", "no-cache")
+        if (online) addHeader("Cache-Control", "no-cache")
     }
     if (l.incognito) {
         memoryCachePolicy(CachePolicy.DISABLED)
@@ -164,8 +167,8 @@ private fun averageEdge(drawable: android.graphics.drawable.Drawable): Color? {
 @Composable
 internal fun ReaderPage(
     l: Library, path: String, profile: ReaderProfile, paged: Boolean,
-    modifier: Modifier = Modifier, foreground: Boolean = true, onTap: (Float, Float) -> Unit,
-    onPalette: (Color) -> Unit = {},
+    modifier: Modifier = Modifier, foreground: Boolean = true, forceRefresh: Boolean = false,
+    onTap: (Float, Float) -> Unit, onPalette: (Color) -> Unit = {}, onFresh: () -> Unit = {},
 ) {
     var ratio by remember(path, profile.crop, profile.wide) {
         mutableFloatStateOf(if (paged) .73f else readerImageRatio(l, path, profile.crop))
@@ -179,8 +182,11 @@ internal fun ReaderPage(
     var failed by remember(path, profile.crop, profile.wide, half) { mutableStateOf(false) }
     var loading by remember(path, profile.crop, profile.wide, half, retry) { mutableStateOf(true) }
     val effect = remember(profile.filter) { pageFilter(profile.filter) }
-    val model = remember(path, profile.crop, profile.wide, profile.background, paged, half, retry, l.incognito, l.offlineOnly) {
-        readerImageRequest(l, path, profile, paged, half, retry)
+    // A successful forced mount writes fresh cache data. Keep that mount's policy stable and let
+    // a later mount use the newly warmed cache rather than repeatedly refetching the same page.
+    val freshMount = remember(path, l.requestId) { forceRefresh }
+    val model = remember(path, profile.crop, profile.wide, profile.background, paged, half, retry, l.incognito, l.offlineOnly, freshMount) {
+        readerImageRequest(l, path, profile, paged, half, retry, forceRefresh = freshMount)
     }
     val scope = rememberCoroutineScope()
     val onlinePage = path.startsWith("/img?") && !l.offlineOnly
@@ -294,6 +300,7 @@ internal fun ReaderPage(
                     onLoading = { loading = true },
                     onSuccess = {
                         loading = false
+                        if (freshMount) onFresh()
                         val d = it.result.drawable
                         val r = if (d.intrinsicWidth > 0 && d.intrinsicHeight > 0)
                             (d.intrinsicWidth.toFloat()/d.intrinsicHeight).coerceIn(.035f,12f) else ratio

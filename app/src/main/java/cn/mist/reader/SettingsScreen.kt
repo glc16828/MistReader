@@ -90,6 +90,7 @@ private val settingPalettes = listOf(
     SettingPalette("杏茶", Color(0xff925621)),
     SettingPalette("雾青", Color(0xff216f77)),
     SettingPalette("玫瑰", Color(0xff9b476b)),
+    SettingPalette("墨黑", Color(0xff242424)),
 )
 
 @Composable
@@ -101,12 +102,12 @@ private fun PalettePicker(selected:Int,choose:(Int)->Unit){
                     val index=row*4+column
                     val active=selected==index
                     Column(Modifier.weight(1f).clip(RoundedCornerShape(14.dp))
-                        .background(if(active)palette.swatch.copy(alpha=.095f)else Color.Transparent)
+                        .background(if(active)accent.copy(alpha=.095f)else Color.Transparent)
                         .selectable(selected=active,role=Role.RadioButton,onClick={choose(index)})
                         .padding(vertical=8.dp),
                         verticalArrangement=Arrangement.spacedBy(5.dp),horizontalAlignment=Alignment.CenterHorizontally){
                         Box(Modifier.size(34.dp).border(1.dp,
-                            if(active)palette.swatch else Color.Transparent,CircleShape)
+                            if(active)accent else if(index==7)mute.copy(alpha=.42f) else Color.Transparent,CircleShape)
                             .padding(3.dp).clip(CircleShape).background(palette.swatch),
                             contentAlignment=Alignment.Center){
                             if(active)Icon(Icons.Rounded.Check,null,tint=Color.White,modifier=Modifier.size(17.dp))
@@ -131,7 +132,7 @@ private fun openProjectPage(l:Library,url:String){
 fun Settings(l: Library) {
     val look=l.host.appearance
     var section by rememberSaveable{mutableStateOf("")}
-    BackHandler(!LocalNavigationPreview.current&&section.isNotEmpty()){section=""}
+    BackHandler(!LocalNavigationPreview.current&&l.screen==Screen.Settings&&section.isNotEmpty()){section=""}
     val export=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")){it?.let(l::exportBackup)}
     val restore=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){it?.let(l::restoreBackup)}
     var restoreConfirm by remember{mutableStateOf(false)}
@@ -158,8 +159,10 @@ fun Settings(l: Library) {
             Text(settingsDestinations.firstOrNull{it.key==section}?.title.orEmpty(),
                 fontSize=27.sp,fontWeight=FontWeight.Bold)
         }
-        val pageScroll=rememberScrollState()
-        LaunchedEffect(section){pageScroll.scrollTo(0)}
+        // A new settings section starts at its own scroll origin immediately.
+        // Resetting the previous ScrollState in LaunchedEffect could display one frame
+        // at the old offset while the shorter menu was already on screen.
+        val pageScroll=key(section){rememberScrollState()}
         Column(Modifier.weight(1f).verticalScroll(pageScroll).then(inset).padding(bottom=112.dp),
             verticalArrangement=Arrangement.spacedBy(12.dp)){
             when(section){
