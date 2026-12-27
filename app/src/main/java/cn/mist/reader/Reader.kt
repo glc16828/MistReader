@@ -21,10 +21,10 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.*
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
@@ -40,11 +40,22 @@ fun Detail(l: Library) {
     val chapters = l.chapters
     var reverse by rememberSaveable(b.id) { mutableStateOf(false) }
     var term by rememberSaveable(b.id) { mutableStateOf("") }
+    var chapterFilter by rememberSaveable(b.id) { mutableIntStateOf(0) }
+    var chapterMenu by remember(b.id) { mutableStateOf<Int?>(null) }
+    val read = l.bookMeta[b.id]?.read.orEmpty()
+    val downloads = l.saved.filter { it.book.id == b.id }.map { chapterKey(it.chapter) }.toSet()
     val indices =
-        remember(chapters, term, reverse) {
-            chapters.indices
-                .filter { chapters[it].name.contains(term, true) }
-                .let { if (reverse) it.asReversed() else it }
+        remember(chapters, term, reverse, chapterFilter, read, downloads) {
+            chapters.indices.filter { index ->
+                val chapter = chapters[index]
+                val key = chapterKey(chapter)
+                chapter.name.contains(term, true) && when (chapterFilter) {
+                    1 -> key !in read
+                    2 -> key in read
+                    3 -> key in downloads
+                    else -> true
+                }
+            }.let { if (reverse) it.asReversed() else it }
         }
     val state = rememberLazyGridState()
     val scope = rememberCoroutineScope()
@@ -108,6 +119,11 @@ fun Detail(l: Library) {
                                 if (l.offlineOnly) l.go(Screen.Downloads) else l.sheet = "download"
                             }
                     }
+                    if (b.sid.isNotBlank()) Row(verticalAlignment = Alignment.CenterVertically) {
+                        Small(b.source.ifBlank { "在线图源" })
+                        Spacer(Modifier.weight(1f))
+                        Link("换源") { if (!l.busy) { l.sheet = "alternatives"; l.findAlternatives(b) } }
+                    }
                     if (l.progress.isNotEmpty()) Link(l.progress) { l.go(Screen.Downloads) }
                     if (l.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                     if (l.error.isNotBlank()) {
@@ -121,6 +137,7 @@ fun Detail(l: Library) {
                             if (r != null)
                                 Link("定位") {
                                     term = ""
+                                    chapterFilter = 0
                                     scope.launch {
                                         delay(65)
                                         val i = chapters.indexOfFirst { it.url == r.chapter.url }
@@ -134,23 +151,38 @@ fun Detail(l: Library) {
                         }
                     }
                     if (chapters.size > 5) Field(term, "按章节名筛选") { term = it }
+                    if (chapters.size > 1) {
+                        Filters(listOf("全部", "未读", "已读", "已下载"), chapterFilter) { chapterFilter = it }
+                        Small("未读 ${chapters.count { chapterKey(it) !in read }} 话 · 长按章节更多操作")
+                        Row {
+                            Link("全部标已读") { chapterMenu = -1 }
+                            Link("全部标未读") { chapterMenu = -2 }
+                        }
+                    }
                 }
             }
             items(indices) { i ->
                 val c = chapters[i]
                 val current = c.url == r?.chapter?.url
-                val saved = l.saved.any { it.book.id == b.id && it.chapter.url == c.url }
+                val saved = chapterKey(c) in downloads
+                val finished = chapterKey(c) in read
                 Row(
                     Modifier.clip(RoundedCornerShape(15.dp))
                         .background(if (current) accent.copy(.12f) else card)
-                        .clickable { l.read(i, if (current) r?.page ?: 0 else 0) }
+                        .combinedClickable(
+                            onClick = {
+                                val page = if (current) r?.page ?: 0 else 0
+                                l.read(i, page, if (current) readerScrollFor(l, c, page) else 0)
+                            },
+                            onLongClick = { chapterMenu = i },
+                        )
                         .padding(12.dp, 15.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
                         c.name,
                         Modifier.weight(1f),
-                        color = if (current) accent else LocalContentColor.current,
+                        color = if (current) accent else LocalContentColor.current.copy(alpha = if (finished) .58f else 1f),
                         fontSize = 14.sp,
                         lineHeight = 18.sp,
                         maxLines = 2,
@@ -158,48 +190,128 @@ fun Detail(l: Library) {
                     )
                     if (saved)
                         Icon(Icons.Rounded.OfflinePin, "已下载", Modifier.size(16.dp), tint = accent)
+                    else if (finished)
+                        Icon(Icons.Rounded.Check, "已读", Modifier.size(15.dp), tint = LocalContentColor.current.copy(.55f))
                 }
             }
         }
     }
+    chapterMenu?.let { selected ->
+        val c = chapters.getOrNull(selected)
+        val all = selected < 0
+        val markRead = if (all) selected == -1 else c?.let { chapterKey(it) !in read } == true
+        AlertDialog(
+            onDismissRequest = { chapterMenu = null },
+            title = { Text(if (all) "目录阅读状态" else c?.name.orEmpty()) },
+            text = {
+                Column {
+                    Text(if (all) "将全部 ${chapters.size} 话标记为${if (markRead) "已读" else "未读"}？"
+                        else "更新此话阅读状态")
+                    if (!all && c != null && chapterKey(c) !in downloads && b.sid.isNotBlank())
+                        Link("下载此话") { l.download(listOf(selected)); chapterMenu = null }
+                }
+            },
+            confirmButton = {
+                Link(if (markRead) "标记已读" else "标记未读") {
+                    l.markChapters(b, if (all) chapters else listOfNotNull(c), markRead)
+                    chapterMenu = null
+                }
+            },
+            dismissButton = { Link("取消") { chapterMenu = null } }
+        )
+    }
 }
 
 @Composable
-fun ReaderOptions(l: Library) {
+fun ReaderOptions(l: Library, perBook: Boolean = false) {
+    val state = readerState(l)
+    val p = state.profile
+    if (perBook) {
+        Option("此作品独立设置", state.independent, "阅读方式、亮度及手势独立保存") {
+            enableIndependentReaderProfile(l, it)
+        }
+    }
+    Small("阅读预设")
+    Filters(listOf("漫画", "条漫", "横屏双页"), -1) { i ->
+        changeReaderProfile(l) { p ->
+            when (i) {
+                0 -> p.copy(mode = 2, fit = 0, crop = true, wide = 0)
+                1 -> p.copy(mode = 0, fit = 1, crop = false, gap = false, wide = 0)
+                else -> p.copy(mode = 4, fit = 0, coverSingle = true, crop = false, wide = 0)
+            }
+        }
+    }
     Small("阅读方式")
-    Filters(listOf("条漫", "向左翻", "向右翻"), l.mode) {
-        l.mode = it
-        l.prefs.edit().putInt("mode", it).apply()
-        l.autoScroll = 0
+    Filters(listOf("条漫", "向左翻", "向右翻", "自动双页·左", "自动双页·右", "双页·左", "双页·右", "纵向分页"), p.mode) {
+        changeReaderProfile(l) { old -> old.copy(mode = it) }
+    }
+    if (p.mode in 3..6) Option("封面独立显示", p.coverSingle, "双页阅读时首张封面占一屏") {
+        changeReaderProfile(l) { old -> old.copy(coverSingle = it) }
+    }
+    if (p.mode != 0) {
+        Small("页面缩放")
+        Filters(listOf("适应屏幕", "适应宽度", "适应高度", "填充屏幕"), p.fit) {
+            changeReaderProfile(l) { old -> old.copy(fit = it) }
+        }
+        Small("横向宽图")
+        Filters(listOf("原样显示", "自动旋转", "分左右半页"), p.wide) {
+            changeReaderProfile(l) { old -> old.copy(wide = it) }
+        }
+    }
+    Option("智能裁白边", p.crop, "仅裁切连续纯色边缘，保留画面内容") {
+        changeReaderProfile(l) { old -> old.copy(crop = it) }
+    }
+    Small("触控翻页")
+    Filters(listOf("左右边缘", "上下边缘", "仅滑动"), p.tapZones) {
+        changeReaderProfile(l) { old -> old.copy(tapZones = it) }
+    }
+    Option("双击缩放", p.doubleTap, "再次双击恢复原大小") {
+        changeReaderProfile(l) { old -> old.copy(doubleTap = it) }
+    }
+    Small("屏幕方向")
+    Filters(listOf("跟随系统", "固定竖屏", "固定横屏"), p.orientation) {
+        changeReaderProfile(l) { old -> old.copy(orientation = it) }
+    }
+    Small("翻页动画")
+    Filters(listOf("平滑滑动", "立即跳转"), p.animation) {
+        changeReaderProfile(l) { old -> old.copy(animation = it) }
+    }
+    Small("阅读背景")
+    Filters(listOf("纯黑", "纯白", "跟随画面", "暖灰"), p.background) {
+        changeReaderProfile(l) { old -> old.copy(background = it) }
+    }
+    Small("画面滤镜")
+    Filters(listOf("原色", "暖色护眼", "灰阶", "黑白增强"), p.filter) {
+        changeReaderProfile(l) { old -> old.copy(filter = it) }
     }
     Small("阅读亮度")
-    Filters(listOf("自动感光", "跟随系统", "手动"), l.light) {
-        l.light = it
-        l.prefs.edit().putInt("light", it).apply()
+    Filters(listOf("自动感光", "跟随系统", "手动"), p.light) {
+        changeReaderProfile(l) { old -> old.copy(light = it) }
     }
-    if (l.light == 2)
-        Slider(
-            l.manual,
-            { l.manual = it },
-            valueRange = .025f..1f,
-            onValueChangeFinished = { l.prefs.edit().putFloat("manual", l.manual).apply() },
-        )
-    if (l.light == 0) Small("根据环境光调整，无传感器时跟随系统")
-    Option("音量键翻页", l.volume, "音量减前进，音量加后退") {
-        l.volume = it
-        l.toggle("volume", it)
+    if (p.light == 2) {
+        var manual by remember(p.manual) { mutableFloatStateOf(p.manual) }
+        LiquidSlider(manual, { manual = it; l.manual = it }, valueRange = .025f..1f,
+            onValueChangeFinished = { changeReaderProfile(l) { old -> old.copy(manual = manual) } })
     }
-    Option("隐藏工具栏时显示页码", l.showPage) {
-        l.showPage = it
-        l.toggle("showPage", it)
+    if (p.light == 0) Small("根据环境光调整，无传感器时跟随系统")
+    Option("音量键翻页", p.volume, "音量减前进，音量加后退") {
+        changeReaderProfile(l) { old -> old.copy(volume = it) }
     }
-    Option("条漫页间留白", l.gap) {
-        l.gap = it
-        l.toggle("gap", it)
+    Option("隐藏工具栏时显示页码", p.showPage) {
+        changeReaderProfile(l) { old -> old.copy(showPage = it) }
     }
-    Option("翻到末页后衔接下一话", l.flip) {
-        l.flip = it
-        l.toggle("flip", it)
+    Option("条漫页间留白", p.gap) {
+        changeReaderProfile(l) { old -> old.copy(gap = it) }
+    }
+    Option("翻到末页后衔接下一话", p.flip) {
+        changeReaderProfile(l) { old -> old.copy(flip = it) }
+    }
+    Small("预加载画页")
+    Filters(listOf("关闭", "1 页", "2 页", "3 页"), p.preload) {
+        changeReaderProfile(l) { old -> old.copy(preload = it) }
+    }
+    Option("仅 Wi-Fi 预加载", p.wifiPreload, "移动数据下只加载当前阅读内容") {
+        changeReaderProfile(l) { old -> old.copy(wifiPreload = it) }
     }
 }
 
@@ -221,37 +333,97 @@ fun ReaderDialogs(l: Library) {
                             if (it > 0) dismiss()
                         }
                     }
-                    ReaderOptions(l)
+                    ReaderOptions(l, true)
                     if (b.sid.isNotBlank() && !l.offlineOnly) Link("下载章节") { l.sheet = "download" }
                 }
             }
-        "seek" -> {
-            var text by remember { mutableStateOf("") }
-            AlertDialog(
-                onDismissRequest = dismiss,
-                title = { Text("跳转至第几页？") },
-                text = {
-                    OutlinedTextField(
-                        text,
-                        { text = it.filter { c -> c.isDigit() }.take(7) },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        placeholder = { Text("1 – ${l.pages.size}") },
-                    )
-                },
-                confirmButton = {
-                    Link("跳转") {
-                        val i = (text.toIntOrNull() ?: 0) - 1
-                        if (i in l.pages.indices) {
-                            l.pos = i
-                            l.requestId++
-                            dismiss()
-                            l.saveHistory()
-                        } else l.notify("请输入有效页码")
+        "seek" -> Panel("画页导航", dismiss) {
+            var text by remember { mutableStateOf((l.pos + 1).toString()) }
+            fun jump(i: Int) {
+                if (i !in l.pages.indices) { l.notify("请输入有效页码"); return }
+                l.pos = i
+                l.scrollOffset = 0
+                storeReaderScroll(l, l.chapters[l.part], i, 0)
+                l.requestId++
+                dismiss()
+                l.saveHistory()
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    text, { text = it.filter { c -> c.isDigit() }.take(7) },
+                    modifier = Modifier.weight(1f), singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    label = { Text("页码 1–${l.pages.size}") }
+                )
+                Link("跳转") { jump((text.toIntOrNull() ?: 0) - 1) }
+            }
+            Spacer(Modifier.height(9.dp))
+            val thumbnails = rememberLazyGridState(l.pos.coerceIn(0, (l.pages.size - 1).coerceAtLeast(0)))
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(82.dp),
+                state = thumbnails,
+                modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),
+                horizontalArrangement = Arrangement.spacedBy(9.dp),
+                verticalArrangement = Arrangement.spacedBy(9.dp)
+            ) {
+                items(l.pages.size) { index ->
+                    val current = index == l.pos
+                    Column(
+                        Modifier.clip(rounded)
+                            .background(if (current) accent.copy(.17f) else card)
+                            .clickable { jump(index) }.padding(4.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        AsyncImage(
+                            remember(l.pages[index]) {
+                                request(l, l.pages[index]).newBuilder().size(180, 270).build()
+                            }, "第 ${index + 1} 页", imageLoader = l.host.images,
+                            modifier = Modifier.fillMaxWidth().aspectRatio(.7f),
+                            contentScale = ContentScale.Fit
+                        )
+                        Text("${index + 1}", color = if (current) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 11.sp, modifier = Modifier.padding(3.dp))
                     }
-                },
-                dismissButton = { Link("取消", dismiss) },
-            )
+                }
+            }
+        }
+        "alternatives" -> {
+            DisposableEffect(Unit) { onDispose { l.cancelAlternatives() } }
+            Panel("选择其他图源", dismiss) {
+                var target by remember(b.id) { mutableStateOf<Book?>(null) }
+                val chosen = target
+                if (chosen != null) {
+                    Hint("将《${b.title}》的进度迁移至来自 ${chosen.source} 的《${chosen.title}》。仅迁移名称唯一匹配的章节；原收藏、书签和已下载内容均保留。")
+                    Row {
+                        Link("返回候选列表") { if (!l.busy) target = null }
+                        Button(onClick = { l.migrateTo(chosen) }, enabled = !l.busy) {
+                            Text(if (l.busy) "迁移中…" else "确认换源")
+                        }
+                    }
+                } else {
+                    Hint("在已启用的其他图源中查找同名作品。请核对封面、标题与来源。")
+                    if (l.findingAlternatives) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    else if (l.alternatives.isEmpty()) {
+                        Hint("未找到其他同名作品，可启用更多图源再试。")
+                        Link("重试") { l.findAlternatives(b) }
+                    }
+                    LazyColumn(Modifier.heightIn(max = 390.dp)) {
+                        items(l.alternatives) { alternative ->
+                            Row(
+                                Modifier.fillMaxWidth().clip(rounded).clickable { target = alternative }.padding(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Cover(l, alternative, Modifier.size(47.dp,64.dp).clip(rounded))
+                                Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                                    Line(alternative.title, true)
+                                    Small(alternative.source)
+                                    if (alternative.author.isNotBlank()) Small(alternative.author)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         "marks" ->
             Panel("我的书签", dismiss) {
@@ -282,7 +454,9 @@ fun ReaderDialogs(l: Library) {
             Panel("离线阅读", dismiss) {
                 val available =
                     l.chapters.indices.filter { i ->
-                        l.saved.none { it.book.id == b.id && it.chapter.url == l.chapters[i].url }
+                        val key = chapterKey(l.chapters[i])
+                        l.saved.none { it.book.id == b.id && chapterKey(it.chapter) == key } &&
+                            l.queue.none { it.book.id == b.id && chapterKey(it.chapter) == key }
                     }
                 val current =
                     l.chapters.indexOfFirst { c ->
@@ -295,7 +469,7 @@ fun ReaderDialogs(l: Library) {
                 }
                 if (l.progress.isNotEmpty()) {
                     Small(l.progress)
-                    Link("取消下载") { l.transfer?.cancel() }
+                    Link("暂停队列") { l.pauseDownloads() }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Link("已下载") { l.go(Screen.Downloads) }
@@ -308,7 +482,7 @@ fun ReaderDialogs(l: Library) {
                             l.download(chosen.sorted())
                             dismiss()
                         },
-                        enabled = l.progress.isEmpty() && chosen.isNotEmpty(),
+                        enabled = chosen.isNotEmpty(),
                     ) {
                         Text("下载 ${chosen.size} 话")
                     }
@@ -325,7 +499,8 @@ fun ReaderDialogs(l: Library) {
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Box(Modifier.weight(1f)) { Line(l.chapters[i].name) }
-                            if (i in available) Checkbox(i in chosen, null) else Small("已保存")
+                            if (i in available) Checkbox(i in chosen, null)
+                            else Small(if (l.queue.any { it.book.id == b.id && chapterKey(it.chapter) == chapterKey(l.chapters[i]) }) "已加入队列" else "已保存")
                         }
                     }
                 }
@@ -334,137 +509,151 @@ fun ReaderDialogs(l: Library) {
 }
 
 @Composable
-fun Picture(l: Library, path: String, mod: Modifier, single: Boolean) {
-    var retry by remember(path) { mutableIntStateOf(0) }
-    var failed by remember(path) { mutableStateOf(false) }
-    var ratio by remember(path) { mutableFloatStateOf(.73f) }
-    val model =
-        remember(path, retry) {
-            request(l, path)
-                .newBuilder()
-                .apply { if (single) size(1800, 3000) else size(1500, 9000) }
-                .build()
-        }
-    Box(
-        mod.then(
-            if (single) Modifier.fillMaxSize() else Modifier.fillMaxWidth().aspectRatio(ratio)
-        ),
-        contentAlignment = Alignment.Center,
-    ) {
-        if (failed)
-            TextButton(
-                onClick = {
-                    retry++
-                    failed = false
-                }
-            ) {
-                Text("加载失败 · 点击重试", color = Color.White)
-            }
-        else
-            AsyncImage(
-                model,
-                null,
-                imageLoader = l.host.images,
-                modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Fit,
-                onSuccess = {
-                    val d = it.result.drawable
-                    if (d.intrinsicHeight > 0 && d.intrinsicWidth > 0)
-                        ratio = d.intrinsicWidth.toFloat() / d.intrinsicHeight
-                },
-                onError = { failed = true },
-            )
-    }
-}
-
-@Composable
-fun ZoomPage(l: Library, path: String, single: Boolean = true) {
-    var zoom by remember(path) { mutableFloatStateOf(1f) }
-    var offset by remember(path) { mutableStateOf(Offset.Zero) }
-    BoxWithConstraints(
-        (if (single) Modifier.fillMaxSize() else Modifier.fillMaxWidth()).clipToBounds()
-    ) {
-        val w = constraints.maxWidth
-        val h = if (single) constraints.maxHeight else w * 2
-        val transform = rememberTransformableState { z, pan, _ ->
-            zoom = (zoom * z).coerceIn(1f, 4f)
-            val dx = w * (zoom - 1) / 2
-            val dy = h * (zoom - 1) / 2
-            offset =
-                Offset((offset.x + pan.x).coerceIn(-dx, dx), (offset.y + pan.y).coerceIn(-dy, dy))
-        }
-        Picture(
-            l,
-            path,
-            Modifier.graphicsLayer {
-                    scaleX = zoom
-                    scaleY = zoom
-                    translationX = offset.x
-                    translationY = offset.y
-                }
-                .transformable(transform, canPan = { zoom > 1f }),
-            single,
-        )
-    }
-}
-
-@Composable
 fun Reader(l: Library) {
-    Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
-        if (l.busy) CircularProgressIndicator(color = Color.White)
+    val profile = readerState(l).profile
+    val background = when (profile.background) { 1 -> Color.White; 3 -> Color(0xff39322d); else -> Color.Black }
+    Box(Modifier.fillMaxSize().background(background), contentAlignment = Alignment.Center) {
+        if (l.busy) CircularProgressIndicator(color = if (profile.background == 1) Color.Black else Color.White)
         else if (l.error.isNotEmpty()) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(l.error, color = Color.White)
+                Text(l.error, color = if (profile.background == 1) Color.Black else Color.White)
                 Link("重试") { l.read(l.part) }
                 Link("返回目录") { l.back() }
             }
-        } else if (l.pages.isNotEmpty()) key(l.requestId, l.mode) { Reading(l) }
+        } else if (l.pages.isNotEmpty()) {
+            val landscape = LocalConfiguration.current.screenWidthDp > LocalConfiguration.current.screenHeightDp
+            key(l.requestId, profile.mode, readerUsesDouble(profile.mode, landscape), profile.coverSingle) {
+                Reading(l, landscape)
+            }
+        }
     }
 }
 
+@OptIn(kotlinx.coroutines.FlowPreview::class)
 @Composable
-private fun Reading(l: Library) {
+private fun Reading(l: Library, landscape: Boolean) {
     var tools by remember { mutableStateOf(true) }
     val images = l.pages
     val chapter = l.chapters[l.part]
-    val start = remember { l.pos }
-    val list = rememberLazyListState(start)
-    val pager = rememberPagerState(start) { images.size }
-    val single = l.mode != 0
+    val bookId = l.current.id
+    val readRequest = l.requestId
+    val profile = readerState(l).profile
+    val single = profile.mode != 0
+    val rtl = readerRtl(profile.mode)
+    val double = readerUsesDouble(profile.mode, landscape)
+    val spreads = remember(images.size, double, profile.coverSingle) {
+        readerSpreads(images.size, double, profile.coverSingle)
+    }
+    val start = remember { l.pos.coerceIn(images.indices) }
+    val startOffset = remember { if (single) 0 else l.scrollOffset.coerceAtLeast(0) }
+    val list = rememberLazyListState(start, startOffset)
+    val spreadStart = remember { spreads.indexOfFirst { start in it }.coerceAtLeast(0) }
+    val pager = rememberPagerState(spreadStart) { spreads.size }
     val scope = rememberCoroutineScope()
+    var palette by remember { mutableStateOf(Color(0xff17171c)) }
+    val backColor by animateColorAsState(
+        targetValue = when (profile.background) {
+            1 -> Color.White
+            2 -> palette
+            3 -> Color(0xff39322d)
+            else -> Color.Black
+        },
+        animationSpec = if (l.reduce) snap() else tween(280),
+        label = "阅读背景颜色"
+    )
+    val fadeText = if (backColor.luminance() > .5f) Color.Black else Color.White
+
     fun move(i: Int) {
         if (i !in images.indices) {
-            if (l.flip && i >= images.size && l.part < l.chapters.lastIndex) l.read(l.part + 1)
+            if (profile.flip && i >= images.size && l.part < l.chapters.lastIndex) l.read(l.part + 1)
             else l.notify(if (i < 0) "已是第一页" else "已是最后一页")
             return
         }
         scope.launch {
             if (single) {
-                if (l.reduce) pager.scrollToPage(i) else pager.animateScrollToPage(i)
-            } else list.scrollToItem(i)
+                val group = spreads.indexOfFirst { i in it }.coerceAtLeast(0)
+                if (l.reduce || profile.animation == 1) pager.scrollToPage(group)
+                else pager.animateScrollToPage(group)
+                l.pos = i
+                l.scrollOffset = 0
+                storeReaderScrollFor(l, bookId, chapter, i, 0)
+                l.saveHistory()
+            } else {
+                list.scrollToItem(i)
+            }
         }
     }
-    LaunchedEffect(Unit) {
+    fun step(delta: Int) {
+        if (!single) { move(l.pos + delta); return }
+        val group = pager.currentPage + delta
+        if (group in spreads.indices) move(spreads[group].first())
+        else move(if (delta < 0) -1 else images.size)
+    }
+    fun toggleTools() {
+        if (l.autoScroll > 0) l.autoScroll = 0
+        tools = !tools
+    }
+    fun tapPage(x: Float, y: Float) {
+        if (!single || profile.tapZones == 2) { toggleTools(); return }
+        if (profile.tapZones == 1) when {
+            y < .25f -> step(-1)
+            y > .75f -> step(1)
+            else -> toggleTools()
+        }
+        else when {
+            x < .28f -> step(if (rtl) 1 else -1)
+            x > .72f -> step(if (rtl) -1 else 1)
+            else -> toggleTools()
+        }
+    }
+    // Update visible page immediately, but persist exact scroll offsets after scrolling settles.
+    // A short strip fitting entirely within the viewport does not become "last page" on open.
+    LaunchedEffect(single, list, pager, spreads) {
         snapshotFlow {
-                if (single) pager.settledPage
-                else if (list.layoutInfo.totalItemsCount > 0 && !list.canScrollForward)
-                    images.lastIndex
-                else list.firstVisibleItemIndex.coerceIn(images.indices)
-            }
-            .distinctUntilChanged()
-            .collect { i ->
-                if (l.pos != i) {
-                    l.pos = i
+            if (single) {
+                val group = spreads[pager.settledPage.coerceIn(spreads.indices)]
+                (l.pos.takeIf { it in group } ?: group.first()) to 0
+            } else list.firstVisibleItemIndex.coerceIn(images.indices) to list.firstVisibleItemScrollOffset
+        }.distinctUntilChanged().collect { (i, offset) ->
+            val changed = l.pos != i
+            l.pos = i
+            l.scrollOffset = offset
+            if (changed) l.saveHistory()
+        }
+    }
+    LaunchedEffect(single, list, pager) {
+        snapshotFlow { l.pos to l.scrollOffset }.distinctUntilChanged().debounce(350)
+            .collect { (i, offset) ->
+                if (i in images.indices) {
+                    storeReaderScrollFor(l, bookId, chapter, i, if (single) 0 else offset)
                     l.saveHistory()
                 }
             }
     }
-    LaunchedEffect(Unit) { l.host.keys.collect { move(l.pos + it) } }
-    LaunchedEffect(l.autoScroll, l.sheet) {
+    DisposableEffect(bookId, chapter, single, list, pager) {
+        onDispose {
+            // Capture the old list/pager itself; Library may already have switched to another chapter.
+            if (!single && (l.requestId == readRequest || l.current.id != bookId ||
+                    l.chapters.getOrNull(l.part) != chapter)) {
+                val i = list.firstVisibleItemIndex.coerceIn(images.indices)
+                val offset = list.firstVisibleItemScrollOffset
+                storeReaderScrollFor(l, bookId, chapter, i, offset)
+                if (l.requestId == readRequest && l.current.id == bookId &&
+                    l.chapters.getOrNull(l.part) == chapter && l.pages === images) {
+                    l.pos = i
+                    l.scrollOffset = offset
+                    l.saveHistory()
+                }
+            }
+        }
+    }
+    val latestStep by rememberUpdatedState<(Int) -> Unit> { step(it) }
+    LaunchedEffect(Unit) { l.host.keys.collect { latestStep(it) } }
+    LaunchedEffect(l.autoScroll, l.sheet, single) {
         if (l.autoScroll > 0 && l.sheet.isEmpty() && !single) {
             tools = false
-            val rate =
-                listOf(0f, 25f, 48f, 85f)[l.autoScroll] * l.host.resources.displayMetrics.density
+            val rate = listOf(0f, 25f, 48f, 85f)[l.autoScroll.coerceIn(0,3)] *
+                l.host.resources.displayMetrics.density
             var t = withFrameNanos { it }
             while (isActive) {
                 val now = withFrameNanos { it }
@@ -478,49 +667,60 @@ private fun Reading(l: Library) {
             }
         }
     }
+    // Small, cancellable look-ahead. Do not request pages from a mobile network when Wi-Fi only is set.
+    LaunchedEffect(l.pos, profile.preload, profile.wifiPreload, profile.crop, profile.wide, single) {
+        if (profile.preload > 0 && (!profile.wifiPreload || readerWifiConnected(l))) {
+            delay(220)
+            val last = if (single) spreads.getOrNull(pager.settledPage)?.last() ?: l.pos else l.pos
+            for (i in last + 1..minOf(images.lastIndex, last + profile.preload)) {
+                if (!isActive || (profile.wifiPreload && !readerWifiConnected(l))) break
+                if (!l.offlineOnly || !images[i].startsWith("/img?"))
+                    l.host.images.execute(readerImageRequest(l, images[i], profile, single))
+            }
+        }
+    }
+    @Composable fun Spread(index: Int) {
+        val pages = spreads[index].let { if (rtl && it.size > 1) it.asReversed() else it }
+        Row(Modifier.fillMaxSize()) {
+            pages.forEachIndexed { pane, i ->
+                ReaderPage(
+                    l, images[i], profile, true,
+                    Modifier.weight(1f).fillMaxHeight(),
+                    onTap = { x,y -> tapPage((pane + x) / pages.size, y) },
+                    onPalette = { if (i == l.pos) palette = it }
+                )
+            }
+        }
+    }
+
     Layered(
         l,
         body = {
-            Box(
-                Modifier.fillMaxSize().background(Color.Black).pointerInput(single, l.mode) {
-                    detectTapGestures { point ->
-                        val direction = if (l.mode == 2) -1 else 1
-                        when {
-                            single && point.x < size.width * .28f -> move(l.pos - direction)
-                            single && point.x > size.width * .72f -> move(l.pos + direction)
-                            else -> {
-                                if (l.autoScroll > 0) l.autoScroll = 0
-                                tools = !tools
-                            }
+            Box(Modifier.fillMaxSize().background(backColor)) {
+                if (single) {
+                    if (profile.mode == 7)
+                        VerticalPager(state = pager, modifier = Modifier.fillMaxSize()) { Spread(it) }
+                    else HorizontalPager(
+                        state = pager, reverseLayout = rtl, modifier = Modifier.fillMaxSize()
+                    ) { Spread(it) }
+                } else LazyColumn(
+                    state = list, verticalArrangement = Arrangement.spacedBy(if (profile.gap) 8.dp else 0.dp)
+                ) {
+                    items(images.size) { i ->
+                        ReaderPage(l, images[i], profile, false,
+                            onTap = { _,_ -> toggleTools() },
+                            onPalette = { if (i == l.pos) palette = it })
+                    }
+                    item {
+                        Box(
+                            Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 164.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (l.part < l.chapters.lastIndex) Link("下一话") { l.read(l.part + 1) }
+                            else Link("已读完 · 返回目录") { l.back() }
                         }
                     }
                 }
-            ) {
-                if (single)
-                    HorizontalPager(
-                        state = pager,
-                        reverseLayout = l.mode == 2,
-                        modifier = Modifier.fillMaxSize(),
-                    ) { i ->
-                        ZoomPage(l, images[i])
-                    }
-                else
-                    LazyColumn(
-                        state = list,
-                        verticalArrangement = Arrangement.spacedBy(if (l.gap) 8.dp else 0.dp),
-                    ) {
-                        items(images.size) { i -> ZoomPage(l, images[i], false) }
-                        item {
-                            Box(
-                                Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 164.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                if (l.part < l.chapters.lastIndex)
-                                    Link("下一话") { l.read(l.part + 1) }
-                                else Link("已读完 · 返回目录") { l.back() }
-                            }
-                        }
-                    }
             }
         },
         overlay = {
@@ -595,7 +795,7 @@ private fun Reading(l: Library) {
                                     ) {
                                         l.read(l.part - 1)
                                     }
-                                    Slider(
+                                    LiquidSlider(
                                         sliding ?: l.pos.toFloat(),
                                         { sliding = it },
                                         Modifier.weight(1f),
@@ -605,12 +805,6 @@ private fun Reading(l: Library) {
                                             sliding?.let { move(it.toInt()) }
                                             sliding = null
                                         },
-                                        colors =
-                                            SliderDefaults.colors(
-                                                thumbColor = Color.White,
-                                                activeTrackColor = Color(0xffff647e),
-                                                inactiveTrackColor = Color.White.copy(.26f),
-                                            ),
                                     )
                                     Text(
                                         "${(sliding?.toInt()?:l.pos)+1} / ${images.size}",
@@ -649,16 +843,9 @@ private fun Reading(l: Library) {
                                                 .clickable {
                                                     when (i) {
                                                         0 -> l.back()
-                                                        1 -> move(l.pos - 1)
-                                                        2 -> {
-                                                            l.mode = if (single) 0 else 1
-                                                            l.prefs
-                                                                .edit()
-                                                                .putInt("mode", l.mode)
-                                                                .apply()
-                                                            l.autoScroll = 0
-                                                        }
-                                                        3 -> move(l.pos + 1)
+                                                        1 -> step(-1)
+                                                        2 -> changeReaderProfile(l) { it.copy(mode = if (single) 0 else 1) }
+                                                        3 -> step(1)
                                                         4 -> l.sheet = "reader"
                                                     }
                                                 }

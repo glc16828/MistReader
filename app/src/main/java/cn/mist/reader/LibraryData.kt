@@ -1,0 +1,192 @@
+package cn.mist.reader
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.Uri
+import android.util.AtomicFile
+import com.google.gson.*
+import com.google.gson.reflect.TypeToken
+import java.io.File
+import java.io.OutputStreamWriter
+import java.util.Locale
+
+/** Extra metadata is keyed by stable book/chapter identity; existing v3 records remain compatible. */
+data class BookMeta(
+    val categories: List<String> = emptyList(),
+    val status: String = "待看",
+    val read: Set<String> = emptySet(),
+    val chapterCount: Int = 0,
+    val unread: Int = 0,
+    val known: Set<String> = emptySet(),
+)
+
+fun chapterKey(chapter: Chapter) = chapter.url.ifBlank { chapter.name }
+
+data class SourceHealth(val status: String, val detail: String = "", val ms: Long = 0)
+
+data class DownloadTask(
+    val id: String,
+    val book: Book,
+    val chapter: Chapter,
+    val order: Int,
+    val status: String = "等待",
+    val completed: Int = 0,
+    val total: Int = 0,
+    val error: String = "",
+    val urls: List<String> = emptyList(),
+)
+
+data class ReaderBackup(
+    val version: Int = 1,
+    val providers: List<Provider> = emptyList(),
+    val shelf: List<Book> = emptyList(),
+    val history: List<Spot> = emptyList(),
+    val marks: List<Spot> = emptyList(),
+    val categories: List<String> = emptyList(),
+    val metadata: Map<String, BookMeta> = emptyMap(),
+    val settings: Map<String, JsonElement> = emptyMap(),
+)
+
+fun writeAtomic(file: AtomicFile, value: Any) {
+    val out = file.startWrite()
+    var finished=false
+    try {
+        val digest=java.security.MessageDigest.getInstance("SHA-256")
+        val writer=OutputStreamWriter(java.security.DigestOutputStream(out,digest),Charsets.UTF_8)
+        gson.toJson(value,writer)
+        writer.flush()
+        file.finishWrite(out)
+        finished=true
+        // AtomicFile may report a failed rename in logs rather than throw. Verify actual stored bytes.
+        val expected=digest.digest()
+        val actual=java.security.MessageDigest.getInstance("SHA-256")
+        file.openRead().use { input ->
+            val buffer=ByteArray(32768)
+            while(true) {
+                val count=input.read(buffer); if(count<0) break
+                actual.update(buffer,0,count)
+            }
+        }
+        check(expected.contentEquals(actual.digest())) { "文件写入验证失败" }
+    } catch (t: Throwable) {
+        if(!finished) file.failWrite(out)
+        throw t
+    }
+}
+
+fun validatedProviderRecords(root: JsonArray): List<Provider> = root.map { node ->
+    val item=node.asJsonObject
+    val rules=item.getAsJsonObject("rules").entrySet().associate { (k,v) ->
+        require(v.isJsonPrimitive && v.asJsonPrimitive.isString) { "图源规则格式有误" }
+        k to v.asString
+    }
+    val p=Provider(rules)
+    require(p.name.isNotBlank()) { "发现空名称图源" }
+    p.copy(active=item.get("active")?.asBoolean==true && runCatching { p.usable }.getOrDefault(false))
+}.distinctBy { it.id }
+
+inline fun <reified T> decodeValue(text: String?, fallback: T): T =
+    runCatching {
+        if (text.isNullOrBlank()) fallback
+        else gson.fromJson<T>(text, object : TypeToken<T>() {}.type) ?: fallback
+    }.getOrDefault(fallback)
+
+fun wifiConnected(context: Context): Boolean = runCatching {
+    val cm = context.getSystemService(ConnectivityManager::class.java)
+    val capabilities = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+    capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+        capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+}.getOrDefault(false)
+
+fun safeBookForBackup(book: Book): Boolean =
+    !book.local && book.id.isNotBlank() && (book.sid.isNotBlank() || stories.any { it.id == book.id })
+
+fun normalizeBookTitle(title: String): String =
+    title.lowercase(Locale.ROOT).filter { it.isLetterOrDigit() }
+
+fun validatedBackup(json: String): ReaderBackup {
+    val root = JsonParser.parseString(json)
+    require(root.isJsonObject) { "无效备份文件" }
+    val o = root.asJsonObject
+    require(o.get("version")?.asInt == 1) { "不支持的备份版本" }
+    require(listOf("providers", "shelf", "history", "marks", "categories").all {
+        o.get(it)?.isJsonArray == true
+    }) { "备份缺少必要字段" }
+    require(o.get("metadata")?.isJsonObject == true && o.get("settings")?.isJsonObject == true) {
+        "无效的备份结构"
+    }
+    // Gson may create a Kotlin object with null/nonconforming values from hostile JSON.
+    // Normalize each field explicitly and reject malformed objects before any write.
+    val src = validatedProviderRecords(o.getAsJsonArray("providers"))
+    val parsed = gson.fromJson(root, ReaderBackup::class.java)
+    fun validBook(b: Book): Boolean {
+        require(b.id.isNotBlank() && b.title.isNotBlank()) { "漫画记录格式有误" }
+        require(b.pages == null || b.pages.all { it.isNotBlank() }) { "画页记录格式有误" }
+        if (!safeBookForBackup(b)) return false
+        // Restore only remote books or shipped demo assets. No external backup may inject file paths.
+        require(b.pages == null || stories.any { it.id == b.id && it.pages == b.pages }) { "备份画页路径不安全" }
+        return true
+    }
+    val books = parsed.shelf.filter(::validBook).distinctBy { it.id }
+    fun spots(items: List<Spot>) = items.filter { s ->
+        validBook(s.book) && s.page >= 0 && s.total >= 0 && s.chapter.name.isNotBlank()
+    }
+    val cats = parsed.categories.map { it.trim() }.filter { it.isNotBlank() && it.length <= 60 }.distinct().take(100)
+    val metadata = parsed.metadata.mapValues { (_, m) ->
+        val clean = m.categories.filter { it in cats }.distinct()
+        val read = m.read.filter { it.isNotBlank() }.toSet()
+        val known = m.known.filter { it.isNotBlank() }.toSet()
+        BookMeta(clean, m.status.takeIf { it in listOf("待看","在看","已完结") } ?: "待看",
+            read, known.size, (known - read).size, known)
+    }
+    return ReaderBackup(
+        providers=src, shelf=books, history=spots(parsed.history), marks=spots(parsed.marks),
+        categories=cats, metadata=metadata, settings=parsed.settings.filterValues { it.isJsonPrimitive }
+    )
+}
+
+/** Restore only known preference shapes and bounded records; malformed profile JSON cannot crash the next reader. */
+fun safeReaderSetting(key:String, value:String):String? = runCatching {
+    require(value.length <= 500_000)
+    val root=JsonParser.parseString(value)
+    when(key) {
+        "reader.profile" -> {
+            require(root.isJsonObject)
+            gson.toJson(gson.fromJson(root,ReaderProfile::class.java).normalized())
+        }
+        "reader.bookProfiles" -> {
+            require(root.isJsonArray)
+            val safe=JsonArray()
+            for(node in root.asJsonArray.take(1000)) {
+                val obj=node.asJsonObject
+                val id=obj.get("bookId")?.asString.orEmpty()
+                require(id.isNotBlank() && id.length<4096)
+                val profile=gson.fromJson(obj.getAsJsonObject("profile"),ReaderProfile::class.java).normalized()
+                safe.add(JsonObject().apply { addProperty("bookId",id); add("profile",gson.toJsonTree(profile)) })
+            }
+            safe.toString()
+        }
+        "reader.scrolls","reader.ratios" -> {
+            require(root.isJsonArray)
+            val safe=JsonArray()
+            for(node in root.asJsonArray.take(if(key=="reader.scrolls")400 else 750)) {
+                val obj=node.asJsonObject
+                val id=obj.get("key")?.asString.orEmpty()
+                require(id.matches(Regex("[0-9a-f]{64}")))
+                safe.add(JsonObject().apply {
+                    addProperty("key",id)
+                    if(key=="reader.scrolls") {
+                        addProperty("page",obj.get("page").asInt.coerceIn(0,1000000))
+                        addProperty("offset",obj.get("offset").asInt.coerceIn(0,1000000))
+                    } else {
+                        val v=obj.get("ratio").asFloat
+                        require(v.isFinite()); addProperty("ratio",v.coerceIn(.035f,12f))
+                    }
+                })
+            }
+            safe.toString()
+        }
+        else -> null
+    }
+}.getOrNull()

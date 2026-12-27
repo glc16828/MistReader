@@ -21,9 +21,16 @@ data class Book(
     val author: String = "",
     val comicId: String = "",
     val local: Boolean = false,
+    val requestHeaders: Map<String, String>? = null,
+    val variables: Map<String, String>? = null,
 )
 
-data class Chapter(val name: String, val url: String = "")
+data class Chapter(
+    val name: String,
+    val url: String = "",
+    val requestHeaders: Map<String, String>? = null,
+    val variables: Map<String, String>? = null,
+)
 
 data class Spot(
     val book: Book,
@@ -54,30 +61,67 @@ data class Provider(val rules: Map<String, String>, val active: Boolean = false)
     val id
         get() = listOf(name, host, this["ruleSearchUrl"]).joinToString("|")
 
-    val usable: Boolean
-        get() {
-            return keys.all { this[it].isNotBlank() && !unsafe.containsMatchIn(this[it]) } &&
-                this["ruleBookContentDecoder"].isBlank() &&
-                query("test", 1).isNotEmpty()
-        }
+    /** null means the declarative format is supported, not that the website is online. */
+    val unsupportedReason: String?
+        get() { return try {
+            when {
+                !name.isNotBlank() -> "缺少图源名称"
+                absolute("", host).isEmpty() || hasStaticCredential(host) -> "仅支持不含凭据的公网 HTTP(S)"
+                this["ruleBookContentDecoder"].isNotBlank() -> "图片需要专用解码器"
+                else -> {
+                    for (key in keys) {
+                        if (this[key].trim() in listOf("", "\"\"", "''", "#", "-")) return "缺少必要规则：$key"
+                        try {
+                            val spec = parseRule(this[key])
+                            if (key == "ruleSearchUrl") {
+                                val url = searchTemplate(spec.expression, "test", 1)
+                                require(absolute(host, url).isNotEmpty()) { "搜索地址无效或不安全" }
+                                require(!hasStaticCredential(url)) { "搜索模板含静态凭据" }
+                            } else {
+                                validateSelection(spec.expression)
+                            }
+                        } catch (e: Exception) {
+                            return "$key：${e.message ?: "不支持的规则"}"
+                        }
+                    }
+                    // A separately scripted chapter URL can be omitted; the public detail page may still list chapters.
+                    null
+                }
+            }
+        } catch (_: Exception) { "规则格式无效" } }
+
+    val usable: Boolean get() = unsupportedReason == null
+
+    /** Safe compatibility omissions, e.g. credential headers that will never be sent. */
+    val compatibilityWarnings: List<String>
+        get() = (keys + listOf("ruleChapterUrl","ruleSearchCoverUrl","ruleSearchAuthor","ruleIntroduce","ruleChapterName"))
+            .mapNotNull { key ->
+                val raw = this[key]
+                if (raw.isBlank()) null else try {
+                    val spec = parseRule(raw)
+                    if (key != "ruleSearchUrl") validateSelection(spec.expression)
+                    spec.warnings.takeIf { it.isNotEmpty() }?.joinToString("、")?.let { "$key：$it" }
+                } catch (_: Exception) {
+                    if (key in keys) null else "$key：附加规则不支持，已忽略"
+                }
+            }.take(8)
 
     fun query(word: String, page: Int): String {
-        val raw =
-            clean(this["ruleSearchUrl"])
-                .replace(Regex("\\{\\{\\s*(searchKey|searchPage)\\s*}}"), "$1")
-        if (raw.contains("{{")) return ""
-        return absolute(
-            host,
-            raw.replace("searchPage", page.toString()).replace("searchKey", encode(word)),
-        )
+        return try {
+            val raw = searchTemplate(parseRule(this["ruleSearchUrl"]).expression, word, page)
+            if (hasStaticCredential(raw)) "" else absolute(host, raw)
+        } catch (_: Exception) { "" }
     }
 
     companion object {
         val keys =
             "ruleSearchUrl ruleSearchList ruleSearchName ruleSearchNoteUrl ruleChapterList ruleContentUrl ruleBookContent"
                 .split(" ")
-        val unsafe =
-            Regex("js:|:_\\w+_|<js|@http|@web|java\\.|@\\{|@\\w+=", RegexOption.IGNORE_CASE)
+        // Only declarative syntax is allowed. XPath predicates such as [@class="a"] are not code.
+        val unsafe = Regex(
+            "(?:@?js:|</?js\\b|javascript:|:_\\w+_|@http\\b|@web\\b|\\bjava\\.|\\bpackages\\.|@\\{|\\beval\\s*\\()",
+            RegexOption.IGNORE_CASE,
+        )
     }
 }
 
@@ -135,18 +179,305 @@ fun unpack(bytes: ByteArray): String {
 
 fun encode(s: String) = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
 
-fun absolute(base: String, path: String): String {
-    if (path.isBlank() || path.startsWith("#")) return ""
-    val u = path.toHttpUrlOrNull() ?: base.toHttpUrlOrNull()?.resolve(path) ?: return ""
-    return if (u.username.isEmpty() && u.password.isEmpty()) u.toString() else ""
+private fun publicAddress(a: InetAddress): Boolean {
+    if (a.isAnyLocalAddress || a.isLinkLocalAddress || a.isLoopbackAddress ||
+        a.isSiteLocalAddress || a.isMulticastAddress
+    ) return false
+    val bytes = a.address.map { it.toInt() and 0xff }
+    if (bytes.size == 4) {
+        val (x, y, z, _) = bytes
+        return x in 1..223 && x != 127 &&
+            !(x == 100 && y in 64..127) &&
+            !(x == 192 && y == 0 && z in 0..2) &&
+            !(x == 198 && y in 18..19) &&
+            !(x == 198 && y == 51 && z == 100) &&
+            !(x == 203 && y == 0 && z == 113)
+    }
+    // IPv6 global unicast only; refuse local, mapped, translation, and documentation ranges.
+    return bytes.size == 16 && bytes[0] in 0x20..0x3f &&
+        !(bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0d && bytes[3] == 0xb8) &&
+        !(bytes[0] == 0x20 && bytes[1] == 0x02) // 6to4 can encode private addresses
 }
 
-private fun clean(rule: String) =
-    rule
-        .split(Regex("@put:|@js:|@header:|@charset:", RegexOption.IGNORE_CASE), 2)[0]
-        .trim()
-        .replace(Regex("^@(?:json|xpath|css):", RegexOption.IGNORE_CASE), "")
-        .trim()
+private fun publicHost(host: String): Boolean {
+    val h = host.trimEnd('.').lowercase()
+    if (h.isEmpty() || h == "localhost" || h.endsWith(".localhost") ||
+        h.endsWith(".local") || h.endsWith(".internal") || h.endsWith(".lan") ||
+        h.endsWith(".home") || h.endsWith(".onion")
+    ) return false
+    if (h.contains(':') || h.matches(Regex("[0-9.]+"))) {
+        return try { publicAddress(InetAddress.getByName(h)) } catch (_: Exception) { false }
+    }
+    return h.contains('.')
+}
+
+fun absolute(base: String, path: String): String {
+    if (path.isBlank() || path.startsWith("#") || path.any { it.code < 32 }) return ""
+    val u = path.toHttpUrlOrNull() ?: base.toHttpUrlOrNull()?.resolve(path) ?: return ""
+    return if (u.username.isEmpty() && u.password.isEmpty() && publicHost(u.host)) u.toString() else ""
+}
+
+private fun hasStaticCredential(raw: String): Boolean {
+    // Fixed credentials may not be embedded in imported search configurations.
+    val query=raw.substringAfter('?', "").substringBefore('#')
+    return query.split('&').any { p ->
+        val key=p.substringBefore('=').lowercase()
+        key in setOf("cookie","authorization","password","passwd","access_token","session","sessionid","secret","api_key","token") &&
+            p.substringAfter('=', "").isNotBlank()
+    }
+}
+
+private val metadata = Regex("(?i)@(header|charset|put):")
+private val explicitMethod = Regex("(?i)@[a-z0-9_-]+=")
+private val interpolation = Regex("""\{(\$[^{}]+)\}""")
+private val getVariable = Regex("""@get:\{([A-Za-z_][A-Za-z0-9_]{0,31})\}""", RegexOption.IGNORE_CASE)
+private val template = Regex("""\{\{\s*([^{}]{1,80}?)\s*\}\}|searchKey|searchPage""")
+private val staticHeaderNames = mapOf(
+    "referer" to "Referer",
+    "user-agent" to "User-Agent",
+    "accept" to "Accept",
+    "accept-language" to "Accept-Language",
+    "accept-encoding" to "Accept-Encoding",
+    "sec-ch-ua" to "Sec-CH-UA",
+    "sec-ch-ua-mobile" to "Sec-CH-UA-Mobile",
+    "sec-ch-ua-platform" to "Sec-CH-UA-Platform",
+    "platform" to "platform",
+    "version" to "version",
+)
+private const val DEFAULT_UA = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/128.0 Mobile Safari/537.36"
+private const val MAX_NODES = 4000
+
+private data class RuleSpec(
+    val expression: String,
+    val headers: Map<String, String> = emptyMap(),
+    val charset: String? = null,
+    val put: Map<String, String> = emptyMap(),
+    val warnings: List<String> = emptyList(),
+)
+
+/** Split only outside quoted strings and selector bracket/parenthesis groups. */
+private fun splitOuter(text: String, separators: List<String>): List<String> {
+    val result = mutableListOf<String>()
+    var quote: Char? = null
+    var depth = 0
+    var start = 0
+    var i = 0
+    while (i < text.length) {
+        val ch = text[i]
+        if (ch == '\\') { i += 2; continue }
+        if (quote != null) {
+            if (ch == quote) quote = null
+        } else if (ch == '\'' || ch == '"') {
+            quote = ch
+        } else if (ch in "([{") {
+            depth++
+        } else if (ch in ")]}") {
+            if (depth > 0) depth--
+        } else if (depth == 0) {
+            val sep = separators.firstOrNull { text.startsWith(it, i) }
+            if (sep != null) {
+                result += text.substring(start, i)
+                i += sep.length
+                start = i
+                continue
+            }
+        }
+        i++
+    }
+    result += text.substring(start)
+    return result
+}
+
+private fun unquote(value: String): String {
+    val t = value.trim()
+    if (t.startsWith('"') && t.endsWith('"') && t.length >= 2) {
+        val e = JsonParser.parseString(t)
+        require(e.isJsonPrimitive && e.asJsonPrimitive.isString) { "仅支持字符串元数据" }
+        return e.asString
+    }
+    if (t.startsWith('\'') && t.endsWith('\'') && t.length >= 2)
+        return t.substring(1, t.lastIndex)
+    return t
+}
+
+private fun objectMetadata(text: String): Map<String, String> {
+    val t = text.trim()
+    require(t.startsWith("{") && t.endsWith("}") && t.length <= 4096) { "元数据必须是短对象" }
+    val body = t.substring(1, t.lastIndex)
+    if (body.isBlank()) return emptyMap()
+    val out = linkedMapOf<String, String>()
+    for (entry in splitOuter(body, listOf(","))) {
+        val pair = splitOuter(entry, listOf(":"))
+        require(pair.size >= 2) { "元数据格式错误" }
+        val key = unquote(pair.first())
+        require(key.length in 1..64 && key !in out) { "元数据字段重复或无效" }
+        out[key] = unquote(pair.drop(1).joinToString(":"))
+    }
+    require(out.size <= 8) { "元数据字段太多" }
+    return out
+}
+
+private fun safeHeader(name: String, value: String, allowContext: Boolean = false): Pair<String,String> {
+    val canonical = staticHeaderNames[name.lowercase()]
+        ?: error("不支持凭据、Cookie 或自定义请求头")
+    require(value.length in 1..1024 && value.all { it.code in 32..126 }) { "请求头无效" }
+    require(!value.contains("{{") && !Provider.unsafe.containsMatchIn(value)) { "动态请求头不支持脚本" }
+    when (canonical) {
+        "Referer" -> require((allowContext && value.lowercase() in listOf("host", "thispage")) ||
+            absolute("", value).isNotEmpty()) { "Referer 必须是公开 HTTP(S) 或 host/thisPage" }
+        "Accept-Encoding" -> require(value.equals("gzip",true) || value.equals("identity",true)) { "不支持该压缩请求头" }
+        "platform", "version" -> require(value.matches(Regex("[0-9A-Za-z._-]{1,32}"))) { "版本请求头无效" }
+    }
+    return canonical to value
+}
+
+private fun parseRule(raw: String): RuleSpec {
+    require(raw.length <= 65536) { "规则过长" }
+    val markers = metadata.findAll(raw).toList()
+    val expression = raw.substring(0, markers.firstOrNull()?.range?.first ?: raw.length).trim()
+    if (Regex(":_\\w+_").containsMatchIn(expression)) error("专用编码规则暂不支持")
+    if (Provider.unsafe.containsMatchIn(expression)) error("需要外部脚本或专用桥接，暂不支持")
+    require(expression.length <= 4096) { "选择器或 URL 模板过长" }
+    val headers = linkedMapOf<String,String>()
+    val put = linkedMapOf<String,String>()
+    val warnings = mutableListOf<String>()
+    var cs: String? = null
+    for ((i, m) in markers.withIndex()) {
+        val data = raw.substring(m.range.last + 1, markers.getOrNull(i + 1)?.range?.first ?: raw.length).trim()
+        when (m.groupValues[1].lowercase()) {
+            "header" -> {
+                val pairs = try { objectMetadata(data) } catch (_: Exception) {
+                    warnings += "无法解析请求头，已忽略"
+                    emptyMap()
+                }
+                for ((k,v) in pairs) {
+                    try {
+                        val (name, value) = safeHeader(k, v, true)
+                        if (name !in headers) headers[name] = value
+                        else warnings += "重复请求头已忽略"
+                    } catch (_: Exception) {
+                        warnings += if (k.equals("Cookie",true) || k.equals("Authorization",true))
+                            "已忽略凭据请求头" else "已忽略不支持的请求头"
+                    }
+                }
+            }
+            "charset" -> {
+                val normalized = try { unquote(data).uppercase() } catch (_: Exception) { "" }
+                if(normalized in listOf("UTF-8", "GB18030", "GBK", "BIG5", "SHIFT_JIS", "EUC-KR")) cs = normalized
+                else warnings += "不支持该字符编码，使用默认"
+            }
+            "put" -> {
+                val values = try { objectMetadata(data) } catch (_:Exception) {
+                    warnings += "无法解析选择器变量，已忽略"
+                    emptyMap()
+                }
+                for ((name, selector) in values) {
+                    try {
+                        require(name.matches(Regex("[A-Za-z_][A-Za-z0-9_]{0,31}")) && name !in put)
+                        val simple = Regex("""\{\{\s*result\.([A-Za-z_][A-Za-z0-9_.]{0,127})\s*\}\}""")
+                        val sel = simple.matchEntire(selector)?.let { "$." + it.groupValues[1] } ?: selector
+                        require(!sel.contains("{{") && !Provider.unsafe.containsMatchIn(sel))
+                        validateSelection(sel)
+                        put[name] = sel
+                    } catch (_: Exception) { warnings += "不支持的变量声明，已忽略" }
+                }
+            }
+        }
+    }
+    require(headers.size <= 8 && put.size <= 8) { "元数据字段太多" }
+    return RuleSpec(expression, headers, cs, put, warnings.distinct())
+}
+
+private fun searchTemplate(raw: String, word: String, page: Int): String {
+    require(raw.isNotBlank() && !explicitMethod.containsMatchIn(raw)) { "仅支持 GET 搜索" }
+    require(page in 1..10000) { "页码越界" }
+    val result = template.replace(raw) {
+        val token = it.groupValues[1].ifEmpty { it.value }.filterNot(Char::isWhitespace)
+        when (token) {
+            "searchKey", "key" -> encode(word)
+            "searchPage", "page" -> page.toString()
+            else -> {
+                val n = Regex("""\(searchPage-1\)\*(\d{1,4})""").matchEntire(token)?.groupValues?.get(1)
+                    ?: Regex("""(\d{1,4})\*\(searchPage-1\)""").matchEntire(token)?.groupValues?.get(1)
+                val limit = n?.toIntOrNull() ?: error("搜索模板需要专用脚本")
+                require(limit in 1..1000) { "分页参数过大" }
+                ((page - 1) * limit).toString()
+            }
+        }
+    }
+    require(!result.contains("{{") && !result.contains("}}")) { "未知的动态模板" }
+    return result
+}
+
+private data class Replacement(val selector: String, val from: String? = null, val to: String = "", val regex: Boolean = false)
+
+private fun replacement(rule: String): Replacement {
+    val css = rule.startsWith("@css:", true)
+    val at = rule.lastIndexOf('@')
+    val offset = maxOf(1, at + 1)
+    val hash = rule.indexOf('#', offset)
+    if (hash < 0 || (css && at == 0) || rule.startsWith("http", true)) return Replacement(rule)
+    val head = rule.substring(0, hash)
+    if (head.isBlank()) return Replacement(rule)
+    val double = rule.startsWith("##", hash)
+    val tail = rule.substring(hash + if (double) 2 else 1)
+    val sep = if (double) "##" else "#"
+    val pair = tail.split(sep, limit = 2)
+    val from = pair[0]
+    if (from.isBlank()) return Replacement(rule)
+    val regex = double || (pair.size > 1 && from.any { it in "\\^$[]()*+?{}|" })
+    if (!double && pair.size == 1 && head.none { it == '@' } && !head.startsWith("$"))
+        return Replacement(rule)
+    require(from.length <= 160 && pair.getOrElse(1){""}.length <= 1024) { "替换表达式过长" }
+    if (regex) safeRegex(from)
+    return Replacement(head, from, pair.getOrElse(1) { "" }, regex)
+}
+
+/** Keep regex replacements deliberately bounded: no lookaround, backreferences, or repeated groups. */
+private fun safeRegex(pattern: String): com.google.re2j.Pattern {
+    require(pattern.length in 1..160 && !pattern.contains("(?") &&
+        !Regex("""\\[1-9]""").containsMatchIn(pattern) &&
+        !Regex("""\)\s*[*+?\{]""").containsMatchIn(pattern) &&
+        !Regex("""\{\d{4,}""").containsMatchIn(pattern) &&
+        pattern.count { it in "*+?" } <= 6
+    ) { "复杂正则替换暂不支持" }
+    return try { com.google.re2j.Pattern.compile(pattern) }
+    catch (_: Exception) { error("正则替换语法不支持") }
+}
+
+private fun validateSelection(raw: String) {
+    if (raw.isBlank() || raw.trim() in listOf("\"\"", "''")) return
+    require(raw.length <= 4096 && !Provider.unsafe.containsMatchIn(raw)) { "不支持专用规则" }
+    require(!raw.contains("{{") && !raw.contains("}}")) { "动态选择器需脚本" }
+    require(!raw.startsWith("http", true) || !explicitMethod.containsMatchIn(raw)) { "仅支持 GET" }
+    require(!raw.startsWith("http",true) || !hasStaticCredential(raw)) { "链接模板含静态凭据" }
+    val getRemoved = getVariable.replace(raw, "")
+    require(!getRemoved.contains("@get:", true)) { "未知变量格式" }
+    require(!getRemoved.contains("@put:", true)) { "变量声明必须在规则末尾" }
+    require(!Regex("""\[\?\(""").containsMatchIn(raw)) { "JSONPath 过滤表达式暂不支持" }
+    require(!Regex("(?i):matches(?:Own|WholeText|WholeOwnText)?\\s*\\(|\\[.*?~=").containsMatchIn(raw)) {
+        "选择器内嵌正则暂不支持，请使用独立替换规则"
+    }
+    // Validate the simple replacement syntax early; malformed regex never reaches composition.
+    for (branch in splitOuter(raw.removePrefix("-"), listOf("||","|")))
+        for (piece in splitOuter(branch, listOf("&&","&"))) {
+            if (!piece.startsWith("http", true)) replacement(piece.trim())
+        }
+}
+
+private fun headerValues(spec: RuleSpec, host: String, page: String): Map<String,String> =
+    spec.headers.mapValues { (k,v) ->
+        if (k == "Referer" && v.equals("host", true)) host
+        else if (k == "Referer" && v.equals("thisPage", true)) page
+        else v
+    }.map { (k,v) -> safeHeader(k,v) }.toMap()
+
+private fun withVariables(text: String, vars: Map<String,String>): String =
+    getVariable.replace(text) { m ->
+        val value = vars[m.groupValues[1]].orEmpty()
+        require(value.isNotEmpty()) { "变量不存在" }
+        encode(value)
+    }
 
 object Rules {
     fun root(text: String): Any =
@@ -154,231 +485,366 @@ object Rules {
             JsonParser.parseString(text)
         else Jsoup.parse(text)
 
-    private fun step(root: Any, path: String, list: Boolean): List<Any> {
-        if (path.isBlank()) return emptyList()
-        if (path.startsWith("$")) {
-            var nodes = listOfNotNull(root as? JsonElement)
-            val parts =
-                path
-                    .removePrefix("$")
-                    .replace("..", ".*.")
-                    .replace(Regex("""\[['"]([^'"\].]+)['"]\]"""), ".$1")
-                    .replace(Regex("""\[([*\d]+)\]"""), ".$1")
-                    .split(".")
-                    .filter { it.isNotEmpty() }
-            for (k in parts) nodes =
-                nodes.flatMap { j ->
-                    when {
-                        j.isJsonArray && k == "*" -> j.asJsonArray.toList()
-                        j.isJsonObject && k == "*" -> j.asJsonObject.entrySet().map { it.value }
-                        j.isJsonObject -> listOfNotNull(j.asJsonObject.get(k))
-                        j.isJsonArray ->
-                            listOfNotNull(
-                                k.toIntOrNull()
-                                    ?.takeIf { it in 0 until j.asJsonArray.size() }
-                                    ?.let { j.asJsonArray[it] }
-                            )
-                        else -> emptyList()
-                    }
+    private fun jsonTokens(raw: String): List<Pair<Boolean,String>> {
+        val path = raw.removePrefix("$")
+        val out = mutableListOf<Pair<Boolean,String>>()
+        var i = 0
+        var recursive = false
+        while (i < path.length) {
+            when {
+                path.startsWith("..", i) -> { recursive = true; i += 2 }
+                path[i] == '.' -> i++
+                path[i] == '[' -> {
+                    val end = path.indexOf(']', i + 1)
+                    require(end >= 0) { "JSONPath 括号不匹配" }
+                    val key = path.substring(i + 1, end).trim()
+                    require(key == "*" || key.matches(Regex("-?\\d{1,6}")) ||
+                        (key.length >= 2 && key.first() in listOf('\'', '"') && key.last() == key.first())) { "不支持的 JSONPath 索引" }
+                    out += recursive to unquote(key)
+                    recursive = false
+                    i = end + 1
                 }
-            return nodes
-                .flatMap { if (it.isJsonArray) it.asJsonArray.toList() else listOf(it) }
-                .filterNot { it.isJsonNull }
-        }
-        if (path.contains("{$"))
-            return listOf(
-                Regex("""\{(\$[^}]+)}""").replace(path) { value(root, it.groupValues[1]) }
-            )
-        if (root !is Element) return emptyList()
-        if (path.startsWith("/") || path.startsWith("./")) {
-            val tail = Regex("""/(?:@([\w:-]+)|text\(\))$""").find(path)
-            val selector = path.removeSuffix(tail?.value.orEmpty())
-            val result =
-                root.selectXpath(
-                    if (root !is Document && selector.startsWith("//")) ".$selector" else selector
-                )
-            if (tail == null) return result.toList()
-            return result.map {
-                if (tail.groupValues[1].isEmpty()) it.text() else it.attr(tail.groupValues[1])
+                else -> {
+                    val start = i
+                    while (i < path.length && path[i] != '.' && path[i] != '[') i++
+                    val key = path.substring(start,i)
+                    require(key.isNotBlank() && key.length <= 128 && key.none { it in "()]{}" }) { "不支持的 JSONPath 键" }
+                    out += recursive to key
+                    recursive = false
+                }
             }
+            require(out.size <= 48) { "JSONPath 过深" }
         }
-        val parts = path.split("@").filter { it.isNotEmpty() }.toMutableList()
-        val attr = if (list) "" else parts.removeAt(parts.lastIndex)
-        var nodes = listOf(root)
-        for (p in parts) {
-            val index = Regex("""\.(-?\d+)$""").find(p)
-            val q = p.removeSuffix(index?.value.orEmpty())
-            val css =
-                when {
-                    q.startsWith("class.") -> "." + q.drop(6).trim().replace(Regex("\\s+"), ".")
-                    q.startsWith("id.") -> "#" + q.drop(3)
-                    else -> q.removePrefix("tag.")
-                }
-            nodes =
-                nodes.flatMap { node ->
-                    val matches = node.select(css)
-                    val a = matches.filterNot { it === node }.ifEmpty { matches.toList() }
-                    val i = index?.groupValues?.get(1)?.toIntOrNull()
-                    if (i == null) a else listOfNotNull(a.getOrNull(if (i < 0) a.size + i else i))
-                }
-        }
-        return if (list) nodes
-        else nodes.map { if (attr.startsWith("text", true)) it.text() else it.attr(attr) }
+        require(!recursive) { "JSONPath 递归缺少字段" }
+        return out
     }
 
-    fun values(node: Any, rule: String, list: Boolean = false): List<Any> {
-        val r = clean(rule)
-        for (branch in r.removePrefix("-").split("||")) {
-            val a =
-                branch.split("&&").flatMap { p ->
-                    runCatching {
-                            val at =
-                                if (list) -1 else p.indexOf('#', maxOf(1, p.lastIndexOf('@') + 1))
-                            val parts = if (at < 0) emptyList() else p.drop(at + 1).split("#")
-                            val items = step(node, (if (at < 0) p else p.take(at)).trim(), list)
-                            if (list) items
-                            else
-                                items
-                                    .map {
-                                        val v =
-                                            (if (it is JsonPrimitive) it.asString
-                                                else it.toString())
-                                                .trim()
-                                        if (parts.firstOrNull().isNullOrEmpty()) v
-                                        else v.replace(parts[0], parts.getOrNull(1).orEmpty())
-                                    }
-                                    .filter { it.isNotBlank() }
-                        }
-                        .getOrDefault(emptyList())
+    private fun children(j: JsonElement): List<JsonElement> = when {
+        j.isJsonArray -> j.asJsonArray.take(MAX_NODES)
+        j.isJsonObject -> j.asJsonObject.entrySet().take(MAX_NODES).map { it.value }
+        else -> emptyList()
+    }
+
+    private fun select(j: JsonElement, key: String): List<JsonElement> = when {
+        key == "*" -> children(j)
+        j.isJsonObject -> listOfNotNull(j.asJsonObject.get(key))
+        j.isJsonArray -> listOfNotNull(key.toIntOrNull()?.let {
+            val i = if (it < 0) j.asJsonArray.size() + it else it
+            if (i in 0 until j.asJsonArray.size()) j.asJsonArray[i] else null
+        })
+        else -> emptyList()
+    }
+
+    private fun json(root: JsonElement, path: String): List<JsonElement> {
+        var nodes = listOf(root)
+        for ((recursive,key) in jsonTokens(path)) {
+            val next = ArrayList<JsonElement>()
+            if (!recursive) {
+                for (node in nodes) {
+                    next += select(node,key).take(MAX_NODES-next.size)
+                    if (next.size >= MAX_NODES) break
                 }
-            if (a.isNotEmpty()) return if (r.startsWith("-")) a.asReversed() else a
+            } else {
+                var visited=0
+                fun walk(node: JsonElement, depth: Int) {
+                    if (depth > 32 || next.size >= MAX_NODES || visited++ >= MAX_NODES) return
+                    next += select(node,key).take(MAX_NODES-next.size)
+                    for (child in children(node)) {
+                        if(next.size >= MAX_NODES || visited >= MAX_NODES) break
+                        walk(child,depth+1)
+                    }
+                }
+                for (node in nodes) walk(node,0)
+            }
+            nodes = next
+        }
+        val result = ArrayList<JsonElement>()
+        for (n in nodes) {
+            if (n.isJsonArray) result.addAll(n.asJsonArray.take(MAX_NODES-result.size))
+            else result.add(n)
+            if (result.size >= MAX_NODES) break
+        }
+        return result.filterNot { it.isJsonNull }
+    }
+
+    private fun attr(node: Element, raw: String): String = when (raw.lowercase()) {
+        "text" -> node.text()
+        "owntext", "textnodes" -> node.ownText()
+        "html", "innerhtml" -> node.html()
+        "outerhtml" -> node.outerHtml()
+        else -> if (node.hasAttr(raw)) node.attr(raw) else node.selectFirst(raw)?.text().orEmpty()
+    }
+
+    private fun step(root: Any, raw: String, list: Boolean): List<Any> {
+        val jsonHint=raw.startsWith("@json:", true)
+        val xpathHint=raw.startsWith("@xpath:", true)
+        val cssHint=raw.startsWith("@css:", true)
+        val path=if (jsonHint || xpathHint || cssHint) raw.substringAfter(':').trim() else raw
+        if (path.isBlank() || path in listOf("\"\"", "''")) return emptyList()
+        if (path.contains("{\$")) { // braces escaped on ICU (Android)
+            return listOf(interpolation.matchEntire(path)?.let { value(root,it.groupValues[1]) }
+                ?: interpolation.replace(path) { encode(value(root,it.groupValues[1])) })
+        }
+        if (path.startsWith("http://",true) || path.startsWith("https://",true)) return listOf(path)
+        if (path.startsWith("$") || jsonHint || (root is JsonElement && !cssHint && !xpathHint)) {
+            if(root !is JsonElement) return emptyList()
+            return json(root, if(path.startsWith("$")) path else "$."+path)
+        }
+        if (root !is Element) return emptyList()
+        if (xpathHint || path.startsWith("/") || path.startsWith("./")) {
+            val tail = Regex("""/(?:@([\w:-]+)|text\(\))$""").find(path)
+            val selector = path.removeSuffix(tail?.value.orEmpty())
+            val result = if(selector.isBlank() || selector==".") listOf(root)
+            else root.selectXpath(if(root !is Document && selector.startsWith("//")) ".$selector" else selector).take(MAX_NODES)
+            if (tail == null) return if(list) result else result.map{it.text()}
+            return result.map{if(tail.groupValues[1].isEmpty())it.text() else it.attr(tail.groupValues[1])}
+        }
+        val parts=splitOuter(path,listOf("@")).map{it.trim()}.filter{it.isNotEmpty()}.toMutableList()
+        if (parts.isEmpty()) return emptyList()
+        val attribute = when{
+            list -> ""
+            parts.size>1 -> parts.removeAt(parts.lastIndex)
+            cssHint || parts.first().any { it in ".#[] >+:" } || parts.first().startsWith("tag.") -> "text"
+            else -> return listOf(attr(root,parts.first()))
+        }
+        var nodes=listOf(root)
+        for(p in parts) {
+            val index=Regex("""\.(-?\d+)$""").find(p)
+            val q=p.removeSuffix(index?.value.orEmpty())
+            val css=when{
+                q.startsWith("class.") -> "."+q.drop(6).trim().replace(Regex("\\s+"),".")
+                q.startsWith("id.") -> "#"+q.drop(3)
+                q.startsWith("text.") -> ":containsOwn("+q.drop(5)+")"
+                else -> q.removePrefix("tag.")
+            }
+            val selected=ArrayList<Element>()
+            for (n in nodes) {
+                val hits=n.select(css)
+                val a=hits.filterNot{it===n}.ifEmpty{hits.toList()}
+                val i=index?.groupValues?.get(1)?.toIntOrNull()
+                val batch=if(i==null)a else listOfNotNull(a.getOrNull(if(i<0)a.size+i else i))
+                selected+=batch.take(MAX_NODES-selected.size)
+                if(selected.size>=MAX_NODES)break
+            }
+            nodes=selected
+        }
+        return if(list)nodes else nodes.map{attr(it,attribute)}
+    }
+
+    fun values(node: Any, rule: String, list: Boolean = false, variables: Map<String,String> = emptyMap()): List<Any> {
+        val spec=try{parseRule(rule)}catch(_:Exception){return emptyList()}
+        val r=spec.expression
+        val reversed=r.startsWith("-")
+        val expr=r.removePrefix("-")
+        // Full URL templates contain literal & in their query string.
+        val direct=expr.startsWith("http://",true)||expr.startsWith("https://",true)||
+            (expr.startsWith("/") && expr.contains("{\$"))
+        val branches=if(direct)listOf(expr)else splitOuter(expr,listOf("||","|"))
+        for(branch in branches) {
+            val pieces=if(direct)listOf(branch)else splitOuter(branch,listOf("&&","&"))
+            val result=ArrayList<Any>()
+            for(piece in pieces) {
+                try {
+                    validateSelection(piece.trim())
+                    val rep=if(list)Replacement(piece.trim())else replacement(piece.trim())
+                    val path=withVariables(rep.selector,variables)
+                    val values=step(node,path,list)
+                    if(list)result.addAll(values.take(MAX_NODES-result.size))
+                    else for(item in values) {
+                        var v=(if(item is JsonPrimitive)item.asString else item.toString()).trim()
+                        if(rep.from!=null) {
+                            if(rep.regex){
+                                if(v.length>8192)continue
+                                v=safeRegex(rep.from).matcher(v).replaceAll(rep.to)
+                            } else v=v.replace(rep.from,rep.to)
+                        }
+                        if(v.isNotBlank() && v.length<=65536)result+=v
+                        if(result.size>=MAX_NODES)break
+                    }
+                }catch(_:Exception){ /* unsupported optional branch is omitted, never executed */ }
+                if(result.size>=MAX_NODES)break
+            }
+            if(result.isNotEmpty())return if(reversed)result.asReversed()else result
         }
         return emptyList()
     }
 
-    fun value(n: Any, r: String) = values(n, r).firstOrNull()?.toString().orEmpty()
+    fun value(n: Any, r: String, variables: Map<String,String> = emptyMap()) =
+        values(n,r,false,variables).firstOrNull()?.toString().orEmpty()
+
+    fun variables(node: Any, rules: List<String>, initial: Map<String,String> = emptyMap()): Map<String,String> {
+        val vars=initial.toMutableMap()
+        for (rule in rules) {
+            val put=try{parseRule(rule).put}catch(_:Exception){continue}
+            for((k,selector) in put) {
+                if(vars.size>=16 && k !in vars)break
+                val v=value(node,selector,vars)
+                if(v.isNotEmpty()&&v.length<=512) vars[k]=v
+            }
+        }
+        return vars
+    }
 }
 
 object Network {
-    val client =
-        OkHttpClient.Builder()
-            .dns(
-                object : Dns {
-                    override fun lookup(hostname: String): List<InetAddress> {
-                        val found = Dns.SYSTEM.lookup(hostname)
-                        if (
-                            found.any { a ->
-                                a.isAnyLocalAddress ||
-                                    a.isLinkLocalAddress ||
-                                    a.isLoopbackAddress ||
-                                    a.isSiteLocalAddress ||
-                                    a.isMulticastAddress ||
-                                    (a.address.size == 16 && (a.address[0].toInt() and 254) == 252)
-                            }
-                        )
-                            throw UnknownHostException("仅支持公网地址")
-                        return found
-                    }
-                }
+    private val registration=ThreadLocal<((Call)->Unit)?>()
+    fun <T> trackCalls(register: (Call)->Unit, operation: ()->T):T {
+        val previous=registration.get()
+        registration.set(register)
+        return try { operation() } finally {
+            if(previous==null)registration.remove()else registration.set(previous)
+        }
+    }
+
+    private fun execute(request:Request):Response {
+        val call=client.newCall(request)
+        registration.get()?.invoke(call)
+        return call.execute()
+    }
+
+    val client = OkHttpClient.Builder()
+        // A proxy may resolve a hostname to a private target outside our DNS guard.
+        .proxy(Proxy.NO_PROXY)
+        .dns(object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                if(!publicHost(hostname))throw UnknownHostException("仅支持公网地址")
+                val found=Dns.SYSTEM.lookup(hostname)
+                if(found.isEmpty() || found.any{!publicAddress(it)})throw UnknownHostException("仅支持公网地址")
+                return found
+            }
+        })
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .connectTimeout(8,java.util.concurrent.TimeUnit.SECONDS)
+        .callTimeout(25,java.util.concurrent.TimeUnit.SECONDS)
+        .addInterceptor { chain ->
+            var req=chain.request()
+            val stripped=req.newBuilder()
+                .removeHeader("Cookie").removeHeader("Authorization").removeHeader("Proxy-Authorization")
+                .removeHeader("Host")
+            val referer=req.header("Referer")
+            if(referer!=null && (absolute("",referer).isEmpty() || referer.any{it.code !in 32..126}))
+                stripped.removeHeader("Referer")
+            req=stripped.build()
+            if(req.header("User-Agent")==null || req.header("User-Agent")?.startsWith("okhttp/")==true)
+                req=req.newBuilder().header("User-Agent",DEFAULT_UA).build()
+            require(req.method=="GET" || req.method=="HEAD") { "仅支持 GET/HEAD" }
+            var redirectCount=0
+            while(true) {
+                require(absolute("",req.url.toString()).isNotEmpty()) { "地址无效" }
+                val response=chain.proceed(req)
+                if(!response.isRedirect)return@addInterceptor response
+                val location=response.header("Location")
+                val next=location?.let{req.url.resolve(it)}
+                if(next==null || redirectCount++>=5) return@addInterceptor response
+                val safe=absolute("",next.toString())
+                response.close()
+                require(safe.isNotEmpty()) { "拒绝向非公网或含凭据的地址跳转" }
+                // No private or user-supplied credentials are ever attached.
+                val builder=req.newBuilder().url(safe)
+                if(req.url.host!=next.host)builder.removeHeader("Authorization").removeHeader("Cookie")
+                req=builder.build()
+            }
+            @Suppress("UNREACHABLE_CODE")
+            error("unreachable")
+        }
+        .build()
+
+    fun request(url:String,ref:String=""):Request = request(url,ref,emptyMap())
+
+    private fun request(url:String,ref:String,headers:Map<String,String>):Request {
+        val safe=absolute("",url)
+        require(safe.isNotEmpty()) { "地址无效" }
+        return Request.Builder().url(safe).apply{
+            if(ref.length<=1024 && ref.all{it.code in 32..126} && absolute("",ref).isNotEmpty())
+                header("Referer",ref)
+            for((name,value) in headers) {
+                val (n,v)=safeHeader(name,value)
+                // OkHttp handles gzip itself if no explicit Accept-Encoding is attached.
+                if (n != "Accept-Encoding") header(n,v)
+            }
+        }.build()
+    }
+
+    fun bytes(url:String,ref:String="",limit:Int=12000000) =
+        execute(request(url,ref)).use{
+            require(it.isSuccessful) { "HTTP ${it.code}" }
+            readLimit(it.body!!.byteStream(),limit)
+        }
+
+    private fun sourceHeaders(s:Provider,rule:String,page:String):Map<String,String> {
+        val spec=parseRule(rule)
+        val headers=linkedMapOf<String,String>()
+        val agent=s["httpUserAgent"].trim()
+        if(agent.isNotEmpty())try{
+            val (k,v)=safeHeader("User-Agent",agent)
+            headers[k]=v
+        }catch(_:Exception){/* invalid optional user agent */}
+        headers+=headerValues(spec,s.host,page)
+        return headers
+    }
+
+    private fun fetch(url:String,ref:String,s:Provider,rule:String,stored:Map<String,String>?=null):Pair<Any,String> {
+        val spec=parseRule(rule)
+        val headers=sourceHeaders(s,rule,ref)+stored.orEmpty()
+        return execute(request(url,ref,headers)).use {
+            require(it.isSuccessful) { "HTTP ${it.code}" }
+            val cs=spec.charset?.let{charset(it)} ?: it.body?.contentType()?.charset()
+                ?: if(it.header("Content-Type").orEmpty().contains("gb",true))charset("GB18030")else Charsets.UTF_8
+            Rules.root(readLimit(it.body!!.byteStream(),12000000).toString(cs).removePrefix("\uFEFF")) to it.request.url.toString()
+        }
+    }
+
+    private fun picture(s:Provider,base:String,path:String,rule:String):String {
+        val u=absolute(base,path)
+        if(u.isEmpty())return ""
+        val ref=try{sourceHeaders(s,rule,base)["Referer"]?:base}catch(_:Exception){return ""}
+        // Existing image loader consumes this public URL + validated Referer only.
+        return "/img?url="+encode(u)+"&ref="+encode(ref)
+    }
+
+    fun search(s:Provider,q:String,page:Int):List<Book> {
+        require(s.usable){s.unsupportedReason?:"图源不支持"}
+        val (root,base)=fetch(s.query(q,page),s.host,s,s["ruleSearchUrl"])
+        return Rules.values(root,s["ruleSearchList"],true).take(80).mapNotNull{n->
+            val vars=Rules.variables(n,listOf(s["ruleSearchName"],s["ruleSearchNoteUrl"],s["ruleSearchCoverUrl"],s["ruleSearchAuthor"]))
+                .let { m -> if("comic_id" in m)m else m+("comic_id" to Rules.value(n,"$.comic_id")) }
+            val title=Rules.value(n,s["ruleSearchName"],vars)
+            val link=absolute(base,Rules.value(n,s["ruleSearchNoteUrl"],vars))
+            if(title.isEmpty()||link.isEmpty())null else Book(
+                s.name+"|"+link,title,s.name,
+                picture(s,base,Rules.value(n,s["ruleSearchCoverUrl"],vars),s["ruleSearchCoverUrl"]),
+                sid=s.id,url=link,author=Rules.value(n,s["ruleSearchAuthor"],vars),
+                comicId=vars["comic_id"].orEmpty(),
+                requestHeaders=sourceHeaders(s,s["ruleSearchNoteUrl"],base),
+                variables=vars,
             )
-            .connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
-            .callTimeout(25, java.util.concurrent.TimeUnit.SECONDS)
-            .addInterceptor { chain ->
-                chain.proceed(
-                    chain
-                        .request()
-                        .newBuilder()
-                        .header(
-                            "User-Agent",
-                            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/128.0 Mobile Safari/537.36",
-                        )
-                        .build()
-                )
-            }
-            .build()
-
-    fun request(url: String, ref: String = ""): Request {
-        require(absolute("", url).isNotEmpty()) { "地址无效" }
-        return Request.Builder()
-            .url(url)
-            .apply {
-                if (ref.startsWith("http") && ref.all { it.code in 32..126 }) header("Referer", ref)
-            }
-            .build()
-    }
-
-    fun bytes(url: String, ref: String = "", limit: Int = 12000000) =
-        client.newCall(request(url, ref)).execute().use {
-            require(it.isSuccessful) { "HTTP ${it.code}" }
-            readLimit(it.body!!.byteStream(), limit)
-        }
-
-    private fun fetch(url: String, ref: String): Pair<Any, String> =
-        client.newCall(request(url, ref)).execute().use {
-            require(it.isSuccessful) { "HTTP ${it.code}" }
-            val cs =
-                if (it.header("Content-Type").orEmpty().contains("gb", true)) charset("GB18030")
-                else Charsets.UTF_8
-            Rules.root(
-                readLimit(it.body!!.byteStream(), 12000000).toString(cs).removePrefix("\uFEFF")
-            ) to it.request.url.toString()
-        }
-
-    private fun picture(base: String, path: String, rule: String): String {
-        val u = absolute(base, path)
-        if (u.isEmpty()) return ""
-        val ref =
-            Regex("""referer['"]?\s*:\s*['"]?(https?://[^'",}\s]+)""", RegexOption.IGNORE_CASE)
-                .find(rule)
-                ?.groupValues
-                ?.get(1) ?: base
-        return "/img?url=" + encode(u) + "&ref=" + encode(ref)
-    }
-
-    fun search(s: Provider, q: String, page: Int): List<Book> {
-        val (root, base) = fetch(s.query(q, page), s.host)
-        return Rules.values(root, s["ruleSearchList"], true).take(80).mapNotNull { n ->
-            val title = Rules.value(n, s["ruleSearchName"])
-            val link = absolute(base, Rules.value(n, s["ruleSearchNoteUrl"]))
-            if (title.isEmpty() || link.isEmpty()) null
-            else
-                Book(
-                    s.name + "|" + link,
-                    title,
-                    s.name,
-                    picture(base, Rules.value(n, s["ruleSearchCoverUrl"]), s["ruleSearchCoverUrl"]),
-                    sid = s.id,
-                    url = link,
-                    author = Rules.value(n, s["ruleSearchAuthor"]),
-                    comicId = Rules.value(n, "$.comic_id"),
-                )
         }
     }
 
-    fun catalog(s: Provider, b: Book): Pair<Book, List<Chapter>> {
-        val (root, base) = fetch(b.url, s.host)
-        val other = absolute(base, Rules.value(root, s["ruleChapterUrl"]))
-        val (node, address) = if (other.isNotEmpty()) fetch(other, b.url) else root to base
-        val chapters =
-            Rules.values(node, s["ruleChapterList"], true).mapIndexedNotNull { i, n ->
-                val name = Rules.value(n, s["ruleChapterName"]).ifBlank { "第 ${i+1} 话" }
-                val url =
-                    absolute(
-                        address,
-                        Rules.value(n, s["ruleContentUrl"])
-                            .replace("@get:{comic_id}", encode(b.comicId)),
-                    )
-                if (url.isEmpty()) null else Chapter(name, url)
-            }
+    fun catalog(s:Provider,b:Book):Pair<Book,List<Chapter>> {
+        require(s.usable){s.unsupportedReason?:"图源不支持"}
+        val (root,base)=fetch(b.url,s.host,s,s["ruleSearchNoteUrl"],b.requestHeaders)
+        val vars=Rules.variables(root,listOf(s["ruleChapterUrl"],s["ruleIntroduce"]), (if("comic_id" in b.variables.orEmpty())b.variables.orEmpty()else b.variables.orEmpty()+("comic_id" to b.comicId)))
+        val other=absolute(base,Rules.value(root,s["ruleChapterUrl"],vars))
+        val (node,address)=if(other.isNotEmpty())fetch(other,b.url,s,s["ruleChapterUrl"])else root to base
+        val chapters=Rules.values(node,s["ruleChapterList"],true,vars).mapIndexedNotNull{i,n->
+            val cv=Rules.variables(n,listOf(s["ruleChapterName"],s["ruleContentUrl"]),vars)
+            val name=Rules.value(n,s["ruleChapterName"],cv).ifBlank{"第 ${i+1} 话"}
+            val url=absolute(address,Rules.value(n,s["ruleContentUrl"],cv))
+            if(url.isEmpty())null else Chapter(name,url,sourceHeaders(s,s["ruleContentUrl"],address),cv)
+        }
         require(chapters.isNotEmpty()) { "未解析到章节，请检查图源" }
-        return b.copy(intro = Rules.value(root, s["ruleIntroduce"]).take(350)) to chapters
+        return b.copy(intro=Rules.value(root,s["ruleIntroduce"],vars).take(350),variables=vars) to chapters
     }
 
-    fun pages(s: Provider, b: Book, c: Chapter): List<String> {
-        val (node, base) = fetch(c.url, b.url)
-        return Rules.values(node, s["ruleBookContent"])
-            .map { picture(base, it.toString(), s["ruleBookContent"]) }
-            .filter { it.isNotBlank() }
-            .also { require(it.isNotEmpty()) { "没有可读图片" } }
+    fun pages(s:Provider,b:Book,c:Chapter):List<String> {
+        require(s.usable){s.unsupportedReason?:"图源不支持"}
+        val (node,base)=fetch(c.url,b.url,s,s["ruleContentUrl"],c.requestHeaders)
+        val vars=Rules.variables(node,listOf(s["ruleBookContent"]),b.variables.orEmpty()+c.variables.orEmpty())
+        return Rules.values(node,s["ruleBookContent"],false,vars)
+            .map{picture(s,base,it.toString(),s["ruleBookContent"])}
+            .filter{it.isNotBlank()}
+            .also{require(it.isNotEmpty()){"没有可读图片"}}
     }
 }

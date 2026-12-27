@@ -1,0 +1,277 @@
+@file:OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+
+package cn.mist.reader
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Matrix
+import android.graphics.drawable.BitmapDrawable
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.rememberTransformableState
+import androidx.compose.foundation.gestures.transformable
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.*
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.*
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.*
+import coil.compose.AsyncImage
+import coil.request.CachePolicy
+import coil.request.ImageRequest
+import coil.size.Size
+import coil.transform.Transformation
+import kotlin.math.abs
+import kotlin.math.min
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+
+/**
+ * Conservative trim: only rows/columns consisting almost entirely of similar white
+ * or black pixels, and never more than 12% of each edge. Decode sizes are bounded.
+ * Rotation/splitting apply only to landscape artwork; neither modifies original files.
+ */
+internal class ReaderImageTransform(
+    private val trim: Boolean,
+    private val rotateWide: Boolean,
+    private val half: Int,
+) : Transformation {
+    override val cacheKey: String = "mist-page-transform-v2:$trim:$rotateWide:$half"
+
+    override suspend fun transform(input: Bitmap, size: Size): Bitmap {
+        var image = input
+        if (trim && input.width > 60 && input.height > 60) {
+            val w = input.width; val h = input.height
+            fun pure(horizontal: Boolean, fixed: Int): Boolean {
+                val length = if (horizontal) w else h
+                val step = (length / 80).coerceAtLeast(1)
+                var white = 0; var black = 0; var samples = 0
+                // Ignore a small corner region; jpeg scans can have corner marks.
+                for (p in length / 50 until length - length / 50 step step) {
+                    val c = if (horizontal) input.getPixel(p, fixed) else input.getPixel(fixed, p)
+                    val r = c shr 16 and 255; val g = c shr 8 and 255; val b = c and 255
+                    val max = maxOf(r, g, b); val min = minOf(r, g, b)
+                    if (max - min <= 22) {
+                        if (min >= 237) white++
+                        if (max <= 18) black++
+                    }
+                    samples++
+                }
+                return samples > 0 && maxOf(white, black) >= samples * .985f
+            }
+            fun scan(length: Int, pred: (Int)->Boolean): Int {
+                val cap = min(length * 12 / 100, 480)
+                var amount = 0
+                while (amount < cap && pred(amount)) amount++
+                return amount.takeIf { it >= 2 } ?: 0
+            }
+            val top = scan(h) { pure(true, it) }
+            val bottom = scan(h) { pure(true, h - it - 1) }
+            val left = scan(w) { pure(false, it) }
+            val right = scan(w) { pure(false, w - it - 1) }
+            if (left + top + right + bottom > 0)
+                image = Bitmap.createBitmap(input, left, top, w - left - right, h - top - bottom)
+        }
+        if (image.width > image.height * 1.15f) {
+            if (rotateWide) {
+                val m = Matrix().apply { postRotate(90f) }
+                image = Bitmap.createBitmap(image, 0, 0, image.width, image.height, m, true)
+            } else if (half in 1..2) {
+                val split = image.width / 2
+                if (half == 1) image = Bitmap.createBitmap(image, 0, 0, split, image.height)
+                else image = Bitmap.createBitmap(image, split, 0, image.width - split, image.height)
+            }
+        }
+        return image
+    }
+}
+
+internal fun readerImageRequest(
+    l: Library, path: String, profile: ReaderProfile, paged: Boolean,
+    half: Int = 0, retry: Int = 0,
+): ImageRequest = request(l, path).newBuilder().apply {
+    if (paged) size(1600, 3000) else size(1280, 7800)
+    allowHardware(false)
+    if (profile.crop || (paged && (profile.wide == 1 || half != 0))) {
+        transformations(ReaderImageTransform(profile.crop, paged && profile.wide == 1, half))
+    }
+    if (retry > 0) memoryCachePolicy(CachePolicy.WRITE_ONLY)
+}.build()
+
+internal fun readerWifiConnected(l: Library): Boolean =
+    runCatching {
+        val service = l.host.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        service.getNetworkCapabilities(service.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+    }.getOrDefault(false)
+
+private fun pageFilter(mode: Int): ColorFilter? = when (mode) {
+    1 -> ColorFilter.colorMatrix(ColorMatrix(floatArrayOf(
+        1f,0f,0f,0f,0f, 0f,.91f,0f,0f,4f, 0f,0f,.74f,0f,7f, 0f,0f,0f,1f,0f
+    )))
+    2 -> ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0f) })
+    3 -> ColorFilter.colorMatrix(ColorMatrix(floatArrayOf(
+        .27f,.87f,.10f,0f,-24f, .27f,.87f,.10f,0f,-24f, .27f,.87f,.10f,0f,-24f, 0f,0f,0f,1f,0f
+    )))
+    else -> null
+}
+
+private fun averageEdge(drawable: android.graphics.drawable.Drawable): Color? {
+    val b = (drawable as? BitmapDrawable)?.bitmap ?: return null
+    if (b.width <= 0 || b.height <= 0) return null
+    var r = 0; var g = 0; var blue = 0; var n = 0
+    return runCatching {
+        for (i in 0..7) for (j in listOf(0, 7)) {
+            val x = (b.width - 1)*i/7; val y = (b.height - 1)*j/7
+            val c = b.getPixel(x,y)
+            r += c shr 16 and 255; g += c shr 8 and 255; blue += c and 255; n++
+        }
+        Color(r/n, g/n, blue/n)
+    }.getOrNull()
+}
+
+@Composable
+internal fun ReaderPage(
+    l: Library, path: String, profile: ReaderProfile, paged: Boolean,
+    modifier: Modifier = Modifier, onTap: (Float, Float) -> Unit,
+    onPalette: (Color) -> Unit = {},
+) {
+    var ratio by remember(path, profile.crop, profile.wide) {
+        mutableFloatStateOf(if (paged) .73f else readerImageRatio(l, path, profile.crop))
+    }
+    var oldWide by remember(path, profile.crop, profile.wide) { mutableStateOf(false) }
+    var half by remember(path, profile.wide) { mutableIntStateOf(0) }
+    var zoom by remember(path, profile.fit, profile.wide) { mutableFloatStateOf(1f) }
+    var offset by remember(path, profile.fit, profile.wide) { mutableStateOf(Offset.Zero) }
+    var retry by remember(path, profile.crop, profile.wide) { mutableIntStateOf(0) }
+    var failed by remember(path, profile.crop, profile.wide, half) { mutableStateOf(false) }
+    var loading by remember(path, profile.crop, profile.wide, half, retry) { mutableStateOf(true) }
+    val effect = remember(profile.filter) { pageFilter(profile.filter) }
+    val model = remember(path, profile.crop, profile.wide, paged, half, retry) {
+        readerImageRequest(l, path, profile, paged, half, retry)
+    }
+    val scope = rememberCoroutineScope()
+    val zoomMotion = remember(path) { arrayOfNulls<Job>(1) }
+    val tap by rememberUpdatedState(onTap)
+    val color by rememberUpdatedState(onPalette)
+    val density = LocalDensity.current
+
+    BoxWithConstraints(
+        modifier.then(if (paged) Modifier.fillMaxSize() else Modifier.fillMaxWidth().aspectRatio(ratio))
+            .clipToBounds(),
+        contentAlignment = Alignment.Center,
+    ) {
+        val vw = maxWidth.value
+        val vh = maxHeight.value.takeIf { it.isFinite() && it > 0f } ?: vw / ratio
+        val frameRatio = vw / vh.coerceAtLeast(1f)
+        val fitWidth = when (profile.fit) {
+            1 -> true
+            2 -> false
+            3 -> ratio < frameRatio
+            else -> ratio >= frameRatio
+        }
+        val iw = if (!paged || fitWidth) vw else vh * ratio
+        val ih = if (!paged || fitWidth) vw / ratio else vh
+        val w = iw.coerceIn(1f, 30000f)
+        val h = ih.coerceIn(1f, 30000f)
+        fun bounded(o: Offset, scale: Float): Offset {
+            val dx = ((w * scale - vw).coerceAtLeast(0f)/2f)*density.density
+            val dy = ((h * scale - vh).coerceAtLeast(0f)/2f)*density.density
+            return Offset(o.x.coerceIn(-dx,dx),o.y.coerceIn(-dy,dy))
+        }
+        val transform = rememberTransformableState { z, pan, _ ->
+            zoomMotion[0]?.cancel()
+            zoom = (zoom * z).coerceIn(1f, 4f)
+            offset = bounded(offset + pan, zoom)
+        }
+        Box(
+            Modifier.fillMaxSize()
+                .transformable(transform, canPan = { pan ->
+                    zoom > 1.01f || (paged && (
+                        (w > vw + 1 && abs(pan.x) >= abs(pan.y)) ||
+                        (h > vh + 1 && abs(pan.y) >= abs(pan.x))
+                    ))
+                })
+                .pointerInput(path, profile.doubleTap, l.reduce, w, h, vw, vh) {
+                    detectTapGestures(
+                        onTap = { p ->
+                            tap(p.x / size.width.coerceAtLeast(1), p.y / size.height.coerceAtLeast(1))
+                        },
+                        onDoubleTap = if (!profile.doubleTap) null else { p ->
+                            val target = if (zoom > 1.1f) 1f else 2.4f
+                            val begin = zoom
+                            val startOffset = offset
+                            val destination = if (target == 1f) Offset.Zero else bounded(
+                                Offset(size.width/2f-p.x,size.height/2f-p.y)*(target-1f),target
+                            )
+                            zoomMotion[0]?.cancel()
+                            zoomMotion[0] = scope.launch {
+                                if (l.reduce) {
+                                    zoom = target; offset = bounded(destination, target)
+                                } else animate(0f, 1f, animationSpec = spring(dampingRatio = .86f, stiffness = 600f)) { t, _ ->
+                                    zoom = (begin + (target-begin)*t).coerceIn(1f,4f)
+                                    offset = bounded(startOffset + (destination-startOffset)*t,zoom)
+                                }
+                            }
+                        },
+                    )
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            if (failed) {
+                Button(onClick = { retry++; failed = false }) { Text("此页加载失败 · 重试") }
+            } else {
+                AsyncImage(
+                    model, "漫画画页", imageLoader = l.host.images,
+                    modifier = Modifier.requiredSize(w.dp,h.dp)
+                        .graphicsLayer {
+                            scaleX = zoom; scaleY = zoom
+                            translationX = offset.x; translationY = offset.y
+                        },
+                    contentScale = ContentScale.Fit,
+                    colorFilter = effect,
+                    onLoading = { loading = true },
+                    onSuccess = {
+                        loading = false
+                        val d = it.result.drawable
+                        val r = if (d.intrinsicWidth > 0 && d.intrinsicHeight > 0)
+                            (d.intrinsicWidth.toFloat()/d.intrinsicHeight).coerceIn(.035f,12f) else ratio
+                        ratio = r
+                        if (!paged) storeReaderImageRatio(l, path, profile.crop, r)
+                        if (paged && profile.wide == 2 && half == 0 && r > 1.15f) {
+                            oldWide = true
+                            half = if (readerRtl(profile.mode)) 2 else 1
+                        }
+                        if (profile.background == 2) averageEdge(d)?.let(color)
+                    },
+                    onError = { loading = false; failed = true }
+                )
+                if (loading) CircularProgressIndicator(Modifier.size(28.dp))
+            }
+            if (oldWide && profile.wide == 2 && paged) {
+                Surface(
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 24.dp),
+                    shape = MaterialTheme.shapes.extraLarge,
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = .9f)
+                ) {
+                    Row(Modifier.padding(4.dp)) {
+                        TextButton(onClick = { half = 1; zoom = 1f; offset = Offset.Zero }) {
+                            Text(if (half == 1) "● 左半" else "左半")
+                        }
+                        TextButton(onClick = { half = 2; zoom = 1f; offset = Offset.Zero }) {
+                            Text(if (half == 2) "● 右半" else "右半")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -17,6 +17,8 @@ suspend fun Library.migrate() {
         return
     }
     val done = CompletableDeferred<Boolean>()
+    val created = mutableListOf<File>()
+    var committed = false
     val web = WebView(host)
     val cache = File(host.cacheDir, "legacy-transfer")
     cache.deleteRecursively()
@@ -124,7 +126,7 @@ suspend fun Library.migrate() {
                 )
             }
         val allBooks = (oldBooks + oldHistory.map { it.book } + stories).distinctBy { it.id }
-        marks =
+        val oldMarks =
             allBooks.flatMap { b ->
                 list("marks:" + b.id).map {
                     Spot(b, Chapter(it.text("label"), it.text("url")), it.num("page"), 0)
@@ -135,18 +137,23 @@ suspend fun Library.migrate() {
                 meta.getAsJsonArray("items").mapIndexedNotNull { i, item ->
                     val obj = item.asJsonObject
                     val count = obj.num("count")
-                    if (count <= 0 || (0 until count).any { !File(cache, "${i}_$it").exists() })
+                    if (count !in 1..3000 || (0 until count).any { !File(cache, "${i}_$it").exists() })
+                        return@mapIndexedNotNull null
+                    val ch = obj.getAsJsonObject("chapter")
+                    val book = obj.getAsJsonObject("book").book()
+                    val chapter = Chapter(ch.text("name"), ch.text("url"))
+                    if (saved.any { it.book.id == book.id && chapterKey(it.chapter) == chapterKey(chapter) })
                         return@mapIndexedNotNull null
                     val dir = File(files, UUID.randomUUID().toString())
-                    dir.mkdir()
+                    check(dir.mkdir()) { "无法创建迁移目录" }
+                    created.add(dir)
                     for (j in 0 until count) File(dir, "$j")
                         .writeBytes(
                             Base64.decode(File(cache, "${i}_$j").readText(), Base64.DEFAULT)
                         )
-                    val ch = obj.getAsJsonObject("chapter")
                     Saved(
-                        obj.getAsJsonObject("book").book(),
-                        Chapter(ch.text("name"), ch.text("url")),
+                        book,
+                        chapter,
                         dir.name,
                         count,
                         obj.text("size").toLongOrNull() ?: 0,
@@ -161,32 +168,42 @@ suspend fun Library.migrate() {
                     .filter { it.asJsonObject.text("active") == "true" }
                     .map { it.asJsonObject.text("id") }
                     .toSet()
-            persistSources(
-                parseSources(oldSources.toString()).map {
-                    it.copy(active = it.id in active && it.usable)
-                }
-            )
+            val old = withContext(Dispatchers.IO) { parseSources(oldSources.toString()).map {
+                it.copy(active = it.id in active && runCatching { it.usable }.getOrDefault(false))
+            } }
+            // Prefer the existing native record on collision; retries must not restore stale switches.
+            commitSources { current -> (current + old).distinctBy { it.id } }
         }
-        shelf = oldBooks
-        history = oldHistory
-        saved = downloaded
-        keep("shelf", shelf)
-        keep("recent", history)
-        keep("saved", saved)
-        keep("marks", marks)
-        dark = store.text("dark") == "1"
-        toggle("dark", dark)
-        volume = store.text("volume") == "1"
-        toggle("volume", volume)
-        showPage = store.text("showPage") != "0"
-        toggle("showPage", showPage)
-        mode = if (store.text("single") != "1") 0 else if (store.text("rtl") == "1") 2 else 1
-        prefs.edit().putInt("mode", mode).apply()
-        withContext(writes) { prefs.edit().putBoolean("native3", true).commit() }
+        // Merge into already-interacted-with native data instead of blindly overwriting it.
+        val mergedShelf = (shelf + oldBooks).distinctBy { it.id }
+        val mergedHistory = (history + oldHistory).sortedByDescending { it.time }.distinctBy { it.book.id }.take(100)
+        val mergedSaved = (saved + downloaded).distinctBy { it.book.id to chapterKey(it.chapter) }
+        val mergedMarks = (marks + oldMarks).distinctBy { Triple(it.book.id,chapterKey(it.chapter),it.page) }
+        val recoveredDark = if(prefs.contains("dark")) dark else store.text("dark") == "1"
+        val recoveredVolume = if(prefs.contains("volume")) volume else store.text("volume") == "1"
+        val recoveredShowPage = if(prefs.contains("showPage")) showPage else store.text("showPage") != "0"
+        val recoveredMode = if(prefs.contains("mode")) mode else if(store.text("single") != "1") 0 else if(store.text("rtl") == "1") 2 else 1
+        withContext(writes + NonCancellable) {
+            // Mark migration done only with the same synchronous preference transaction as all data.
+            check(prefs.edit().putString("shelf",gson.toJson(mergedShelf)).putString("recent",gson.toJson(mergedHistory))
+                .putString("marks",gson.toJson(mergedMarks)).putString("saved",gson.toJson(mergedSaved))
+                .putBoolean("dark",recoveredDark).putBoolean("volume",recoveredVolume)
+                .putBoolean("showPage",recoveredShowPage).putInt("mode",recoveredMode)
+                .putBoolean("native3",true).commit()) { "无法保存迁移记录" }
+        }
+        committed=true
+        shelf=mergedShelf;history=mergedHistory;saved=mergedSaved;marks=mergedMarks
+        dark=recoveredDark;volume=recoveredVolume;showPage=recoveredShowPage;mode=recoveredMode
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         notify("旧版数据暂未迁移，原数据仍保留。")
     } finally {
+        web.removeJavascriptInterface("Legacy")
         web.destroy()
-        cache.deleteRecursively()
+        withContext(NonCancellable + Dispatchers.IO) {
+            cache.deleteRecursively()
+            if(!committed && !prefs.getBoolean("native3",false)) created.forEach { it.deleteRecursively() }
+        }
     }
 }
