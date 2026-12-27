@@ -1341,7 +1341,7 @@ fun Root(l: Library) {
     SystemDisplay(l)
     val holder=rememberSaveableStateHolder()
     var compact by remember{mutableFloatStateOf(0f)}
-    LaunchedEffect(l.screen,l.reduce){compact=0f;glassMenu.clear();coverRoute.navigate(l.screen,l.current,l.reduce)}
+    LaunchedEffect(l.screen,l.reduce){compact=0f;glassMenu.clear();coverRoute.navigate(l.screen,l.current,l.reduce||committedPop?.second==l.screen)}
     val scroll=remember{
         object:NestedScrollConnection {
             override fun onPostScroll(consumed:Offset,available:Offset,source:NestedScrollSource):Offset {

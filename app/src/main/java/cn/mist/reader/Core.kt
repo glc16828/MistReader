@@ -816,6 +816,22 @@ internal fun supportedImageHeader(bytes: ByteArray): Boolean {
     return false
 }
 
+/** Some anti-bot CDNs respond with HTTP 200 rather than an error status. Such an
+ * access challenge is inconclusive, not evidence that the image rule is broken. */
+internal fun checkImageProbe(header: ByteArray, contentType: String) {
+    if (supportedImageHeader(header)) return
+    val type = contentType.lowercase()
+    val text = header.toString(Charsets.UTF_8).trimStart().lowercase()
+    if (type.startsWith("text/") || type.contains("json") ||
+        text.startsWith('<') || text.startsWith('{') || text.startsWith('[')) {
+        if (listOf("captcha", "cloudflare", "cf-chl", "just a moment", "access denied", "forbidden",
+                "rate limit", "too many requests", "访问受限", "访问验证", "请求过于频繁", "验证码", "限流")
+                .any { it in text })
+            throw IOException("图片站点返回访问验证或限流，稍后重试")
+    }
+    throw IllegalArgumentException("响应不是图片")
+}
+
 /** Redirects are handled manually so every target is public and never inherits
  * credentials or origin-specific validators from another site. The Referer is a
  * validated public source page needed by anti-hotlink CDNs; drop it on TLS downgrade. */
@@ -936,7 +952,7 @@ object Network {
         execute(imageRequest(path)).use {
             require(it.isSuccessful) { "HTTP ${it.code}" }
             val header = readImagePrefix(requireNotNull(it.body).byteStream())
-            require(supportedImageHeader(header)) { "响应不是图片" }
+            checkImageProbe(header, it.header("Content-Type").orEmpty())
         }
     }
 

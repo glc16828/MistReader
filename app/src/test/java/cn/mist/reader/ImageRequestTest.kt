@@ -113,6 +113,17 @@ class ImageRequestTest {
         }
     }
 
+    @Test fun accessChallengesAreNotDefiniteBrokenImageRules() {
+        try {
+            checkImageProbe("<html><title>Just a moment</title>".toByteArray(), "text/html")
+            fail("access challenge should not count as an image")
+        } catch (e: IOException) { assertTrue(e.message.orEmpty().contains("访问验证")) }
+        try {
+            checkImageProbe("not an image".toByteArray(), "image/png")
+            fail("declared MIME must not be sufficient")
+        } catch (e: IllegalArgumentException) { assertEquals("响应不是图片", e.message) }
+    }
+
     private fun isoBox(major: String, vararg compatible: String): ByteArray =
         ByteBuffer.allocate(16 + compatible.size * 4).apply {
             putInt(capacity()); put("ftyp".toByteArray()); put(major.toByteArray()); putInt(0)
