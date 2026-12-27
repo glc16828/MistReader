@@ -3,7 +3,6 @@
 package cn.mist.reader
 
 import android.content.Context
-import android.hardware.*
 import android.net.ConnectivityManager
 import android.os.*
 import android.view.*
@@ -21,11 +20,8 @@ import androidx.lifecycle.lifecycleScope
 import coil.ImageLoader
 import coil.decode.*
 import coil.disk.DiskCache
-import kotlin.math.*
 import java.io.File
 import kotlinx.coroutines.flow.MutableSharedFlow
-
-fun luxLevel(lux: Float) = (0.055f + ln(1f + lux.coerceAtLeast(0f)) * 0.106f).coerceIn(0.055f, 1f)
 
 /** Only presentation preferences; reader and library use their existing persistence. */
 class Appearance(context:Context) {
@@ -64,6 +60,8 @@ class Main : ComponentActivity() {
     val keys = MutableSharedFlow<Int>(extraBufferCapacity = 5)
     lateinit var images: ImageLoader
     private var displayDark=false
+    private var readerBarsLight: Boolean? = null
+    private val capturedVolumeKeys = mutableSetOf<Int>()
 
     // Local crash receipt deliberately excludes messages, URLs, provider data and
     // user content; only exception types and our own stack locations are kept.
@@ -136,25 +134,37 @@ class Main : ComponentActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (
-            ::lib.isInitialized &&
-                lib.screen == Screen.Reader &&
-                lib.volume &&
-                lib.sheet.isEmpty() &&
-                event.keyCode in listOf(KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN)
-        ) {
-            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0)
-                keys.tryEmit(if (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) 1 else -1)
-            return true
+        val key = event.keyCode
+        if (key == KeyEvent.KEYCODE_VOLUME_UP || key == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            if (event.action == KeyEvent.ACTION_UP && capturedVolumeKeys.remove(key)) return true
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                if (key in capturedVolumeKeys) return true
+                if (::lib.isInitialized && lib.screen == Screen.Reader && lib.volume &&
+                    lib.sheet.isEmpty() && !lib.busy && lib.error.isEmpty() &&
+                    lib.pages.isNotEmpty() && keys.subscriptionCount.value > 0 &&
+                    event.repeatCount == 0 &&
+                    keys.tryEmit(if (key == KeyEvent.KEYCODE_VOLUME_DOWN) 1 else -1)) {
+                    capturedVolumeKeys.add(key)
+                    return true
+                }
+            }
         }
         return super.dispatchKeyEvent(event)
+    }
+
+    fun setReaderBarsLight(light: Boolean?) {
+        if (readerBarsLight == light) return
+        readerBarsLight = light
+        if (::lib.isInitialized && lib.screen == Screen.Reader) bars()
     }
 
     fun bars() {
         val read = lib.screen == Screen.Reader
         val controller = WindowCompat.getInsetsController(window, window.decorView)
-        controller.isAppearanceLightStatusBars = !read && !displayDark
-        controller.isAppearanceLightNavigationBars = !read && !displayDark
+        val lightIconsBackground = if (read) readerBarsLight ?: !displayDark else !displayDark
+        if (!read) readerBarsLight = null
+        controller.isAppearanceLightStatusBars = lightIconsBackground
+        controller.isAppearanceLightNavigationBars = lightIconsBackground
         controller.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         if (read && lib.immersive) controller.hide(WindowInsetsCompat.Type.systemBars())
@@ -171,6 +181,14 @@ class Main : ComponentActivity() {
     override fun onWindowFocusChanged(focused: Boolean) {
         super.onWindowFocusChanged(focused)
         if (focused && ::lib.isInitialized) bars()
+    }
+
+    override fun onStop() {
+        if (::lib.isInitialized) {
+            flushReaderProgress(lib)
+            lib.flushHistory()
+        }
+        super.onStop()
     }
 
     override fun onDestroy() {
@@ -203,47 +221,38 @@ private class MistCrashHandler(val file:File,val previous:Thread.UncaughtExcepti
 @Composable
 fun SystemDisplay(l: Library) {
     val reader = l.screen == Screen.Reader
-    LaunchedEffect(reader,l.immersive,l.dark,l.awake,l.sheet) { l.host.bars() }
-    DisposableEffect(reader,l.light,l.manual) {
-        val window=l.host.window
-        fun set(level:Float) {
-            window.attributes=window.attributes.apply {screenBrightness=level}
+    LaunchedEffect(reader, l.immersive, l.dark, l.awake, l.sheet) { l.host.bars() }
+    val window = l.host.window
+    var resumed by remember(l.host) {
+        mutableStateOf(l.host.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    fun setLevel(level: Float) {
+        val attrs = window.attributes
+        if (attrs.screenBrightness != level) {
+            attrs.screenBrightness = level
+            window.attributes = attrs
         }
-        val sensors=l.host.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-        var previous=-1f
-        var registered=false
-        var warned=false
-        val listener=object:SensorEventListener {
-            override fun onAccuracyChanged(s:Sensor?,accuracy:Int){}
-            override fun onSensorChanged(e:SensorEvent) {
-                if(!registered || e.values.isEmpty())return
-                val target=luxLevel(e.values[0])
-                if(previous<0 || abs(target-previous)>.025f) {
-                    previous=if(previous<0)target else previous*.73f+target*.27f
-                    set(previous)
+    }
+    DisposableEffect(l.host) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> resumed = true
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                    resumed = false
+                    setLevel(WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE)
                 }
+                else -> Unit
             }
-        }
-        fun stop() {
-            registered=false
-            sensors?.unregisterListener(listener)
-            previous=-1f
-            set(-1f)
-        }
-        fun start() {
-            stop()
-            if(!reader)return
-            if(l.light==2) set(l.manual)
-            if(l.light==0) {
-                val sensor=sensors?.getDefaultSensor(Sensor.TYPE_LIGHT)
-                registered=sensor!=null && (sensors?.registerListener(listener,sensor,SensorManager.SENSOR_DELAY_NORMAL)==true)
-                if(!registered && !warned) {warned=true;l.notify("未检测到光线传感器，已跟随系统亮度")}
-            }
-        }
-        val observer=LifecycleEventObserver{_,event->
-            when(event){Lifecycle.Event.ON_RESUME->start();Lifecycle.Event.ON_PAUSE,Lifecycle.Event.ON_STOP->stop();else->Unit}
         }
         l.host.lifecycle.addObserver(observer)
-        onDispose {l.host.lifecycle.removeObserver(observer);stop()}
+        onDispose {
+            l.host.lifecycle.removeObserver(observer)
+            setLevel(WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE)
+        }
     }
+    // Slider changes update the same window directly; no reset to system brightness
+    // between values, and no hardware light listener.
+    val brightness = if (reader && resumed && l.light == 2) l.manual.coerceIn(0.01f, 1f)
+        else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+    SideEffect { setLevel(brightness) }
 }

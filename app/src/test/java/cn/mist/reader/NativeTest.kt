@@ -43,7 +43,6 @@ class RulesTest {
             "A",
             Rules.value(Rules.root("""{"books":[{"name":"A"}]}"""), "$['books'][0].name"),
         )
-        assertTrue(luxLevel(0f) > 0f && luxLevel(8f) < luxLevel(400f) && luxLevel(50000f) <= 1f)
         assertTrue(natural("p2") < natural("p10"))
     }
 }
@@ -68,6 +67,39 @@ class NativeTest {
     }
 
     @Test
+    fun sourceManagementShowsImmediateBulkState() {
+        ui.waitUntil(12000) { ui.activity.lib.ready }
+        val valid = Provider(mapOf(
+            "bookSourceName" to "界面检测测试",
+            "bookSourceUrl" to "https://test.invalid",
+            "ruleSearchUrl" to "/search?q={{searchKey}}",
+            "ruleSearchList" to "li", "ruleSearchName" to "a@text", "ruleSearchNoteUrl" to "a@href",
+            "ruleChapterList" to "li", "ruleChapterName" to "a@text", "ruleContentUrl" to "a@href",
+            "ruleBookContent" to "img@src"),true)
+        val invalid = valid.copy(rules=valid.rules+("bookSourceName" to "失败图源测试")+("ruleBookContent" to "@js:foo"))
+        ui.runOnIdle {
+            ui.activity.lib.persistSources(listOf(valid,invalid))
+            ui.activity.lib.go(Screen.Sources)
+        }
+        ui.waitUntil(12000){ui.activity.lib.sourceReasons.size==2 && !ui.activity.lib.sourcesSaving}
+        ui.onNodeWithText("一键停用").performClick()
+        ui.runOnIdle { assertFalse(ui.activity.lib.providers.first{it.id==valid.id}.active) }
+        ui.onNodeWithText("一键启用").performClick()
+        ui.runOnIdle {
+            assertTrue(ui.activity.lib.providers.first{it.id==valid.id}.active)
+            assertFalse(ui.activity.lib.providers.first{it.id==invalid.id}.active)
+        }
+        ui.onNodeWithText("已选 1 个失败图源").assertExists()
+        ui.onNodeWithText("删除所选").performClick()
+        ui.onNodeWithText("删除 1 个图源？").assertExists()
+        ui.onNodeWithText("取消").performClick()
+        ui.runOnIdle { assertEquals(2,ui.activity.lib.providers.size) }
+        shot("sources")
+        ui.runOnIdle { ui.activity.lib.persistSources(emptyList()) }
+        ui.waitUntil(12000){!ui.activity.lib.sourcesSaving}
+    }
+
+    @Test
     fun read() {
         ui.waitUntil(12000) { ui.activity.lib.ready }
         ui.onAllNodesWithText("首页").assertCountEquals(2)
@@ -75,11 +107,17 @@ class NativeTest {
         ui.onNodeWithText("链接导入").assertExists()
         ui.runOnIdle { ui.activity.lib.back() }
         ui.onNodeWithText("设置").performClick()
+        ui.onNodeWithText("阅读设置").performClick()
         ui.onNodeWithText("沉浸全屏").assertExists()
-        ui.onNodeWithText("深色模式").performClick()
-        ui.runOnIdle { assertTrue(ui.activity.lib.dark) }
+        ui.onNodeWithText("自动感光").assertDoesNotExist()
+        ui.onNodeWithContentDescription("返回设置").performClick()
         shot("settings")
-        ui.onNodeWithText("深色模式").performClick()
+        ui.onNodeWithText("外观与动效").performClick()
+        ui.onNodeWithText("深色",substring=false).performClick()
+        ui.runOnIdle { assertTrue(ui.activity.lib.dark) }
+        shot("appearance-dark")
+        ui.onNodeWithText("浅色",substring=false).performClick()
+        ui.onNodeWithContentDescription("返回设置").performClick()
         ui.runOnIdle { ui.activity.lib.back() }
         shot("home")
         ui.onNodeWithText("鲸落云端").performClick()
@@ -90,6 +128,10 @@ class NativeTest {
         ui.onNodeWithContentDescription("书签").performClick()
         ui.runOnIdle { assertEquals(1, ui.activity.lib.marks.size) }
         shot("reader")
+        ui.onNodeWithText("章节").performClick()
+        ui.onNodeWithText("章节列表 ·",substring=true).assertExists()
+        ui.onNodeWithContentDescription("关闭").performClick()
+        ui.runOnIdle{assertEquals(Screen.Reader,ui.activity.lib.screen)}
         ui.onNodeWithText("单页").performClick()
         ui.onNodeWithText("下一页").performClick()
         ui.waitForIdle()

@@ -25,6 +25,26 @@ fun chapterKey(chapter: Chapter) = chapter.url.ifBlank { chapter.name }
 
 data class SourceHealth(val status: String, val detail: String = "", val ms: Long = 0)
 
+/** New, compatible user-imported sources are enabled; preserve existing user choices. */
+fun mergeImportedSources(old:List<Provider>,incoming:List<Provider>):List<Provider> {
+    val byId=old.associateBy { it.id }.toMutableMap()
+    incoming.forEach { p -> byId[p.id]=p.copy(active=byId[p.id]?.active ?: true) }
+    return byId.values.toList()
+}
+
+/** Distinguish content/rule failures from transport errors or an inconclusive search. */
+fun sourceFailureStatus(message:String?,explicitContentFailure:Boolean=false):String =
+    if (explicitContentFailure || message in setOf("未解析到章节，请检查图源","没有可读图片","响应不是图片")) "失败"
+    else "待检查"
+
+fun mergeMigratedMeta(old:BookMeta?,existing:BookMeta?,mappedRead:Set<String>,known:Set<String>):BookMeta {
+    val read=mappedRead+existing?.read.orEmpty()
+    return (existing ?: old ?: BookMeta()).copy(
+        categories=(existing?.categories.orEmpty()+old?.categories.orEmpty()).distinct(),
+        read=read,known=known,chapterCount=known.size,unread=(known-read).size)
+}
+
+
 data class DownloadTask(
     val id: String,
     val book: Book,

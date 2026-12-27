@@ -41,26 +41,64 @@ private val Crystal = staticCompositionLocalOf { true }
 private val Quality = staticCompositionLocalOf { 0 }
 val ReduceMotion = staticCompositionLocalOf { false }
 
+/** Ambient scene is recorded separately from content. Body glass can sample it without
+ * recursively sampling itself; overlay glass samples the finished content. */
+@Composable
+fun sceneBrush(): Brush {
+    val colors = MaterialTheme.colorScheme
+    val dark = colors.background.luminance() < .4f
+    if(colors.background==Color.Black)return SolidColor(Color.Black)
+    return Brush.linearGradient(listOf(
+        lerp(colors.background, colors.primary, if(dark) .105f else .075f),
+        colors.background,
+        lerp(colors.background, colors.tertiary, if(dark) .095f else .065f),
+    ))
+}
+
 @Composable
 fun Layered(l: Library, body: @Composable () -> Unit, overlay: @Composable () -> Unit) {
     val layer = rememberGraphicsLayer()
+    val scene = rememberGraphicsLayer()
     val quality = l.host.appearance.quality
+    val brush = sceneBrush()
     Box(Modifier.fillMaxSize()) {
+        // Base background and foreground recording are different RenderNodes.
+        // Glass in the body never depends upon the foreground node.
+        Box(Modifier.matchParentSize().drawBehind {
+            if(quality!=2&&drawContext.canvas.nativeCanvas.isHardwareAccelerated){
+                scene.record { drawRect(brush) }
+                drawLayer(scene)
+            } else drawRect(brush)
+        })
         Box(
             Modifier.fillMaxSize().drawWithContent {
-                // A screenshot/software canvas cannot draw a hardware RenderNode.
                 if (quality != 2 && drawContext.canvas.nativeCanvas.isHardwareAccelerated) {
-                    layer.record { this@drawWithContent.drawContent() }
+                    layer.record {
+                        drawLayer(scene)
+                        this@drawWithContent.drawContent()
+                    }
                     drawLayer(layer)
                 } else drawContent()
             }
-        ) { body() }
+        ) {
+            CompositionLocalProvider(
+                Backdrop provides if(quality==2)null else scene,
+                Crystal provides (l.lens && quality == 0),
+                Quality provides quality,
+            ){ body() }
+        }
         CompositionLocalProvider(
             Backdrop provides if (quality == 2) null else layer,
             Crystal provides (l.lens && quality == 0),
             Quality provides quality,
         ) { overlay() }
     }
+}
+
+/** Detached Android dialog windows cannot sample the activity's RenderNode. */
+@Composable
+fun StaticGlass(content:@Composable ()->Unit){
+    CompositionLocalProvider(Backdrop provides null, Crystal provides false, content=content)
 }
 
 /**
@@ -136,6 +174,7 @@ fun Glass(
     reader: Boolean = false,
     radius: Dp = 32.dp,
     lifted: Boolean = false,
+    panel: Boolean = false,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val layer = Backdrop.current
@@ -144,16 +183,16 @@ fun Glass(
     val dark = MaterialTheme.colorScheme.background.luminance() < .4f
     val shape = RoundedCornerShape(radius)
     val density = androidx.compose.ui.platform.LocalDensity.current.density
-    val shader=remember(lens,layer){if(lens&&layer!=null&&Build.VERSION.SDK_INT>=33)
+    val shader=remember(lens,layer,panel){if(lens&&!panel&&layer!=null&&Build.VERSION.SDK_INT>=33)
         runCatching{android.graphics.RuntimeShader(OPTIC)}.getOrNull() else null}
     var origin by remember { mutableStateOf(Offset.Zero) }
     var bounds by remember { mutableStateOf(IntSize.Zero) }
     val effect =
-        remember(bounds, lens, reader, density, radius, dark, lifted, layer, quality) {
+        remember(bounds, lens, reader, density, radius, dark, lifted, layer, quality,panel) {
             if (layer != null && quality != 2 && Build.VERSION.SDK_INT >= 33 && bounds.width > 0 && bounds.height > 0)
                 frost(
                     bounds.width.toFloat(), bounds.height.toFloat(), density * radius.value,
-                    density * (if (lifted) 1.4f else if (reader) 3.6f else 5.2f),
+                    density * (if(panel) 2.6f else if (lifted) 1.4f else if (reader) 3.6f else 5.2f),
                     shader, dark, reader, lifted,
                 )
             else null
@@ -161,10 +200,10 @@ fun Glass(
     val tint =
         if (reader) Color(0xff111017).copy(alpha = if (effect == null) .78f else if(shader==null) .56f else .25f)
         else (if(dark) Color(0xff26242b) else Color(0xfffffdf9)).copy(
-            alpha=if(effect==null) .90f else if(lifted) .12f else if(dark) .20f else .36f
+            alpha=if(effect==null) .90f else if(panel) (if(dark) .50f else .62f) else if(lifted) .12f else if(dark) .20f else .36f
         )
     Box(
-        mod.shadow(if(lifted) 12.dp else 5.dp, shape, clip=false,
+        mod.shadow(if(lifted) 12.dp else if(panel) 1.dp else 5.dp, shape, clip=false,
             ambientColor=Color.Black.copy(.11f), spotColor=Color.Black.copy(.24f))
             .clip(shape)
             .onGloballyPositioned {
@@ -236,7 +275,7 @@ fun Tool(
     val source = remember { MutableInteractionSource() }
     val pressed by source.collectIsPressedAsState()
     val reduced=ReduceMotion.current
-    val scale by animateFloatAsState(if(pressed&&!reduced) .88f else 1f, if(reduced)snap()else spring(.72f,520f), label="控件按压")
+    val scale by animateFloatAsState(if(pressed&&!reduced) .88f else 1f, if(reduced)snap()else spring(.92f,550f), label="控件按压")
     IconButton(onClick = action, modifier = mod.size(44.dp).graphicsLayer { scaleX=scale;scaleY=scale },
         interactionSource=source) {
         Icon(icon,title,tint=color,modifier=Modifier.size(23.dp))
@@ -258,22 +297,34 @@ fun LiquidSwitch(checked:Boolean, change:(Boolean)->Unit, enabled:Boolean=true, 
     val pressed by interaction.collectIsPressedAsState()
     val reduced=ReduceMotion.current
     var drag by remember{mutableStateOf<Float?>(null)}
-    val target=drag?:if(checked)1f else 0f
-    val resting by animateFloatAsState(target,if(reduced)snap() else spring(.82f,500f),label="开关滑动")
-    val x=drag?:resting
+    var x by remember{mutableFloatStateOf(if(checked)1f else 0f)}
+    val target=if(checked)1f else 0f
+    val latestChange by rememberUpdatedState(change)
+    val latestChecked by rememberUpdatedState(checked)
+    // Seed the spring at the exact displayed position after a drag. There is
+    // no secondary lagging animation to switch back to when the finger lifts.
+    LaunchedEffect(target,drag!=null,reduced){
+        if(drag==null){
+            if(reduced)x=target else animate(x,target,animationSpec=spring(.96f,550f)){v,_->if(drag==null)x=v}
+        }
+    }
     val stretch by animateFloatAsState(if(!reduced&&(pressed||drag!=null))1.16f else 1f,
-        if(reduced)snap() else spring(.65f,520f),label="开关按压")
+        if(reduced)snap() else spring(.91f,590f),label="开关按压")
     val primary=MaterialTheme.colorScheme.primary
     val track=lerp(MaterialTheme.colorScheme.surfaceVariant,primary,x)
     val shape=RoundedCornerShape(20.dp)
     Box(
         Modifier.size(56.dp,34.dp).clip(shape).background(track.copy(alpha=if(enabled) 1f else .40f))
-            .then(if(interactive&&enabled) Modifier.pointerInput(checked){
+            .then(if(interactive&&enabled) Modifier.pointerInput(Unit){
                 detectHorizontalDragGestures(
-                    onDragStart={drag=if(checked)1f else 0f},
+                    onDragStart={drag=x},
                     onDragCancel={drag=null},
-                    onDragEnd={val result=(drag?:target)>.5f;drag=null;if(result!=checked)change(result)}
-                ){event,delta->event.consume();drag=((drag?:target)+delta/(size.width*.42f).coerceAtLeast(1f)).coerceIn(0f,1f)}
+                    onDragEnd={val result=x>.5f;if(result!=latestChecked)latestChange(result);drag=null}
+                ){event,delta->
+                    event.consume()
+                    x=(x+delta/(size.width*(22f/56f)).coerceAtLeast(1f)).coerceIn(0f,1f)
+                    drag=x
+                }
             } else Modifier)
             .then(if(interactive) Modifier.toggleable(
                 value=checked,enabled=enabled,role=Role.Switch,interactionSource=interaction,indication=null,
@@ -303,7 +354,7 @@ fun LiquidSlider(
     val dragged by interaction.collectIsDraggedAsState()
     val reduced=ReduceMotion.current
     val scale by animateFloatAsState(if(!reduced&&(pressed||dragged))1.19f else 1f,
-        if(reduced)snap()else spring(.71f,420f),label="滑块弹性")
+        if(reduced)snap()else spring(.94f,520f),label="滑块弹性")
     Slider(value=value,onValueChange=onValueChange,modifier=modifier,enabled=enabled,
         valueRange=valueRange,onValueChangeFinished=onValueChangeFinished,interactionSource=interaction,
         thumb={
@@ -323,11 +374,15 @@ fun Dock(l: Library, mod: Modifier, compaction: Float = 0f) {
     var drag by remember { mutableStateOf<Float?>(null) }
     var heldIndex by remember{mutableStateOf<Int?>(null)}
     // While held the glass position follows the finger immediately; release has spring settlement.
-    val restingX by animateFloatAsState(drag ?: heldIndex?.toFloat() ?: slot.toFloat(),
-        if(l.reduce) snap() else spring(.79f,460f),label="浮动选项")
-    val x=drag ?: restingX
+    var x by remember{mutableFloatStateOf(slot.toFloat())}
+    val target=heldIndex?.toFloat()?:slot.toFloat()
+    LaunchedEffect(target,drag!=null,l.reduce){
+        if(drag==null){
+            if(l.reduce)x=target else animate(x,target,animationSpec=spring(.96f,480f)){v,_->if(drag==null)x=v}
+        }
+    }
     val press by animateFloatAsState(if(drag!=null||heldIndex!=null) 1f else 0f,
-        if(l.reduce) snap() else spring(.70f,450f),label="选项抬升")
+        if(l.reduce) snap() else spring(.94f,500f),label="选项抬升")
     val compact by animateFloatAsState(
         if(l.reduce || !l.host.appearance.compactDock || drag!=null) 0f else compaction.coerceIn(0f,1f),
         if(l.reduce) snap() else spring(.86f,390f),label="导航缩放")
@@ -357,16 +412,18 @@ fun Dock(l: Library, mod: Modifier, compaction: Float = 0f) {
         }
         Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy((9f-compact*3).dp)) {
             Glass(Modifier.weight(1f).height((66f-compact*9).dp)) {
-                BoxWithConstraints(Modifier.fillMaxSize().padding(5.dp).pointerInput(slot) {
+                BoxWithConstraints(Modifier.fillMaxSize().padding(5.dp).pointerInput(Unit) {
                     detectHorizontalDragGestures(
-                        onDragCancel={drag=null},
+                        onDragStart={drag=x},
+                        onDragCancel={drag=null;heldIndex=null},
                         onDragEnd={
                             drag?.let{choose(it.roundToInt().coerceIn(0,3))}
-                            drag=null
+                            drag=null;heldIndex=null
                         },
                     ) { e,_ ->
                         e.consume()
                         val position=(e.position.x*4f/size.width.coerceAtLeast(1)-.5f).coerceIn(0f,3f)
+                        x=position
                         drag=position
                     }
                 }) {
@@ -384,7 +441,7 @@ fun Dock(l: Library, mod: Modifier, compaction: Float = 0f) {
                             LaunchedEffect(held){if(held)heldIndex=i else if(heldIndex==i)heldIndex=null}
                             val iconScale by animateFloatAsState(
                                 if(l.reduce) 1f else if(held) .86f else if(i==x.roundToInt()) 1.07f else 1f,
-                                spring(.70f,510f),label="导航图标")
+                                if(l.reduce)snap()else spring(.93f,550f),label="导航图标")
                             val active=i==x.roundToInt()
                             val c=if(active) color else MaterialTheme.colorScheme.onBackground
                             Column(

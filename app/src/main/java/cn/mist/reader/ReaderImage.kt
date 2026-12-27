@@ -97,14 +97,24 @@ internal class ReaderImageTransform(
 
 internal fun readerImageRequest(
     l: Library, path: String, profile: ReaderProfile, paged: Boolean,
-    half: Int = 0, retry: Int = 0,
+    half: Int = 0, retry: Int = 0, prefetch: Boolean = false,
 ): ImageRequest = request(l, path).newBuilder().apply {
-    if (paged) size(1600, 3000) else size(1280, 7800)
-    allowHardware(false)
-    if (profile.crop || (paged && (profile.wide == 1 || half != 0))) {
-        transformations(ReaderImageTransform(profile.crop, paged && profile.wide == 1, half))
+    // Look-ahead warms the disk cache without keeping large decoded manga pages in memory.
+    // On-screen requests retain a higher-resolution but bounded decode.
+    when {
+        prefetch -> size(256, 512)
+        paged -> size(1440, 2560)
+        else -> size(1200, 5200)
     }
-    if (retry > 0) memoryCachePolicy(CachePolicy.WRITE_ONLY)
+    val transform = !prefetch && (profile.crop || (paged && (profile.wide == 1 || half != 0)))
+    allowHardware(!transform && profile.background != 2)
+    if (prefetch) memoryCachePolicy(CachePolicy.DISABLED)
+    if (transform) transformations(ReaderImageTransform(profile.crop, paged && profile.wide == 1, half))
+    if (retry > 0) {
+        memoryCachePolicy(CachePolicy.WRITE_ONLY)
+        diskCachePolicy(CachePolicy.WRITE_ONLY)
+        addHeader("Cache-Control", "no-cache")
+    }
 }.build()
 
 internal fun readerWifiConnected(l: Library): Boolean =
@@ -155,7 +165,7 @@ internal fun ReaderPage(
     var failed by remember(path, profile.crop, profile.wide, half) { mutableStateOf(false) }
     var loading by remember(path, profile.crop, profile.wide, half, retry) { mutableStateOf(true) }
     val effect = remember(profile.filter) { pageFilter(profile.filter) }
-    val model = remember(path, profile.crop, profile.wide, paged, half, retry) {
+    val model = remember(path, profile.crop, profile.wide, profile.background, paged, half, retry) {
         readerImageRequest(l, path, profile, paged, half, retry)
     }
     val scope = rememberCoroutineScope()
@@ -216,7 +226,7 @@ internal fun ReaderPage(
                             zoomMotion[0] = scope.launch {
                                 if (l.reduce) {
                                     zoom = target; offset = bounded(destination, target)
-                                } else animate(0f, 1f, animationSpec = spring(dampingRatio = .86f, stiffness = 600f)) { t, _ ->
+                                } else animate(0f, 1f, animationSpec = spring(dampingRatio = .98f, stiffness = 550f)) { t, _ ->
                                     zoom = (begin + (target-begin)*t).coerceIn(1f,4f)
                                     offset = bounded(startOffset + (destination-startOffset)*t,zoom)
                                 }

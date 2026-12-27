@@ -49,4 +49,27 @@ class LibraryDataTest {
         assertEquals("全一话", chapterKey(Chapter("全一话")))
         assertEquals("comic一", normalizeBookTitle("Comic· 一"))
     }
+
+    @Test fun importedDefaultsPreserveExplicitSwitchesAndHealthDistinguishesNetwork() {
+        val disabled=fixture.copy(active=false)
+        val other=fixture.copy(rules=fixture.rules+("bookSourceName" to "新图源"))
+        val merged=mergeImportedSources(listOf(disabled),listOf(fixture,other))
+        assertFalse(merged.first { it.id==disabled.id }.active)
+        assertTrue(merged.first { it.id==other.id }.active)
+        assertEquals("失败",sourceFailureStatus("响应不是图片"))
+        assertEquals("失败",sourceFailureStatus("未解析到章节，请检查图源"))
+        assertEquals("待检查",sourceFailureStatus("HTTP 429"))
+        assertEquals("待检查",sourceFailureStatus("timeout"))
+        assertEquals("待检查",sourceFailureStatus("未找到匹配漫画；请尝试其他关键词"))
+    }
+
+    @Test fun migratingDoesNotEraseExistingTargetProgressOrCategories() {
+        val original=BookMeta(categories=listOf("旧分类"),read=setOf("old"))
+        val target=BookMeta(categories=listOf("目标分类"),status="在看",read=setOf("target"))
+        val result=mergeMigratedMeta(original,target,setOf("mapped"),setOf("mapped","target","unread"))
+        assertEquals(setOf("mapped","target"),result.read)
+        assertEquals(listOf("目标分类","旧分类"),result.categories)
+        assertEquals("在看",result.status)
+        assertEquals(1,result.unread)
+    }
 }

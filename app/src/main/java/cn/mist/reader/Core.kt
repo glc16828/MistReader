@@ -252,7 +252,7 @@ private fun hasStaticCredential(raw: String): Boolean {
     // Fixed credentials may not be embedded in imported search configurations.
     val query=raw.substringAfter('?', "").substringBefore('#')
     return query.split('&').any { p ->
-        val key=p.substringBefore('=').lowercase()
+        val key=runCatching { URLDecoder.decode(p.substringBefore('='), "UTF-8") }.getOrDefault("").lowercase()
         key in setOf("cookie","authorization","password","passwd","access_token","session","sessionid","secret","api_key","token") &&
             p.substringAfter('=', "").isNotBlank()
     }
@@ -355,7 +355,9 @@ private fun safeHeader(name: String, value: String, allowContext: Boolean = fals
     require(!value.contains("{{") && !Provider.unsafe.containsMatchIn(value)) { "动态请求头不支持脚本" }
     when (canonical) {
         "Referer" -> require((allowContext && value.lowercase() in listOf("host", "thispage")) ||
-            absolute("", value).isNotEmpty()) { "Referer 必须是公开 HTTP(S) 或 host/thisPage" }
+            (absolute("", value).isNotEmpty() && !hasStaticCredential(value))) {
+            "Referer 必须是不含凭据的公开 HTTP(S) 或 host/thisPage"
+        }
         "Accept-Encoding" -> require(value.equals("gzip",true) || value.equals("identity",true)) { "不支持该压缩请求头" }
         "platform", "version" -> require(value.matches(Regex("[0-9A-Za-z._-]{1,32}"))) { "版本请求头无效" }
     }
@@ -501,7 +503,7 @@ private fun headerValues(spec: RuleSpec, host: String, page: String): Map<String
         if (k == "Referer" && v.equals("host", true)) host
         else if (k == "Referer" && v.equals("thisPage", true)) page
         else v
-    }.map { (k,v) -> safeHeader(k,v) }.toMap()
+    }.mapNotNull { (k,v) -> runCatching { safeHeader(k,v) }.getOrNull() }.toMap()
 
 private fun withVariables(text: String, vars: Map<String,String>): String =
     getVariable.replace(text) { m ->
@@ -717,6 +719,121 @@ object Rules {
     }
 }
 
+/** Serialized picture references can be kept in the library and download queue. The old
+ * /img?url=...&ref=... representation remains valid; optional permitted headers are JSON. */
+private fun checkedImageHeaders(headers: Map<String, String>): Map<String, String> =
+    headers.entries.take(16).mapNotNull { (name, value) ->
+        runCatching { safeHeader(name, value) }.getOrNull()
+    }.filter { (name, _) -> name != "Accept-Encoding" }.toMap()
+
+internal fun imagePath(url: String, referer: String, headers: Map<String, String> = emptyMap()): String {
+    val safe = absolute("", url)
+    if (safe.isEmpty()) return ""
+    val filtered = checkedImageHeaders(mapOf("Referer" to referer) + headers)
+    val ref = filtered["Referer"].orEmpty()
+    val rest = filtered - "Referer"
+    return "/img?url=" + encode(safe) + "&ref=" + encode(ref) +
+        (if(rest.isEmpty()) "" else "&headers=" + encode(JsonObject().apply {
+            rest.forEach { (key, value) -> addProperty(key, value) }
+        }.toString()))
+}
+
+private data class PictureReference(val url: String, val ref: String, val headers: Map<String, String>)
+
+private fun pictureReference(path: String): PictureReference {
+    require(path.startsWith("/img?") && path.length <= 262144) { "图片地址无效" }
+    val fields = linkedMapOf<String, String>()
+    for (field in path.substringAfter('?').split('&', limit=16)) {
+        val name = field.substringBefore('=')
+        if (name in setOf("url", "ref", "headers") && name !in fields)
+            fields[name] = URLDecoder.decode(field.substringAfter('=', ""), "UTF-8")
+    }
+    val url = absolute("", fields["url"].orEmpty())
+    require(url.isNotEmpty()) { "图片地址无效" }
+    // An imported or restored record is not trusted. Re-validate all values, even
+    // when written by the application's picture() function originally.
+    val headers = linkedMapOf<String, String>()
+    val raw = fields["headers"].orEmpty()
+    if (raw.length in 1..16384) {
+        val parsed = runCatching { JsonParser.parseString(raw) }.getOrNull()
+        if (parsed?.isJsonObject == true) {
+            for ((name, value) in parsed.asJsonObject.entrySet().take(16))
+                if(value.isJsonPrimitive && value.asJsonPrimitive.isString) headers[name] = value.asString
+        }
+    }
+    val checked = checkedImageHeaders(mapOf("Referer" to fields["ref"].orEmpty()) + headers)
+    return PictureReference(url, checked["Referer"].orEmpty(), checked - "Referer")
+}
+
+/** Streams are allowed to return fewer bytes than requested, even before EOF. */
+internal fun readImagePrefix(input: InputStream): ByteArray {
+    val prefix = ByteArray(256)
+    var length = 0
+    while (length < prefix.size) {
+        val count = input.read(prefix, length, prefix.size - length)
+        if (count < 0) break
+        if (count == 0) {
+            val next = input.read()
+            if(next < 0) break
+            prefix[length++] = next.toByte()
+        } else length += count
+    }
+    return prefix.copyOf(length)
+}
+
+/** Header sniffing, not a full-image decode. MIME declarations alone are not proof. */
+internal fun supportedImageHeader(bytes: ByteArray): Boolean {
+    fun ascii(at: Int, value: String): Boolean = at >= 0 && at + value.length <= bytes.size &&
+        value.indices.all { bytes[at + it] == value[it].code.toByte() }
+    fun signature(vararg values: Int): Boolean = bytes.size >= values.size &&
+        values.indices.all { (bytes[it].toInt() and 255) == values[it] }
+    if (signature(0xff, 0xd8, 0xff)) return true // JPEG SOI followed by marker
+    if (signature(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return true // PNG
+    if (ascii(0, "GIF87a") || ascii(0, "GIF89a")) return true
+    if (ascii(0, "RIFF") && ascii(8, "WEBP") &&
+        (ascii(12, "VP8 ") || ascii(12, "VP8L") || ascii(12, "VP8X"))) return true
+    if (bytes.size >= 18 && ascii(0, "BM")) {
+        // BMP's DIB header size distinguishes it from an arbitrary BM-prefixed response.
+        val dib = (0..3).sumOf { (bytes[14 + it].toLong() and 255) shl (8 * it) }
+        if (dib in listOf(12L, 40L, 52L, 56L, 64L, 108L, 124L)) return true
+    }
+    // AVIF / HEIF are ISO base media files, but an arbitrary ftyp (MP4 etc.) is not an image.
+    if (bytes.size >= 16 && ascii(4, "ftyp")) {
+        val size = (0..3).fold(0L) { acc, i -> (acc shl 8) or (bytes[i].toLong() and 255) }
+        val (major, compatible) = if(size == 1L && bytes.size >= 24) {
+            val extended = (8..15).fold(0L) { acc, i -> (acc shl 8) or (bytes[i].toLong() and 255) }
+            if(extended < 24 || extended % 4 != 0L) return false
+            16 to minOf(extended, bytes.size.toLong()).toInt()
+        } else {
+            if(size < 16 || size % 4 != 0L) return false
+            8 to minOf(size, bytes.size.toLong()).toInt()
+        }
+        val imageBrands = listOf("avif", "avis", "heic", "heix", "hevc", "hevx", "heim", "heis", "mif1", "msf1")
+        if(imageBrands.any { ascii(major, it) }) return true
+        for (i in major + 8..compatible - 4 step 4)
+            if (imageBrands.any { ascii(i, it) }) return true
+    }
+    return false
+}
+
+/** Redirects are handled manually so every target is public and never inherits
+ * credentials or origin-specific validators from another site. The Referer is a
+ * validated public source page needed by anti-hotlink CDNs; drop it on TLS downgrade. */
+internal fun redirectRequest(request: Request, next: HttpUrl): Request {
+    val safe = absolute("", next.toString())
+    if (safe.isEmpty()) throw IOException("拒绝向非公网或含凭据的地址跳转")
+    val builder = request.newBuilder().url(safe)
+        .removeHeader("Cookie").removeHeader("Cookie2").removeHeader("Authorization")
+        .removeHeader("Proxy-Authorization").removeHeader("Host")
+    val previous = request.url
+    if (previous.scheme != next.scheme || previous.host != next.host || previous.port != next.port) {
+        for (name in listOf("If-None-Match", "If-Match", "If-Modified-Since", "If-Unmodified-Since", "If-Range", "Origin"))
+            builder.removeHeader(name)
+    }
+    if (previous.isHttps && !next.isHttps) builder.removeHeader("Referer")
+    return builder.build()
+}
+
 object Network {
     private val registration=ThreadLocal<((Call)->Unit)?>()
     fun <T> trackCalls(register: (Call)->Unit, operation: ()->T):T {
@@ -753,30 +870,27 @@ object Network {
         .addInterceptor { chain ->
             var req=chain.request()
             val stripped=req.newBuilder()
-                .removeHeader("Cookie").removeHeader("Authorization").removeHeader("Proxy-Authorization")
+                .removeHeader("Cookie").removeHeader("Cookie2").removeHeader("Authorization").removeHeader("Proxy-Authorization")
                 .removeHeader("Host")
             val referer=req.header("Referer")
-            if(referer!=null && (absolute("",referer).isEmpty() || referer.any{it.code !in 32..126}))
+            if(referer!=null && runCatching { safeHeader("Referer", referer) }.isFailure)
                 stripped.removeHeader("Referer")
             req=stripped.build()
             if(req.header("User-Agent")==null || req.header("User-Agent")?.startsWith("okhttp/")==true)
                 req=req.newBuilder().header("User-Agent",DEFAULT_UA).build()
-            require(req.method=="GET" || req.method=="HEAD") { "仅支持 GET/HEAD" }
+            // An unchecked policy error in an asynchronous OkHttp interceptor may escape
+            // Coil's callback and crash the process. Network denials are IOExceptions.
+            if(req.method!="GET" && req.method!="HEAD") throw IOException("仅支持 GET/HEAD")
             var redirectCount=0
             while(true) {
-                require(absolute("",req.url.toString()).isNotEmpty()) { "地址无效" }
+                if(absolute("",req.url.toString()).isEmpty()) throw IOException("地址无效")
                 val response=chain.proceed(req)
                 if(!response.isRedirect)return@addInterceptor response
                 val location=response.header("Location")
                 val next=location?.let{req.url.resolve(it)}
                 if(next==null || redirectCount++>=5) return@addInterceptor response
-                val safe=absolute("",next.toString())
                 response.close()
-                require(safe.isNotEmpty()) { "拒绝向非公网或含凭据的地址跳转" }
-                // No private or user-supplied credentials are ever attached.
-                val builder=req.newBuilder().url(safe)
-                if(req.url.host!=next.host)builder.removeHeader("Authorization").removeHeader("Cookie")
-                req=builder.build()
+                req=redirectRequest(req,next)
             }
             @Suppress("UNREACHABLE_CODE")
             error("unreachable")
@@ -789,8 +903,7 @@ object Network {
         val safe=absolute("",url)
         require(safe.isNotEmpty()) { "地址无效" }
         return Request.Builder().url(safe).apply{
-            if(ref.length<=1024 && ref.all{it.code in 32..126} && absolute("",ref).isNotEmpty())
-                header("Referer",ref)
+            if(runCatching { safeHeader("Referer", ref) }.isSuccess) header("Referer",ref)
             for((name,value) in headers) {
                 val (n,v)=safeHeader(name,value)
                 // OkHttp handles gzip itself if no explicit Accept-Encoding is attached.
@@ -804,6 +917,28 @@ object Network {
             require(it.isSuccessful) { "HTTP ${it.code}" }
             readLimit(it.body!!.byteStream(),limit)
         }
+
+    /** The same validated request is used by Coil, health checks, and downloads. */
+    fun imageRequest(path: String): Request {
+        val image = pictureReference(path)
+        return request(image.url, image.ref, image.headers)
+    }
+
+    fun imageBytes(path: String, limit: Int = 32_000_000): ByteArray =
+        execute(imageRequest(path)).use {
+            require(it.isSuccessful) { "HTTP ${it.code}" }
+            readLimit(requireNotNull(it.body).byteStream(), limit)
+        }
+
+    fun testImage(path: String) {
+        // Use the actual viewer's GET, not HEAD or a Range request that some public
+        // CDNs reject. Only read a small prefix, then close; execute registers cancellation.
+        execute(imageRequest(path)).use {
+            require(it.isSuccessful) { "HTTP ${it.code}" }
+            val header = readImagePrefix(requireNotNull(it.body).byteStream())
+            require(supportedImageHeader(header)) { "响应不是图片" }
+        }
+    }
 
     private fun sourceHeaders(s:Provider,rule:String,page:String):Map<String,String> {
         val spec=parseRule(rule)
@@ -828,13 +963,13 @@ object Network {
         }
     }
 
-    private fun picture(s:Provider,base:String,path:String,rule:String):String {
-        val u=absolute(base,path)
-        if(u.isEmpty())return ""
-        val ref=try{sourceHeaders(s,rule,base)["Referer"]?:base}catch(_:Exception){return ""}
-        // Existing image loader consumes this public URL + validated Referer only.
-        return "/img?url="+encode(u)+"&ref="+encode(ref)
+    internal fun picture(s:Provider,base:String,path:String,rule:String):String {
+        val headers=try{sourceHeaders(s,rule,base)}catch(_:Exception){return ""}
+        return picture(base,path,headers)
     }
+
+    private fun picture(base:String,path:String,headers:Map<String,String>):String =
+        imagePath(absolute(base,path),base,headers)
 
     fun search(s:Provider,q:String,page:Int):List<Book> {
         require(s.usable){s.unsupportedReason?:"图源不支持"}
@@ -875,8 +1010,9 @@ object Network {
         require(s.usable){s.unsupportedReason?:"图源不支持"}
         val (node,base)=fetch(c.url,b.url,s,s["ruleContentUrl"],c.requestHeaders)
         val vars=Rules.variables(node,listOf(s["ruleBookContent"]),b.variables.orEmpty()+c.variables.orEmpty())
+        val headers=sourceHeaders(s,s["ruleBookContent"],base)
         return Rules.values(node,s["ruleBookContent"],false,vars)
-            .map{picture(s,base,it.toString(),s["ruleBookContent"])}
+            .map{picture(base,it.toString(),headers)}
             .filter{it.isNotBlank()}
             .also{require(it.isNotEmpty()){"没有可读图片"}}
     }

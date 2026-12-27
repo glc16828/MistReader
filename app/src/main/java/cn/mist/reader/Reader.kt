@@ -2,6 +2,13 @@
 
 package cn.mist.reader
 
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Handler
+import android.os.Looper
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
@@ -31,6 +38,7 @@ import androidx.compose.ui.unit.*
 import coil.compose.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlin.math.roundToInt
 
 @Composable
 fun Detail(l: Library) {
@@ -166,9 +174,9 @@ fun Detail(l: Library) {
                 val current = c.url == r?.chapter?.url
                 val saved = chapterKey(c) in downloads
                 val finished = chapterKey(c) in read
+                Glass(Modifier.fillMaxWidth(), radius = 15.dp, panel = true) {
                 Row(
-                    Modifier.clip(RoundedCornerShape(15.dp))
-                        .background(if (current) accent.copy(.12f) else card)
+                    Modifier.fillMaxWidth().background(if (current) accent.copy(.12f) else Color.Transparent)
                         .combinedClickable(
                             onClick = {
                                 val page = if (current) r?.page ?: 0 else 0
@@ -192,6 +200,7 @@ fun Detail(l: Library) {
                         Icon(Icons.Rounded.OfflinePin, "已下载", Modifier.size(16.dp), tint = accent)
                     else if (finished)
                         Icon(Icons.Rounded.Check, "已读", Modifier.size(15.dp), tint = LocalContentColor.current.copy(.55f))
+                }
                 }
             }
         }
@@ -285,15 +294,14 @@ fun ReaderOptions(l: Library, perBook: Boolean = false) {
         changeReaderProfile(l) { old -> old.copy(filter = it) }
     }
     Small("阅读亮度")
-    Filters(listOf("自动感光", "跟随系统", "手动"), p.light) {
-        changeReaderProfile(l) { old -> old.copy(light = it) }
+    Filters(listOf("跟随系统", "手动"), if (p.light == 2) 1 else 0) {
+        changeReaderProfile(l) { old -> old.copy(light = if (it == 1) 2 else 1) }
     }
     if (p.light == 2) {
         var manual by remember(p.manual) { mutableFloatStateOf(p.manual) }
         LiquidSlider(manual, { manual = it; l.manual = it }, valueRange = .025f..1f,
             onValueChangeFinished = { changeReaderProfile(l) { old -> old.copy(manual = manual) } })
     }
-    if (p.light == 0) Small("根据环境光调整，无传感器时跟随系统")
     Option("音量键翻页", p.volume, "音量减前进，音量加后退") {
         changeReaderProfile(l) { old -> old.copy(volume = it) }
     }
@@ -337,6 +345,7 @@ fun ReaderDialogs(l: Library) {
                     if (b.sid.isNotBlank() && !l.offlineOnly) Link("下载章节") { l.sheet = "download" }
                 }
             }
+        "chapters" -> ReaderChapterSheet(l, dismiss)
         "seek" -> Panel("画页导航", dismiss) {
             var text by remember { mutableStateOf((l.pos + 1).toString()) }
             fun jump(i: Int) {
@@ -508,17 +517,130 @@ fun ReaderDialogs(l: Library) {
     }
 }
 
+/** A chapter picker launched in-place; the underlying reader and scroll position stay intact. */
+@Composable
+private fun ReaderChapterSheet(l: Library, dismiss: () -> Unit) {
+    val book = l.current
+    val chapters = l.chapters
+    val current = l.part
+    val downloaded = remember(book.id, l.saved) {
+        l.saved.filter { it.book.id == book.id }.map { chapterKey(it.chapter) }.toSet()
+    }
+    val read = l.bookMeta[book.id]?.read.orEmpty()
+    var term by rememberSaveable(book.id) { mutableStateOf("") }
+    var reverse by rememberSaveable(book.id) { mutableStateOf(false) }
+    var downloadedOnly by rememberSaveable(book.id) { mutableStateOf(false) }
+    val indices = remember(chapters, term, reverse, downloadedOnly, downloaded) {
+        chapters.indices.filter { i ->
+            chapters[i].name.contains(term.trim(), ignoreCase = true) &&
+                (!downloadedOnly || chapterKey(chapters[i]) in downloaded)
+        }.let { if (reverse) it.asReversed() else it }
+    }
+    val state = rememberLazyListState(indices.indexOf(current).coerceAtLeast(0))
+    var reposition by remember { mutableIntStateOf(0) }
+
+    Panel("章节列表 · ${chapters.size}", dismiss) {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                Modifier.fillMaxWidth().clip(rounded)
+                    .background(accent.copy(alpha = .1f)).padding(horizontal = 13.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Rounded.AutoStories, null, tint = accent, modifier = Modifier.size(23.dp))
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("正在阅读 · ${(current + 1).coerceAtMost(chapters.size)} / ${chapters.size}",
+                        color = accent, fontSize = 12.sp)
+                    Text(chapters.getOrNull(current)?.name.orEmpty(), fontSize = 16.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            if (chapters.size > 4) Field(term, "搜索章节名称") { term = it }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Link(if (reverse) "倒序" else "正序") {
+                    reverse = !reverse
+                    reposition++
+                }
+                Link(if (downloadedOnly) "全部章节" else "已下载") {
+                    downloadedOnly = !downloadedOnly
+                }
+                Spacer(Modifier.weight(1f))
+                Link("定位当前") {
+                    term = ""
+                    downloadedOnly = false
+                    reposition++
+                }
+            }
+            Small("${indices.size} 话 · 已下载 ${downloaded.size} 话")
+            if (indices.isEmpty()) {
+                Box(Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) {
+                    Small("没有符合条件的章节")
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),
+                    state = state,
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    items(indices, key = { it }) { index ->
+                        val chapter = chapters[index]
+                        val key = chapterKey(chapter)
+                        val selected = index == current
+                        val saved = key in downloaded
+                        val done = key in read
+                        val accessible = !l.offlineOnly || selected || saved || book.local
+                        Row(
+                            Modifier.fillMaxWidth().clip(rounded)
+                                .background(if (selected) accent.copy(alpha = .16f)
+                                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .35f))
+                                .clickable(enabled = accessible) {
+                                    dismiss()
+                                    if (!selected) {
+                                        l.autoScroll = 0
+                                        l.read(index)
+                                    }
+                                }.padding(horizontal = 12.dp, vertical = 13.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(Modifier.width(36.dp)) {
+                                Text((index + 1).toString().padStart(2, '0'),
+                                    color = if (selected) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 11.sp)
+                            }
+                            Text(chapter.name, Modifier.weight(1f),
+                                color = if (selected) accent else LocalContentColor.current.copy(
+                                    alpha = if (!accessible) .42f else if (done) .66f else 1f),
+                                fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            if (saved) Icon(Icons.Rounded.OfflinePin, "已下载", Modifier.size(17.dp), tint = accent)
+                            if (selected) Icon(Icons.Rounded.PlayArrow, "当前章节", Modifier.size(20.dp), tint = accent)
+                            else if (done && !saved) Icon(Icons.Rounded.Check, "已读", Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    LaunchedEffect(reposition, indices) {
+        if (reposition > 0 && indices.isNotEmpty()) {
+            state.scrollToItem(indices.indexOf(current).coerceAtLeast(0))
+        }
+    }
+}
+
 @Composable
 fun Reader(l: Library) {
     val profile = readerState(l).profile
     val background = when (profile.background) { 1 -> Color.White; 3 -> Color(0xff39322d); else -> Color.Black }
+    if (l.busy || l.error.isNotEmpty() || l.pages.isEmpty())
+        SideEffect { l.host.setReaderBarsLight(background.luminance() > .5f) }
     Box(Modifier.fillMaxSize().background(background), contentAlignment = Alignment.Center) {
         if (l.busy) CircularProgressIndicator(color = if (profile.background == 1) Color.Black else Color.White)
         else if (l.error.isNotEmpty()) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(l.error, color = if (profile.background == 1) Color.Black else Color.White)
                 Link("重试") { l.read(l.part) }
-                Link("返回目录") { l.back() }
+                Link("章节列表") { l.sheet = "chapters" }
+                Link("返回详情") { l.back() }
             }
         } else if (l.pages.isNotEmpty()) {
             val landscape = LocalConfiguration.current.screenWidthDp > LocalConfiguration.current.screenHeightDp
@@ -562,28 +684,55 @@ private fun Reading(l: Library, landscape: Boolean) {
         label = "阅读背景颜色"
     )
     val fadeText = if (backColor.luminance() > .5f) Color.Black else Color.White
+    SideEffect { l.host.setReaderBarsLight(backColor.luminance() > .5f) }
+    val foreground = rememberReaderForeground(l)
+    val wifi = rememberReaderWifi(l, profile.wifiPreload && foreground)
+    var moving by remember { mutableStateOf<Job?>(null) }
+    var sliding by remember { mutableStateOf<Float?>(null) }
+    var seekGeneration by remember { mutableIntStateOf(0) }
 
-    fun move(i: Int) {
+    fun stripPosition(): Pair<Int, Int> =
+        readerStripPosition(images.size, list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset)
+
+    fun displayedLast(i: Int): Int =
+        if (single) spreads.getOrNull(pager.settledPage)?.lastOrNull() ?: i
+        else if (!list.canScrollForward && (list.firstVisibleItemIndex > start ||
+                list.firstVisibleItemScrollOffset > startOffset)) images.lastIndex else i
+
+    fun move(i: Int, onDone: () -> Unit = {}) {
         if (i !in images.indices) {
             if (profile.flip && i >= images.size && l.part < l.chapters.lastIndex) l.read(l.part + 1)
             else l.notify(if (i < 0) "已是第一页" else "已是最后一页")
+            onDone()
             return
         }
-        scope.launch {
-            if (single) {
-                val group = spreads.indexOfFirst { i in it }.coerceAtLeast(0)
-                if (l.reduce || profile.animation == 1) pager.scrollToPage(group)
-                else pager.animateScrollToPage(group)
-                l.pos = i
-                l.scrollOffset = 0
-                storeReaderScrollFor(l, bookId, chapter, i, 0)
-                l.saveHistory()
-            } else {
-                list.scrollToItem(i)
+        moving?.cancel()
+        moving = scope.launch {
+            try {
+                if (single) {
+                    val group = spreads.indexOfFirst { i in it }.coerceAtLeast(0)
+                    if (l.reduce || profile.animation == 1) pager.scrollToPage(group)
+                    else pager.animateScrollToPage(group)
+                    l.pos = i
+                    l.scrollOffset = 0
+                    storeReaderScrollFor(l, bookId, chapter, i, 0)
+                    l.saveHistory(spreads[group].last())
+                } else {
+                    list.scrollToItem(i)
+                    val (page, offset) = stripPosition()
+                    l.pos = page
+                    l.scrollOffset = offset
+                    storeReaderScrollFor(l, bookId, chapter, page, offset)
+                    l.saveHistory(displayedLast(page))
+                }
+            } finally {
+                onDone()
             }
         }
     }
     fun step(delta: Int) {
+        seekGeneration++
+        sliding = null
         if (!single) { move(l.pos + delta); return }
         val group = pager.currentPage + delta
         if (group in spreads.indices) move(spreads[group].first())
@@ -613,44 +762,75 @@ private fun Reading(l: Library, landscape: Boolean) {
             if (single) {
                 val group = spreads[pager.settledPage.coerceIn(spreads.indices)]
                 (l.pos.takeIf { it in group } ?: group.first()) to 0
-            } else list.firstVisibleItemIndex.coerceIn(images.indices) to list.firstVisibleItemScrollOffset
+            } else stripPosition()
         }.distinctUntilChanged().collect { (i, offset) ->
             val changed = l.pos != i
             l.pos = i
             l.scrollOffset = offset
-            if (changed) l.saveHistory()
+            if (changed) l.saveHistory(displayedLast(i))
         }
     }
-    LaunchedEffect(single, list, pager) {
-        snapshotFlow { l.pos to l.scrollOffset }.distinctUntilChanged().debounce(350)
-            .collect { (i, offset) ->
-                if (i in images.indices) {
-                    storeReaderScrollFor(l, bookId, chapter, i, if (single) 0 else offset)
-                    l.saveHistory()
+    LaunchedEffect(single, list, pager, foreground) {
+        if (foreground) {
+            snapshotFlow { Triple(l.pos, l.scrollOffset, displayedLast(l.pos)) }
+                .distinctUntilChanged().debounce(350)
+                .collect { (i, offset, last) ->
+                    if (i in images.indices) {
+                        storeReaderScrollFor(l, bookId, chapter, i, if (single) 0 else offset)
+                        l.saveHistory(last)
+                    }
                 }
-            }
+        }
     }
     DisposableEffect(bookId, chapter, single, list, pager) {
         onDispose {
             // Capture the old list/pager itself; Library may already have switched to another chapter.
             if (!single && (l.requestId == readRequest || l.current.id != bookId ||
                     l.chapters.getOrNull(l.part) != chapter)) {
-                val i = list.firstVisibleItemIndex.coerceIn(images.indices)
-                val offset = list.firstVisibleItemScrollOffset
+                val (i, offset) = stripPosition()
                 storeReaderScrollFor(l, bookId, chapter, i, offset)
                 if (l.requestId == readRequest && l.current.id == bookId &&
                     l.chapters.getOrNull(l.part) == chapter && l.pages === images) {
                     l.pos = i
                     l.scrollOffset = offset
-                    l.saveHistory()
+                    l.saveHistory(displayedLast(i))
                 }
+            } else if (single && l.requestId == readRequest && l.current.id == bookId &&
+                l.chapters.getOrNull(l.part) == chapter && l.pages === images) {
+                val group = spreads[pager.settledPage.coerceIn(spreads.indices)]
+                val i = l.pos.takeIf { it in group } ?: group.first()
+                storeReaderScrollFor(l, bookId, chapter, i, 0)
+                l.pos = i
+                l.scrollOffset = 0
+                l.saveHistory(group.last())
             }
+            flushReaderProgress(l)
         }
     }
+    DisposableEffect(l.host, single, list, pager, bookId, chapter) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE && l.requestId == readRequest &&
+                l.current.id == bookId && l.chapters.getOrNull(l.part) == chapter && l.pages === images) {
+                val group = spreads[pager.settledPage.coerceIn(spreads.indices)]
+                val i = if (single) l.pos.takeIf { it in group } ?: group.first()
+                else stripPosition().first
+                val offset = if (single) 0 else stripPosition().second
+                l.pos = i
+                l.scrollOffset = offset
+                storeReaderScrollFor(l, bookId, chapter, i, offset)
+                l.saveHistory(displayedLast(i))
+                flushReaderProgress(l)
+            }
+        }
+        l.host.lifecycle.addObserver(observer)
+        onDispose { l.host.lifecycle.removeObserver(observer) }
+    }
     val latestStep by rememberUpdatedState<(Int) -> Unit> { step(it) }
-    LaunchedEffect(Unit) { l.host.keys.collect { latestStep(it) } }
-    LaunchedEffect(l.autoScroll, l.sheet, single) {
-        if (l.autoScroll > 0 && l.sheet.isEmpty() && !single) {
+    LaunchedEffect(foreground) {
+        if (foreground) l.host.keys.collect { latestStep(it) }
+    }
+    LaunchedEffect(l.autoScroll, l.sheet, single, foreground) {
+        if (foreground && l.autoScroll > 0 && l.sheet.isEmpty() && !single) {
             tools = false
             val rate = listOf(0f, 25f, 48f, 85f)[l.autoScroll.coerceIn(0,3)] *
                 l.host.resources.displayMetrics.density
@@ -668,14 +848,14 @@ private fun Reading(l: Library, landscape: Boolean) {
         }
     }
     // Small, cancellable look-ahead. Do not request pages from a mobile network when Wi-Fi only is set.
-    LaunchedEffect(l.pos, profile.preload, profile.wifiPreload, profile.crop, profile.wide, single) {
-        if (profile.preload > 0 && (!profile.wifiPreload || readerWifiConnected(l))) {
+    LaunchedEffect(l.pos, profile.preload, profile.wifiPreload, profile.crop, profile.wide, single, foreground, wifi) {
+        if (foreground && profile.preload > 0 && (!profile.wifiPreload || wifi)) {
             delay(220)
             val last = if (single) spreads.getOrNull(pager.settledPage)?.last() ?: l.pos else l.pos
             for (i in last + 1..minOf(images.lastIndex, last + profile.preload)) {
                 if (!isActive || (profile.wifiPreload && !readerWifiConnected(l))) break
-                if (!l.offlineOnly || !images[i].startsWith("/img?"))
-                    l.host.images.execute(readerImageRequest(l, images[i], profile, single))
+                if (!l.offlineOnly && images[i].startsWith("/img?"))
+                    l.host.images.execute(readerImageRequest(l, images[i], profile, single, prefetch = true))
             }
         }
     }
@@ -741,19 +921,21 @@ private fun Reading(l: Library, landscape: Boolean) {
                     AnimatedVisibility(
                         tools,
                         Modifier.align(Alignment.TopCenter),
-                        enter = fadeIn() + slideInVertically { -it / 2 },
-                        exit = fadeOut() + slideOutVertically { -it / 2 },
+                        enter = if (l.reduce) EnterTransition.None else fadeIn(tween(180)) + slideInVertically(spring(dampingRatio = 1f, stiffness = 550f)) { -it / 3 },
+                        exit = if (l.reduce) ExitTransition.None else fadeOut(tween(135)) + slideOutVertically(tween(160)) { -it / 3 },
                     ) {
                         Glass(Modifier.widthIn(max = 600.dp).fillMaxWidth(), true, 24.dp) {
                             Row(
                                 Modifier.fillMaxWidth().padding(5.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Tool(Icons.Rounded.ArrowBack, "返回目录") { l.back() }
-                                Column(Modifier.weight(1f)) {
-                                    Line(l.current.title, true)
+                                Tool(Icons.Rounded.ArrowBack, "返回详情") { l.back() }
+                                Column(Modifier.weight(1f).padding(start = 2.dp, end = 4.dp)) {
+                                    Text(l.current.title, fontSize = 16.sp,
+                                        fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     Text(
-                                        chapter.name,
+                                        "${l.part + 1}/${l.chapters.size} · ${chapter.name}",
                                         fontSize = 12.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
@@ -775,15 +957,11 @@ private fun Reading(l: Library, landscape: Boolean) {
                     AnimatedVisibility(
                         tools,
                         Modifier.align(Alignment.BottomCenter),
-                        enter = fadeIn() + slideInVertically { it / 2 },
-                        exit = fadeOut() + slideOutVertically { it / 2 },
+                        enter = if (l.reduce) EnterTransition.None else fadeIn(tween(180)) + slideInVertically(spring(dampingRatio = 1f, stiffness = 550f)) { it / 3 },
+                        exit = if (l.reduce) ExitTransition.None else fadeOut(tween(135)) + slideOutVertically(tween(160)) { it / 3 },
                     ) {
-                        Column(
-                            Modifier.widthIn(max = 580.dp).fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Glass(Modifier.fillMaxWidth(), true, 25.dp) {
-                                var sliding by remember { mutableStateOf<Float?>(null) }
+                        Glass(Modifier.widthIn(max = 580.dp).fillMaxWidth(), true, 28.dp) {
+                            Column(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp)) {
                                 Row(
                                     Modifier.fillMaxWidth().padding(horizontal = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -793,24 +971,33 @@ private fun Reading(l: Library, landscape: Boolean) {
                                         "上一话",
                                         color = Color.White.copy(if (l.part == 0) .42f else 1f),
                                     ) {
-                                        l.read(l.part - 1)
+                                        if (l.part > 0) l.read(l.part - 1)
                                     }
                                     LiquidSlider(
                                         sliding ?: l.pos.toFloat(),
-                                        { sliding = it },
+                                        { seekGeneration++; moving?.cancel(); sliding = it },
                                         Modifier.weight(1f),
                                         enabled = images.size > 1,
                                         valueRange = 0f..maxOf(1, images.lastIndex).toFloat(),
                                         onValueChangeFinished = {
-                                            sliding?.let { move(it.toInt()) }
-                                            sliding = null
+                                            sliding?.let { target ->
+                                                val generation = seekGeneration
+                                                move(target.roundToInt()) {
+                                                    if (seekGeneration == generation) sliding = null
+                                                }
+                                            }
                                         },
                                     )
-                                    Text(
-                                        "${(sliding?.toInt()?:l.pos)+1} / ${images.size}",
-                                        Modifier.clickable { l.sheet = "seek" }.padding(8.dp),
-                                        fontSize = 13.sp,
-                                    )
+                                    Row(
+                                        Modifier.clip(CircleShape).background(Color.White.copy(.10f))
+                                            .clickable { l.sheet = "seek" }.padding(horizontal = 9.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text("${(sliding?.roundToInt() ?: l.pos) + 1} / ${images.size}",
+                                            fontSize = 12.sp, maxLines = 1)
+                                        Icon(Icons.Rounded.GridView, "画页导航", Modifier.padding(start = 5.dp).size(15.dp),
+                                            tint = Color.White.copy(.8f))
+                                    }
                                     Tool(
                                         Icons.Rounded.SkipNext,
                                         "下一话",
@@ -819,18 +1006,18 @@ private fun Reading(l: Library, landscape: Boolean) {
                                                 if (l.part == l.chapters.lastIndex) .42f else 1f
                                             ),
                                     ) {
-                                        l.read(l.part + 1)
+                                        if (l.part < l.chapters.lastIndex) l.read(l.part + 1)
                                     }
                                 }
-                            }
-                            Glass(Modifier.fillMaxWidth(), true, 29.dp) {
+                                Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp)
+                                    .height(1.dp).background(Color.White.copy(.12f)))
                                 Row(
                                     Modifier.fillMaxWidth().padding(4.dp),
                                     horizontalArrangement = Arrangement.SpaceEvenly,
                                 ) {
                                     val options =
                                         listOf(
-                                            Icons.Rounded.List to "目录",
+                                            Icons.Rounded.List to "章节",
                                             Icons.Rounded.ChevronLeft to "上一页",
                                             Icons.Rounded.AutoStories to if (single) "条漫" else "单页",
                                             Icons.Rounded.ChevronRight to "下一页",
@@ -838,22 +1025,25 @@ private fun Reading(l: Library, landscape: Boolean) {
                                         )
                                     options.forEachIndexed { i, (icon, label) ->
                                         Column(
-                                            Modifier.weight(1f)
-                                                .clip(CircleShape)
+                                            Modifier.weight(1f).heightIn(min = 48.dp)
+                                                .clip(RoundedCornerShape(18.dp))
+                                                .background(if (i == 0) Color.White.copy(.08f) else Color.Transparent)
                                                 .clickable {
                                                     when (i) {
-                                                        0 -> l.back()
-                                                        1 -> step(-1)
+                                                        0 -> { l.autoScroll = 0; l.sheet = "chapters" }
+                                                        1 -> { sliding = null; step(-1) }
                                                         2 -> changeReaderProfile(l) { it.copy(mode = if (single) 0 else 1) }
-                                                        3 -> step(1)
+                                                        3 -> { sliding = null; step(1) }
                                                         4 -> l.sheet = "reader"
                                                     }
                                                 }
-                                                .padding(vertical = 5.dp),
+                                                .padding(vertical = 6.dp),
                                             horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.Center,
                                         ) {
-                                            Icon(icon, null, Modifier.size(22.dp))
-                                            Text(label, fontSize = 11.sp, lineHeight = 16.sp)
+                                            val tint = if (i == 0) Color(0xffffdfd1) else Color.White
+                                            Icon(icon, null, Modifier.size(22.dp), tint = tint)
+                                            Text(label, color = tint, fontSize = 11.sp, lineHeight = 15.sp)
                                         }
                                     }
                                 }
@@ -862,14 +1052,68 @@ private fun Reading(l: Library, landscape: Boolean) {
                     }
                     if (!tools && l.showPage)
                         Text(
-                            "${l.pos+1} / ${images.size}",
+                            if (double && spreads.getOrNull(pager.settledPage)?.size == 2) {
+                                val group = spreads[pager.settledPage]
+                                "${group.first()+1}–${group.last()+1} / ${images.size}"
+                            } else "${l.pos+1} / ${images.size}",
                             Modifier.align(Alignment.BottomEnd)
-                                .background(Color.Black.copy(.4f), CircleShape)
+                                .background(if (fadeText == Color.Black) Color.White.copy(.8f) else Color.Black.copy(.55f), CircleShape)
                                 .padding(10.dp, 4.dp),
-                            fontSize = 12.sp,
+                            color = fadeText, fontSize = 12.sp,
                         )
                 }
             }
         },
     )
+}
+
+
+@Composable
+private fun rememberReaderForeground(l: Library): Boolean {
+    var foreground by remember(l.host) {
+        mutableStateOf(l.host.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    DisposableEffect(l.host) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> foreground = true
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                    foreground = false
+                    flushReaderProgress(l)
+                }
+                else -> Unit
+            }
+        }
+        l.host.lifecycle.addObserver(observer)
+        onDispose { l.host.lifecycle.removeObserver(observer) }
+    }
+    return foreground
+}
+
+/** Cancel ongoing Wi-Fi-only prefetch as soon as the active network changes. */
+@Composable
+private fun rememberReaderWifi(l: Library, enabled: Boolean): Boolean {
+    var wifi by remember(l.host) { mutableStateOf(readerWifiConnected(l)) }
+    DisposableEffect(l.host, enabled) {
+        wifi = enabled && readerWifiConnected(l)
+        val manager = l.host.getSystemService(ConnectivityManager::class.java)
+        val handler = Handler(Looper.getMainLooper())
+        var alive = true
+        fun refresh() {
+            handler.post { if (alive) wifi = enabled && readerWifiConnected(l) }
+        }
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: android.net.Network) = refresh()
+            override fun onLost(network: android.net.Network) = refresh()
+            override fun onCapabilitiesChanged(network: android.net.Network, capabilities: NetworkCapabilities) = refresh()
+        }
+        val registered = if (enabled && manager != null)
+            runCatching { manager.registerDefaultNetworkCallback(callback); true }.getOrDefault(false)
+        else false
+        onDispose {
+            alive = false
+            if (registered) runCatching { manager?.unregisterNetworkCallback(callback) }
+        }
+    }
+    return wifi
 }

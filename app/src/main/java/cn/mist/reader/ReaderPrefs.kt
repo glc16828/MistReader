@@ -1,6 +1,8 @@
 package cn.mist.reader
 
 import android.content.pm.ActivityInfo
+import android.os.Handler
+import android.os.Looper
 import androidx.compose.runtime.*
 import java.security.MessageDigest
 import java.util.WeakHashMap
@@ -8,7 +10,7 @@ import java.util.WeakHashMap
 /** Global defaults plus an optional per-work configuration. Existing preference names are retained. */
 data class ReaderProfile(
     val mode: Int = 0,
-    val light: Int = 0,
+    val light: Int = 1,
     val manual: Float = .65f,
     val volume: Boolean = false,
     val showPage: Boolean = true,
@@ -29,7 +31,7 @@ data class ReaderProfile(
 ) {
     fun normalized() =
         copy(
-            mode = mode.coerceIn(0, 7), light = light.coerceIn(0, 2),
+            mode = mode.coerceIn(0, 7), light = if (light == 2) 2 else 1,
             manual = manual.takeIf { it.isFinite() }?.coerceIn(.025f, 1f) ?: .65f,
             fit = fit.coerceIn(0, 3), wide = wide.coerceIn(0, 2),
             filter = filter.coerceIn(0, 3), background = background.coerceIn(0, 3),
@@ -44,7 +46,7 @@ private const val ScrollKey = "reader.scrolls"
 
 private fun legacyProfile(l: Library) = ReaderProfile(
     mode = l.prefs.getInt("mode", 0),
-    light = l.prefs.getInt("light", 0),
+    light = l.prefs.getInt("light", 1),
     manual = l.prefs.getFloat("manual", .65f),
     volume = l.prefs.getBoolean("volume", false),
     showPage = l.prefs.getBoolean("showPage", true),
@@ -135,6 +137,7 @@ fun changeReaderProfile(l: Library, edit: (ReaderProfile) -> ReaderProfile) {
             .putBoolean("volume", result.volume).putBoolean("showPage", result.showPage)
             .putBoolean("gap", result.gap).putBoolean("flip", result.flip).apply()
     }
+    l.readerPrefsChanged()
 }
 
 fun enableIndependentReaderProfile(l: Library, enabled: Boolean) {
@@ -152,26 +155,106 @@ fun enableIndependentReaderProfile(l: Library, enabled: Boolean) {
         applyProfile(l, state.profile)
         applyOrientation(l, state.profile)
         l.autoScroll = 0
+        l.readerPrefsChanged()
     }
 }
 
 private data class ScrollEntry(val key: String = "", val page: Int = 0, val offset: Int = 0)
-private fun scrollKey(bookId: String, chapter: Chapter): String =
-    MessageDigest.getInstance("SHA-256").digest((bookId + '\u0000' + chapter.url.ifBlank { chapter.name })
-        .toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it.toInt() and 255) }
+private const val RatiosKey = "reader.ratios"
+private data class RatioEntry(val key: String = "", val ratio: Float = .73f)
 
-fun readerScrollFor(l: Library, chapter: Chapter, page: Int): Int =
-    decode<ScrollEntry>(l.prefs.getString(ScrollKey, "[]") ?: "[]")
-        .firstOrNull { it.key == scrollKey(l.current.id, chapter) && it.page == page }
+private fun hashedKey(text: String): String =
+    MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it.toInt() and 255) }
+
+/** Avoid parsing/serializing hundreds of entries or hashing keys on every animation frame.
+ * Main-thread cache is invalidated if backup restoration changes the underlying preferences.
+ * Writes are coalesced and flushed when the reader exits or the activity pauses. */
+private class ReaderProgressCache {
+    val hashes = LinkedHashMap<String, String>(64, .75f, true)
+    var scrollRaw: String? = null
+    var ratioRaw: String? = null
+    val scrolls = LinkedHashMap<String, ScrollEntry>()
+    val ratios = LinkedHashMap<String, RatioEntry>()
+    var scrollDirty = false
+    var ratioDirty = false
+    var pending: Runnable? = null
+    fun hash(text: String): String {
+        hashes[text]?.let { return it }
+        val result = hashedKey(text)
+        hashes[text] = result
+        if (hashes.size > 512) hashes.remove(hashes.keys.first())
+        return result
+    }
+    fun sync(l: Library) {
+        val savedScroll = l.prefs.getString(ScrollKey, "[]") ?: "[]"
+        if (savedScroll != scrollRaw) {
+            scrollRaw = savedScroll
+            scrollDirty = false
+            scrolls.clear()
+            decode<ScrollEntry>(savedScroll).take(400).asReversed().forEach { scrolls[it.key] = it }
+        }
+        val savedRatio = l.prefs.getString(RatiosKey, "[]") ?: "[]"
+        if (savedRatio != ratioRaw) {
+            ratioRaw = savedRatio
+            ratioDirty = false
+            ratios.clear()
+            decode<RatioEntry>(savedRatio).take(750).asReversed().forEach { ratios[it.key] = it }
+        }
+    }
+}
+private val progressCaches = WeakHashMap<Library, ReaderProgressCache>()
+private fun progressCache(l: Library) = progressCaches.getOrPut(l) { ReaderProgressCache() }.also { it.sync(l) }
+private val progressHandler by lazy { Handler(Looper.getMainLooper()) }
+
+private fun queueProgressFlush(l: Library, cache: ReaderProgressCache) {
+    // Bounded write delay even during continuous scrolling.
+    if (cache.pending != null) return
+    cache.pending = Runnable { flushReaderProgress(l) }.also { progressHandler.postDelayed(it, 1000L) }
+}
+
+fun flushReaderProgress(l: Library) {
+    val cache = progressCaches[l] ?: return
+    cache.pending?.let(progressHandler::removeCallbacks)
+    cache.pending = null
+    cache.sync(l)
+    if (!cache.scrollDirty && !cache.ratioDirty) return
+    val edit = l.prefs.edit()
+    if (cache.scrollDirty) {
+        val json = gson.toJson(cache.scrolls.values.toList().asReversed())
+        edit.putString(ScrollKey, json)
+        cache.scrollRaw = json
+        cache.scrollDirty = false
+    }
+    if (cache.ratioDirty) {
+        val json = gson.toJson(cache.ratios.values.toList().asReversed())
+        edit.putString(RatiosKey, json)
+        cache.ratioRaw = json
+        cache.ratioDirty = false
+    }
+    edit.apply()
+    l.readerPrefsChanged()
+}
+
+private fun scrollKey(cache: ReaderProgressCache, bookId: String, chapter: Chapter): String =
+    cache.hash(bookId + '\u0000' + chapter.url.ifBlank { chapter.name })
+
+fun readerScrollFor(l: Library, chapter: Chapter, page: Int): Int {
+    val cache = progressCache(l)
+    return cache.scrolls[scrollKey(cache, l.current.id, chapter)]?.takeIf { it.page == page }
         ?.offset?.coerceIn(0, 1_000_000) ?: 0
+}
 
 fun storeReaderScrollFor(l: Library, bookId: String, chapter: Chapter, page: Int, offset: Int) {
     if (l.incognito) return
-    val entry = ScrollEntry(scrollKey(bookId, chapter), page.coerceAtLeast(0), offset.coerceIn(0, 1_000_000))
-    val old = decode<ScrollEntry>(l.prefs.getString(ScrollKey, "[]") ?: "[]")
-    if (old.firstOrNull { it.key == entry.key } == entry) return
-    l.prefs.edit().putString(ScrollKey, gson.toJson((listOf(entry) +
-        old.filterNot { it.key == entry.key }).take(400))).apply()
+    val cache = progressCache(l)
+    val entry = ScrollEntry(scrollKey(cache, bookId, chapter), page.coerceAtLeast(0), offset.coerceIn(0, 1_000_000))
+    if (cache.scrolls[entry.key] == entry) return
+    cache.scrolls.remove(entry.key)
+    cache.scrolls[entry.key] = entry
+    if (cache.scrolls.size > 400) cache.scrolls.remove(cache.scrolls.keys.first())
+    cache.scrollDirty = true
+    queueProgressFlush(l, cache)
 }
 
 fun storeReaderScroll(l: Library, chapter: Chapter, page: Int, offset: Int) =
@@ -184,30 +267,33 @@ fun readerSpreads(count: Int, dual: Boolean, coverSingle: Boolean): List<List<In
     else (0 until count).toList().chunked(2)
 }
 
+/** The trailing chapter button is not a page: never persist its pixel offset as an image offset. */
+internal fun readerStripPosition(count: Int, index: Int, offset: Int): Pair<Int, Int> {
+    if (count <= 0) return 0 to 0
+    return index.coerceIn(0, count - 1) to
+        if (index in 0 until count) offset.coerceAtLeast(0) else 0
+}
+
 fun readerUsesDouble(mode: Int, landscape: Boolean): Boolean =
     mode == 5 || mode == 6 || (landscape && mode in 3..4)
 fun readerRtl(mode: Int): Boolean = mode == 2 || mode == 4 || mode == 6
 
-private const val RatiosKey = "reader.ratios"
-private data class RatioEntry(val key: String = "", val ratio: Float = .73f)
-private fun ratioKey(path: String, trim: Boolean): String =
-    MessageDigest.getInstance("SHA-256").digest((path + '\u0000' + trim)
-        .toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it.toInt() and 255) }
-
 /** Remember measured strip dimensions so a restored pixel offset is applied to the correct page. */
 fun readerImageRatio(l: Library, path: String, trim: Boolean): Float {
-    val key = ratioKey(path, trim)
-    return decode<RatioEntry>(l.prefs.getString(RatiosKey, "[]") ?: "[]")
-        .firstOrNull { it.key == key }?.ratio?.takeIf { it.isFinite() }
+    val cache = progressCache(l)
+    return cache.ratios[cache.hash(path + '\u0000' + trim)]?.ratio?.takeIf { it.isFinite() }
         ?.coerceIn(.035f, 12f) ?: .73f
 }
 
 fun storeReaderImageRatio(l: Library, path: String, trim: Boolean, ratio: Float) {
     if (l.incognito || !ratio.isFinite()) return
-    val key = ratioKey(path, trim)
+    val cache = progressCache(l)
+    val key = cache.hash(path + '\u0000' + trim)
     val normalized = ratio.coerceIn(.035f, 12f)
-    val old = decode<RatioEntry>(l.prefs.getString(RatiosKey, "[]") ?: "[]")
-    if (old.firstOrNull { it.key == key }?.ratio == normalized) return
-    l.prefs.edit().putString(RatiosKey, gson.toJson((listOf(RatioEntry(key, normalized)) +
-        old.filterNot { it.key == key }).take(750))).apply()
+    if (cache.ratios[key]?.ratio == normalized) return
+    cache.ratios.remove(key)
+    cache.ratios[key] = RatioEntry(key, normalized)
+    if (cache.ratios.size > 750) cache.ratios.remove(cache.ratios.keys.first())
+    cache.ratioDirty = true
+    queueProgressFlush(l, cache)
 }

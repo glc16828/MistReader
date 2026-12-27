@@ -51,7 +51,7 @@ class ImportDeviceTest {
                 sourceFile.writeText(Gson().toJson(listOf(fixture(name))))
                 host.lib.importSource(Uri.fromFile(sourceFile))
             }
-            await(activity) { !it.importing && it.providers.any { p -> p.name == name } }
+            await(activity) { !it.importing && !it.sourcesSaving && it.providers.any { p -> p.name == name } }
             activity.onActivity { host ->
                 assertTrue(host.lib.providers.first { it.name == name }.usable)
                 assertTrue(host.lib.providerFile.baseFile.isFile)
@@ -61,11 +61,16 @@ class ImportDeviceTest {
             await(activity) { it.ready && it.providers.any { p -> p.name == name } }
             activity.onActivity { host ->
                 host.lib.go(Screen.Sources)
-                assertFalse(host.lib.providers.first { it.name == name }.active)
+                assertTrue(host.lib.providers.first { it.name == name }.active)
+                val id = host.lib.providers.first { it.name == name }.id
+                host.lib.setSourceEnabled(setOf(id), false)
+                assertFalse(host.lib.providers.first { it.id == id }.active)
+                host.lib.setSourceEnabled(setOf(id), true)
+                assertTrue(host.lib.providers.first { it.id == id }.active)
                 // Remove only the disposable fixture, never erase an existing library.
                 host.lib.persistSources(host.lib.providers.filterNot { it.name == name })
             }
-            await(activity) { it.providers.none { p -> p.name == name } }
+            await(activity) { !it.sourcesSaving && it.providers.none { p -> p.name == name } }
         }
     }
     @Test
@@ -85,16 +90,23 @@ class ImportDeviceTest {
             }
             await(activity) { !it.importing && it.previewSources.size == 848 }
             activity.onActivity { it.lib.confirmSourceImport() }
-            await(activity) { !it.importing && it.providers.count { p -> p.name.startsWith(prefix) } == 848 }
+            await(activity) { !it.importing && !it.sourcesSaving && it.providers.count { p -> p.name.startsWith(prefix) } == 848 }
             androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().waitForIdleSync()
             activity.recreate()
             await(activity) { it.ready && it.providers.count { p -> p.name.startsWith(prefix) } == 848 }
             activity.onActivity { host ->
                 host.lib.go(Screen.Sources)
-                assertTrue(host.lib.providers.filter { it.name.startsWith(prefix) }.none { it.active })
+                val group = host.lib.providers.filter { it.name.startsWith(prefix) }
+                assertEquals(848, group.count { it.active })
+                val ids = group.map { it.id }.toSet()
+                host.lib.setSourceEnabled(ids, false)
+                assertTrue(host.lib.providers.filter { it.id in ids }.none { it.active })
+                host.lib.setSourceEnabled(ids, true)
+                assertTrue(host.lib.providers.filter { it.id in ids }.all { it.active })
+                host.lib.setSourceEnabled(ids, false)
                 host.lib.persistSources(host.lib.providers.filterNot { it.name.startsWith(prefix) })
             }
-            await(activity) { it.providers.none { p -> p.name.startsWith(prefix) } }
+            await(activity) { !it.sourcesSaving && it.providers.none { p -> p.name.startsWith(prefix) } }
         }
     }
 
@@ -110,6 +122,30 @@ class ImportDeviceTest {
         val carrierPrefix=ip("64:ff9b:1:abcd::").address.copyOfRange(0,12)
         assertTrue(publicAddress(ip("64:ff9b:1:abcd::2ba1:dac2"),carrierPrefix))
         assertFalse(publicAddress(ip("64:ff9b:1:abcd::c0a8:101"),carrierPrefix))
+    }
+
+    @Test
+    fun readerBrightnessSupportsManualAndSystemOnly() {
+        ActivityScenario.launch(Main::class.java).use { activity ->
+            await(activity) { it.ready }
+            activity.onActivity { host ->
+                host.lib.screen = Screen.Reader
+                host.lib.light = 2
+                host.lib.manual = 0.42f
+            }
+            await(activity) { kotlin.math.abs(it.host.window.attributes.screenBrightness - 0.42f) < 0.01f }
+            activity.onActivity { it.lib.manual = 0.76f }
+            await(activity) { kotlin.math.abs(it.host.window.attributes.screenBrightness - 0.76f) < 0.01f }
+            activity.onActivity { it.lib.light = 1 }
+            await(activity) { it.host.window.attributes.screenBrightness == -1f }
+            activity.onActivity {
+                it.lib.light = 2
+                it.lib.manual = 0.65f
+            }
+            await(activity) { kotlin.math.abs(it.host.window.attributes.screenBrightness - 0.65f) < 0.01f }
+            activity.onActivity { it.lib.screen = Screen.Home }
+            await(activity) { it.host.window.attributes.screenBrightness == -1f }
+        }
     }
 
 }

@@ -23,6 +23,23 @@ class ReaderProfileTest {
         assertTrue(readerRtl(6))
         assertFalse(readerRtl(5))
     }
+    @Test fun migrateAmbientBrightnessToSystem() {
+        assertEquals(1, ReaderProfile(light = 0).normalized().light)
+        assertEquals(1, ReaderProfile(light = 1).normalized().light)
+        assertEquals(2, ReaderProfile(light = 2).normalized().light)
+        assertEquals(1, ReaderProfile(light = -1).normalized().light)
+        assertEquals(1, ReaderProfile().light)
+    }
+    @Test fun finalDoubleSpreadIncludesLastPageWhileResumeRemainsFirst() {
+        val spread = readerSpreads(6, true, false).last()
+        assertEquals(4, spread.first())
+        assertEquals(5, spread.last())
+    }
+    @Test fun stripFooterDoesNotSupplyAnImageOffset() {
+        assertEquals(2 to 140, readerStripPosition(4, 2, 140))
+        assertEquals(3 to 0, readerStripPosition(4, 4, 75))
+        assertEquals(0 to 0, readerStripPosition(0, 3, 100))
+    }
     @Test fun sanitizeProfile() {
         val p = ReaderProfile(mode=100,manual=Float.NaN,wide=9,preload=-1,fit=9).normalized()
         assertEquals(7,p.mode)

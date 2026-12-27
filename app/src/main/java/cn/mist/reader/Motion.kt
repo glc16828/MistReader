@@ -126,7 +126,7 @@ fun CoverMorph(l:Library,route:CoverRoute,modifier:Modifier=Modifier){
         if(end==null){route.finish(flight.id);return@LaunchedEffect}
         destination=end
         route.ready(flight.id)
-        motion.animateTo(1f,spring(dampingRatio=.88f,stiffness=360f))
+        motion.animateTo(1f,spring(dampingRatio=.96f,stiffness=410f))
         route.finish(flight.id)
     }
     if(!route.visible)return
@@ -212,7 +212,7 @@ fun AnchoredGlassMenu(host:GlassMenuHost,modifier:Modifier=Modifier){
     val motion=remember(entry.generation){Animatable(0f)}
     LaunchedEffect(entry.generation,host.showing,reduced){
         if(host.showing){
-            if(reduced)motion.snapTo(1f)else motion.animateTo(1f,spring(.91f,440f))
+            if(reduced)motion.snapTo(1f)else motion.animateTo(1f,spring(.96f,480f))
         }else{
             if(reduced)motion.snapTo(0f)else motion.animateTo(0f,tween(195,easing=FastOutSlowInEasing))
             host.finishDismiss(entry.generation)

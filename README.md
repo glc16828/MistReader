@@ -1,4 +1,4 @@
-# 雾漫 · MistReader 3.1.1
+# 雾漫 · MistReader 3.2.0
 
 [![Android](https://github.com/glc16828/MistReader/actions/workflows/android.yml/badge.svg)](https://github.com/glc16828/MistReader/actions/workflows/android.yml)
 
@@ -7,11 +7,17 @@ Android 14（API 34）及以上的漫画阅读器。支持本地导入、自定�
 ## 开始使用
 
 - **本地导入**　点首页加号选择 CBZ、ZIP、PDF、图片型 EPUB、多张图片或文件夹。应用会把图片复制到私有目录，按文件名自然排序。移出书架会删除应用内的本地副本。
-- **在线搜索**　点首页右上角的图层图标，粘贴链接或选择 JSON 文件。新图源默认关闭，可单独启用或批量启用筛选结果。启用数量不限，最多并发八个搜索任务。点图源右侧的更多按钮可测试搜索或移除单条规则。
+- **在线搜索**　点首页右上角的图层图标，粘贴链接或选择 JSON 文件。兼容的新图源默认开启，导入后自动检测；可单独或批量切换，确定失败的图源可在确认后集中删除。启用数量不限，最多并发八个搜索任务。点图源右侧的更多按钮可测试搜索或移除单条规则。
 - **离线阅读**　在作品详情中点「离线阅读」，勾选有权保存的章节。书架右上角可打开下载管理。整章下载完成后，移除图源也能在下载管理中阅读。下载时请保持应用开启；下载队列可以暂停、继续、失败重试，已完成画页可恢复。
 - **书架**　作品详情右上角可收藏。书架支持搜索、按标题或阅读顺序排列，以及在读、未读、本地和书签筛选。历史页可以删除单条记录。
 - **阅读器**　点画面中央隐藏工具栏，点页码跳转。可设置条漫、左右方向翻页、画面亮度、音量键翻页及隐藏工具栏时的页码。书签记录具体章节和页数。
 - **偏好设置**　从底栏「设置」可开关沉浸阅读、屏幕常亮、触感反馈、玻璃折射和减少动态效果。使用原生着色器处理玻璃高光和折射，设备性能不足时可选择省电模式。
+
+## 3.2.0 体验预览
+
+- 兼容图源默认启用，导入后自动检验；失效筛选与批量删除仍需用户确认。
+- 优化页面玻璃效果、导航与开关动画；阅读器加入章节导航，亮度仅保留系统及手动模式。
+- 预览包独立 ID `cn.mist.reader.next.preview.v32`，不会覆盖之前正式版数据。
 
 ## 3.1.1 网络兼容修复
 
@@ -52,9 +58,9 @@ python tests/smoke.py
 ./gradlew :app:connectedDebugAndroidTest
 ```
 
-Windows 使用 gradlew.bat。项目检查、JUnit 规则测试和 Robolectric 界面测试均使用本地模拟数据。真机验证建议覆盖光线传感器、刘海屏、音量键、长条图片、旧版迁移和低端设备动画。
+Windows 使用 gradlew.bat。项目检查、JUnit 规则测试和 Robolectric 界面测试均使用本地模拟数据。真机验证建议覆盖系统及手动亮度、刘海屏、音量键、长条图片、旧版迁移和低端设备动画。
 
-GitHub Actions 生成 MistReader-debug、R8 精简的 MistReader-compact-preview 和 MistReader-release-unsigned。后者需要开发者自行签名。项目不包含签名密钥。调试包使用独立应用 ID `cn.mist.reader.next.preview`，网络测试 APK 使用 `cn.mist.reader.next.preview.network`，均可和正式版并存；正式版本仍使用原 ID 和维护者签名。不要卸载已有正式版来测试预览。
+GitHub Actions 生成 MistReader-debug、R8 精简的 MistReader-compact-preview 和 MistReader-release-unsigned。后者需要开发者自行签名。项目不包含签名密钥。调试包使用独立应用 ID `cn.mist.reader.next.preview`，3.2 体验 APK 使用 `cn.mist.reader.next.preview.v32`，均可和正式版并存；正式版本仍使用原 ID 和维护者签名。不要卸载已有正式版来测试预览。
 
 ## 维护
 

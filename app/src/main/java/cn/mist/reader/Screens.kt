@@ -56,6 +56,7 @@ val mute: Color
     @Composable get() = MaterialTheme.colorScheme.onSurfaceVariant
 val inset = Modifier.padding(horizontal = 19.dp)
 val rounded = RoundedCornerShape(22.dp)
+private val LocalNavigationPreview=staticCompositionLocalOf{false}
 
 @Composable
 fun Line(s: String, bold: Boolean = false) {
@@ -108,22 +109,28 @@ fun TileRow(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     click: () -> Unit,
 ) {
+    val interaction=remember{MutableInteractionSource()}
+    val pressed by interaction.collectIsPressedAsState()
+    val reduced=ReduceMotion.current
+    val scale by animateFloatAsState(if(pressed&&!reduced).98f else 1f,
+        if(reduced)snap()else spring(.95f,550f),label="设置入口")
     Row(
-        Modifier.fillMaxWidth()
-            .clip(rounded)
-            .background(card)
-            .clickable(onClick = click)
-            .padding(16.dp),
+        Modifier.fillMaxWidth().graphicsLayer{scaleX=scale;scaleY=scale}
+            .clip(RoundedCornerShape(17.dp))
+            .background(if(pressed)accent.copy(.07f) else Color.Transparent)
+            .clickable(interactionSource=interaction,indication=null,onClick=click)
+            .padding(horizontal=12.dp,vertical=13.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(14.dp),
+        horizontalArrangement = Arrangement.spacedBy(13.dp),
     ) {
-        Box(Modifier.size(38.dp).clip(RoundedCornerShape(13.dp)).background(accent.copy(.11f)),
-            contentAlignment=Alignment.Center) { Icon(icon,null,tint=accent,modifier=Modifier.size(21.dp)) }
-        Column(Modifier.weight(1f)) {
+        Box(Modifier.size(42.dp).clip(RoundedCornerShape(14.dp))
+            .background(Brush.linearGradient(listOf(accent.copy(.17f),accent.copy(.065f)))),
+            contentAlignment=Alignment.Center) { Icon(icon,null,tint=accent,modifier=Modifier.size(22.dp)) }
+        Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(2.dp)) {
             Line(title, true)
             Small(sub)
         }
-        Icon(Icons.Rounded.ChevronRight, null, tint = mute)
+        Icon(Icons.Rounded.ChevronRight, null, tint = mute.copy(.70f),modifier=Modifier.size(20.dp))
     }
 }
 
@@ -169,10 +176,16 @@ fun request(l: Library, path: String): ImageRequest {
     val b = ImageRequest.Builder(l.host).allowHardware(false)
     when {
         path.startsWith("/img?") -> {
-            val (url, ref) = refPair(path)
-            b.data(url)
-            if (ref.startsWith("http") && ref.all { it.code in 32..126 })
-                b.addHeader("Referer", ref)
+            val rq=runCatching{Network.imageRequest(path)}.getOrNull()
+            if(rq==null)b.data(R.drawable.mist) else {
+                b.data(rq.url.toString())
+                for((name,value) in rq.headers)b.addHeader(name,value)
+                if(rq.headers.size>0){
+                    val key=java.security.MessageDigest.getInstance("SHA-256")
+                        .digest(path.toByteArray(Charsets.UTF_8)).joinToString(""){"%02x".format(it)}
+                    b.setParameter("mist_image_header_identity",key,key);b.diskCacheKey(key)
+                }
+            }
         }
         path.matches(Regex("/local/[a-zA-Z0-9-]+/[0-9]+")) ->
             b.data(File(l.files, path.removePrefix("/local/")))
@@ -584,7 +597,7 @@ fun History(l: Library) {
 fun Option(label:String,checked:Boolean,description:String="",change:(Boolean)->Unit) {
     val interaction=remember{MutableInteractionSource()}
     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(15.dp))
-        .background(card).toggleable(value=checked,role=Role.Switch,onValueChange=change,interactionSource=interaction,indication=null)
+        .background(MaterialTheme.colorScheme.surfaceVariant.copy(.24f)).toggleable(value=checked,role=Role.Switch,onValueChange=change,interactionSource=interaction,indication=null)
         .padding(horizontal=13.dp,vertical=9.dp),verticalAlignment=Alignment.CenterVertically,
         horizontalArrangement=Arrangement.spacedBy(12.dp)) {
         Column(Modifier.weight(1f)){
@@ -602,8 +615,9 @@ private fun PreferenceGroup(title:String,subtitle:String,content:@Composable Col
             Text(title,fontSize=18.sp,fontWeight=FontWeight.Bold)
             Text(subtitle,color=mute,fontSize=12.sp)
         }
-        Column(Modifier.fillMaxWidth().clip(rounded).background(card).padding(5.dp),
-            verticalArrangement=Arrangement.spacedBy(2.dp),content=content)
+        Glass(Modifier.fillMaxWidth(),radius=24.dp,panel=true){
+            Column(Modifier.fillMaxWidth().padding(8.dp),verticalArrangement=Arrangement.spacedBy(5.dp),content=content)
+        }
     }
 }
 
@@ -630,6 +644,8 @@ private fun applyIcon(l:Library,animal:Boolean):Boolean = runCatching {
 fun Settings(l: Library) {
     val look=l.host.appearance
     var query by rememberSaveable{mutableStateOf("")}
+    var section by rememberSaveable{mutableStateOf("")}
+    BackHandler(!LocalNavigationPreview.current&&section.isNotEmpty()){section=""}
     var alternate by remember{mutableStateOf(animalIcon(l))}
     val export=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")){it?.let(l::exportBackup)}
     val restore=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){it?.let(l::restoreBackup)}
@@ -649,74 +665,139 @@ fun Settings(l: Library) {
             }
         }
     }
-    fun show(search:String)=query.isBlank()|| search.contains(query.trim(),true)
-    Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom=184.dp)) {
-        Header(l,"设置")
-        Column(inset,verticalArrangement=Arrangement.spacedBy(6.dp)){
-            Field(query,"搜索设置") {query=it}
-            if(show("外观与动效 主题 深色 浅色 纯黑 玻璃 折射 主题色 按压 导航 减少动态 图标")){
-                PreferenceGroup("外观与动效","主题、玻璃质感及交互"){
-                    Option("深色模式",l.dark,"手动切换浅色与深色") {
-                        look.selectTheme(0);l.dark=it;l.toggle("dark",it)
+    fun show(key:String,search:String)=section==key||(section.isEmpty()&&query.isNotBlank()&&search.contains(query.trim(),true))
+    val settingsSections=listOf(
+        Triple("appearance","外观与动效","主题 · 玻璃 · 桌面图标"),
+        Triple("reading","阅读设置","阅读方式 · 亮度 · 手势"),
+        Triple("shelf","书架与更新","分类 · 追更提醒"),
+        Triple("sources","图源与网络","管理图源 · 并发搜索"),
+        Triple("storage","下载与存储","离线任务 · 缓存"),
+        Triple("privacy","备份与隐私","无痕阅读 · 数据备份"),
+        Triple("about","关于雾漫","版本 · 开源许可 · 诊断")
+    )
+    val sectionIcons=listOf(Icons.Rounded.Palette,Icons.Rounded.AutoStories,Icons.Rounded.CollectionsBookmark,
+        Icons.Rounded.Layers,Icons.Rounded.Download,Icons.Rounded.Shield,Icons.Rounded.Info)
+    Column(Modifier.fillMaxSize()) {
+        if(section.isEmpty()) Header(l,"设置")
+        else Row(inset.fillMaxWidth().padding(vertical=10.dp),verticalAlignment=Alignment.CenterVertically,
+            horizontalArrangement=Arrangement.spacedBy(10.dp)){
+            Bubble(Icons.Rounded.ArrowBack,"返回设置"){section=""}
+            Text(settingsSections.firstOrNull{it.first==section}?.second.orEmpty(),fontSize=27.sp,fontWeight=FontWeight.Bold)
+        }
+        val pageScroll=rememberScrollState()
+        LaunchedEffect(section){pageScroll.scrollTo(0)}
+        Column(Modifier.weight(1f).verticalScroll(pageScroll).padding(bottom=184.dp).then(inset),
+            verticalArrangement=Arrangement.spacedBy(10.dp)){
+            if(section.isEmpty()){
+                Field(query,"搜索设置") {query=it}
+                if(query.isBlank()){
+                    Glass(Modifier.fillMaxWidth(),radius=28.dp,lifted=true){
+                        Row(Modifier.fillMaxWidth().padding(20.dp),verticalAlignment=Alignment.CenterVertically,
+                            horizontalArrangement=Arrangement.spacedBy(14.dp)){
+                            Box(Modifier.size(62.dp).clip(RoundedCornerShape(20.dp))
+                                .background(Brush.linearGradient(listOf(accent.copy(.28f),accent.copy(.075f)))),
+                                contentAlignment=Alignment.Center){
+                                Icon(Icons.Rounded.AutoStories,null,tint=accent,modifier=Modifier.size(33.dp))
+                            }
+                            Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(4.dp)){
+                                Text("属于你的雾漫",fontSize=22.sp,fontWeight=FontWeight.Bold,letterSpacing=(-.4).sp)
+                                Small("每一种阅读习惯，都可以自己决定")
+                            }
+                        }
                     }
+                    Text("个性化",fontSize=13.sp,fontWeight=FontWeight.SemiBold,color=mute,
+                        modifier=Modifier.padding(start=7.dp,top=6.dp))
+                    Glass(Modifier.fillMaxWidth(),radius=24.dp,panel=true){
+                        Column(Modifier.padding(5.dp)){
+                            settingsSections.take(2).forEachIndexed{i,item->
+                                TileRow(item.second,item.third,sectionIcons[i]){section=item.first}
+                            }
+                        }
+                    }
+                    Text("内容与数据",fontSize=13.sp,fontWeight=FontWeight.SemiBold,color=mute,
+                        modifier=Modifier.padding(start=7.dp,top=6.dp))
+                    Glass(Modifier.fillMaxWidth(),radius=24.dp,panel=true){
+                        Column(Modifier.padding(5.dp)){
+                            settingsSections.drop(2).forEachIndexed{i,item->
+                                TileRow(item.second,item.third,sectionIcons[i+2]){section=item.first}
+                            }
+                        }
+                    }
+                }
+            }
+            if(show("appearance","外观与动效 主题 深色 浅色 纯黑 玻璃 折射 主题色 按压 导航 减少动态 图标")){
+                PreferenceGroup("主题与玻璃","选择你喜欢的颜色和材质"){
                     Small("主题模式")
-                    Filters(listOf("手动","跟随系统","纯黑 OLED"),look.theme){look.selectTheme(it)}
-                    Small("色彩")
+                    val selectedTheme=if(look.theme==0){if(l.dark)1 else 0}else look.theme+1
+                    Filters(listOf("浅色","深色","系统","纯黑"),selectedTheme){i->
+                        if(i<2){look.selectTheme(0);l.dark=i==1;l.toggle("dark",l.dark)}
+                        else look.selectTheme(i-1)
+                    }
+                    Small("主题色")
                     Filters(listOf("暖雾","静蓝","松绿","烟紫"),look.palette){look.selectPalette(it)}
-                    Small("液态玻璃效果")
-                    Filters(listOf("完整光学","轻量模糊","静态半透"),look.quality){look.selectQuality(it)}
-                    Option("玻璃折射",l.lens,"边缘弯折、色散和背景光泽"){l.lens=it;l.toggle("lens",it)}
-                    Option("滚动收缩导航",look.compactDock,"随滚动紧凑显示，停止后自然恢复"){look.selectCompact(it)}
+                    Small("玻璃质感")
+                    val glassMode=if(look.quality==0&&!l.lens)1 else look.quality
+                    Filters(listOf("完整光学","轻量模糊","静态半透"),glassMode){
+                        look.selectQuality(it);l.lens=it==0;l.toggle("lens",l.lens)
+                    }
+                }
+                PreferenceGroup("交互","动效与触感"){
+                    Option("滚动收缩导航",look.compactDock,"滚动时紧凑显示"){look.selectCompact(it)}
                     Option("轻触反馈",l.touch){l.touch=it;l.toggle("touch",it)}
-                    Option("减少动态效果",l.reduce,"简化页面过渡并取消弹性动画"){l.reduce=it;l.toggle("reduce",it)}
-                    Small("桌面图标")
+                    Option("减少动态效果",l.reduce,"关闭弹性及复杂页面过渡"){l.reduce=it;l.toggle("reduce",it)}
+                }
+                PreferenceGroup("桌面图标","切换启动器上的应用图标"){
                     Filters(listOf("雾页","暖狐"),if(alternate)1 else 0){if(applyIcon(l,it==1))alternate=it==1}
                 }
             }
-            if(show("阅读设置 沉浸全屏 常亮 预设 阅读 亮度 缩放 屏幕 手势 翻页")){
-                PreferenceGroup("阅读设置","全局默认；单本漫画可独立设置"){
+            if(show("reading","阅读设置 沉浸全屏 常亮 预设 阅读 亮度 缩放 屏幕 手势 翻页")){
+                PreferenceGroup("屏幕","阅读时的系统界面"){
                     Option("沉浸全屏",l.immersive,"阅读时隐藏状态栏与导航栏"){l.immersive=it;l.toggle("immersive",it)}
                     Option("阅读时保持常亮",l.awake){l.awake=it;l.toggle("awake",it)}
+                }
+                PreferenceGroup("阅读偏好","全局默认，单本漫画可独立设置"){
                     ReaderOptions(l)
                 }
             }
-            if(show("书架与更新 分类 排序 追更 更新")){
-                PreferenceGroup("书架与更新","分类和追更均可自主控制"){
+            if(show("shelf","书架与更新 分类 排序 追更 更新")){
+                PreferenceGroup("书架","分类和追更"){
                     TileRow("管理分类","${l.categories.size} 个自定义分类",Icons.Rounded.CollectionsBookmark){l.go(Screen.Shelf)}
                     TileRow("检查书架更新",if(l.updating)"检查中…" else "仅检查活跃在线图源",Icons.Rounded.Refresh){if(!l.updating)l.updateShelf()}
-                    Small("Wi-Fi 更新检查频率")
+                    Small("Wi-Fi 自动检查")
                     val hours=listOf(0,24,72,168)
                     Filters(listOf("手动","每天","每三天","每周"),hours.indexOf(l.updateFrequency).coerceAtLeast(0)){l.changeUpdateFrequency(hours[it])}
                 }
             }
-            if(show("图源与网络 图源 导入 网络 测速 规则")){
-                PreferenceGroup("图源与网络","导入、分组及安全规则"){
+            if(show("sources","图源与网络 图源 导入 网络 测速 规则")){
+                PreferenceGroup("图源","导入、分组及安全规则"){
                     TileRow("图源管理","已启用 ${l.providers.count{it.active}} 个",Icons.Rounded.Layers){l.go(Screen.Sources)}
                     Small("跨图源搜索并发")
                     val limits=listOf(2,4,6,8)
                     Filters(limits.map{"$it 路"},limits.indexOf(l.searchConcurrency).coerceAtLeast(0)){l.changeSearchConcurrency(limits[it])}
                 }
             }
-            if(show("下载与存储 下载 存储 缓存 Wi-Fi")){
-                PreferenceGroup("下载与存储","队列、网络限制和缓存"){
+            if(show("storage","下载与存储 下载 存储 缓存 Wi-Fi")){
+                PreferenceGroup("下载","离线阅读与网络限制"){
                     Option("仅 Wi-Fi 下载",l.wifiOnly,"避免消耗移动数据",l::changeWifiOnly)
                     TileRow("离线下载","已保存 ${l.saved.size} 个章节",Icons.Rounded.Download){l.go(Screen.Downloads)}
+                }
+                PreferenceGroup("缓存","临时图片不影响已下载的章节"){
                     Small("图片磁盘缓存 · 重启应用生效")
                     val limits=listOf(64,128,256,512,1024,2048)
                     Filters(limits.map{"$it MB"},limits.indexOf(l.cacheLimitMb).coerceAtLeast(0)){l.changeCacheLimitMb(limits[it])}
                     TileRow("清理图片缓存","保留离线章节和本地漫画",Icons.Rounded.CleaningServices){l.sheet="cache"}
                 }
             }
-            if(show("备份与隐私 备份 恢复 隐私 无痕 历史")){
-                PreferenceGroup("备份与隐私","本机数据由你控制"){
-                    Option("隐私阅读模式",l.incognito,"选择后不记录新阅读历史",l::changeIncognito)
+            if(show("privacy","备份与隐私 备份 恢复 隐私 无痕 历史")){
+                PreferenceGroup("隐私与备份","本机数据由你控制"){
+                    Option("隐私阅读模式",l.incognito,"开启后不记录新阅读历史",l::changeIncognito)
                     Option("自动本地备份",l.autoBackup,"存储图源、书架及阅读设置",l::changeAutoBackup)
                     TileRow("导出备份","JSON，不包含漫画图片文件",Icons.Rounded.Save){export.launch("雾漫备份.json")}
                     TileRow("恢复备份","从你保存的 JSON 恢复",Icons.Rounded.Restore){restoreConfirm=true}
                     TileRow("恢复自动备份","读取本机的自动快照",Icons.Rounded.Restore){autoRestoreConfirm=true}
                 }
             }
-            if(show("关于与诊断 版本 许可 源代码 故障 日志")){
+            if(show("about","关于与诊断 版本 许可 源代码 故障 日志")){
                 PreferenceGroup("关于与诊断","开源、无账号、无内置在线图源"){
                     val version=remember{runCatching{l.host.packageManager.getPackageInfo(l.host.packageName,0).versionName}.getOrDefault("")}
                     Hint("雾漫 ${version.orEmpty()} · GPL-3.0\ngithub.com/glc16828/MistReader")
@@ -799,86 +880,170 @@ fun Sources(l: Library) {
     var order by rememberSaveable{mutableIntStateOf(0)}
     var selectedId by remember{mutableStateOf<String?>(null)}
     var keyword by rememberSaveable{mutableStateOf("漫画")}
+    var showTools by rememberSaveable{mutableStateOf(false)}
+    var excluded by remember{mutableStateOf<Set<String>>(emptySet())}
+    var deleteConfirm by remember{mutableStateOf<Set<String>?>(null)}
     val providers=l.providers
-    // Validation runs on IO. A single malformed rule can never crash list composition.
-    val reasons by produceState<Map<String,String?>>(emptyMap(),providers){
-        value=emptyMap()
-        value=withContext(Dispatchers.IO){providers.associate{p->p.id to runCatching{p.unsupportedReason}.getOrElse{"规则格式无效"}}}
-    }
+    val reasons=l.sourceReasons
+    val failed=l.failedSourceIds
+    val selected=failed-excluded
     val validating=reasons.size!=providers.size
-    val usable=providers.filter{reasons.containsKey(it.id)&&reasons[it.id]==null}
-    val view=(when(category){0->usable;1->providers.filter{it.active};2->providers;else->providers.filter{reasons[it.id]!=null}})
-        .filter{"${it.name} ${it.host} ${it["bookSourceGroup"]}".contains(filter.trim(),true)}
-        .let{list->when(order){
-            1->list.sortedBy{natural(it.name)}
-            2->list.sortedBy{it["bookSourceGroup"]+"-"+natural(it.name)}
-            3->list.sortedBy{l.sourceInfo[it.id]?.ms?.takeIf{it>0}?:Long.MAX_VALUE}
-            else->list
-        }}
-    Column {
+    val usable=remember(providers,reasons){providers.filter{reasons.containsKey(it.id)&&reasons[it.id]==null}}
+    val enabledCount=remember(providers){providers.count{it.active}}
+    val health=l.sourceInfo
+    val view=remember(providers,reasons,failed,filter,category,order,health){
+        (when(category){1->providers.filter{it.active};2->providers.filter{it.id in failed}
+            3->usable;else->providers})
+            .filter{"${it.name} ${it.host} ${it["bookSourceGroup"]}".contains(filter.trim(),true)}
+            .let{list->when(order){
+                1->list.sortedBy{natural(it.name)}
+                2->list.sortedBy{it["bookSourceGroup"]+"-"+natural(it.name)}
+                3->list.sortedBy{health[it.id]?.ms?.takeIf{it>0}?:Long.MAX_VALUE}
+                else->list
+            }}
+    }
+    Column(Modifier.fillMaxSize()) {
         Header(l,"图源")
-        LazyColumn(contentPadding=PaddingValues(start=19.dp,end=19.dp,bottom=48.dp),
-            verticalArrangement=Arrangement.spacedBy(8.dp)){
-            item {
-                Field(l.sourceText,"粘贴图源链接"){l.sourceText=it}
-                Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(6.dp)){
-                    Button(onClick={l.prepareSourceImport()},enabled=!l.importing&&!l.sourcesSaving&&l.sourceText.isNotBlank()){
-                        Text("链接导入")
-                    }
-                    Link("文件导入"){if(!l.importing&&!l.sourcesSaving)pick.launch(arrayOf("*/*"))}
-                    if(providers.isNotEmpty())Link("导出"){export.launch("雾漫画源.json")}
-                }
-                if(l.importing||l.sourcesSaving||validating)LinearProgressIndicator(Modifier.fillMaxWidth())
-                if(l.importSummary.isNotBlank())Hint(l.importSummary)
-                Hint("仅统合可信的声明式规则；不执行来源脚本。格式兼容不代表网站在线。")
-                if(providers.isNotEmpty()){
-                    Field(filter,"筛选图源名、分组或网址"){filter=it}
-                    Filters(listOf("兼容 ${usable.size}","已启用 ${providers.count{it.active}}","全部 ${providers.size}","不支持 ${reasons.values.count{it!=null}}"),category){category=it}
-                    Row(verticalAlignment=Alignment.CenterVertically){
-                        Box(Modifier.weight(1f)){Filters(listOf("导入顺序","名称","分组","测速"),order){order=it}}
-                        Link("清空"){if(!l.sourcesSaving)l.sheet="clearSources"}
-                    }
-                    Row(verticalAlignment=Alignment.CenterVertically){
-                        Link("启用筛选"){if(!l.sourcesSaving&&!validating)l.persistSources(providers.map{
-                            if(it in view&&reasons.containsKey(it.id)&&reasons[it.id]==null)it.copy(active=true)else it
-                        })}
-                        Link("停用所选"){if(!l.sourcesSaving)l.persistSources(providers.map{if(it in view)it.copy(active=false)else it})}
-                        Link("去搜索"){l.go(Screen.Search)}
-                    }
-                    Field(keyword,"测试关键词"){keyword=it}
-                    Row(verticalAlignment=Alignment.CenterVertically){
-                        Link(if(l.testingSources)"停止检测" else "检测筛选结果"){
-                            if(l.testingSources)l.cancelSourceTests()
-                            else l.testSources(view.filter{reasons.containsKey(it.id)&&reasons[it.id]==null},keyword)
+        LazyColumn(Modifier.weight(1f),contentPadding=PaddingValues(start=19.dp,end=19.dp,bottom=20.dp),
+            verticalArrangement=Arrangement.spacedBy(10.dp)){
+            item(key="import") {
+                Glass(Modifier.fillMaxWidth(),radius=26.dp,panel=true){
+                    Column(Modifier.padding(13.dp),verticalArrangement=Arrangement.spacedBy(7.dp)){
+                        Row(verticalAlignment=Alignment.CenterVertically){
+                            Heading("图源导入",Modifier.weight(1f))
+                            if(providers.isNotEmpty())Link("导出"){export.launch("雾漫画源.json")}
                         }
-                        Link("启用正常图源"){if(!l.sourcesSaving&&!l.testingSources)l.enableHealthySources()}
+                        Field(l.sourceText,"粘贴图源链接"){l.sourceText=it}
+                        Row(horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically){
+                            Button(onClick={excluded=emptySet();l.prepareSourceImport()},
+                                modifier=Modifier.weight(1f),
+                                enabled=!l.importing&&!l.sourcesSaving&&l.sourceText.isNotBlank()){
+                                Text("链接导入")
+                            }
+                            OutlinedButton(onClick={excluded=emptySet();pick.launch(arrayOf("*/*"))},
+                                modifier=Modifier.weight(1f),enabled=!l.importing&&!l.sourcesSaving){
+                                Text("文件导入")
+                            }
+                        }
+                        if(l.importing||validating)LinearProgressIndicator(Modifier.fillMaxWidth())
+                        if(l.importSummary.isNotBlank())Text(l.importSummary,color=mute,fontSize=12.sp,lineHeight=18.sp)
+                        Small("兼容图源默认启用，导入确认后自动检测")
+                    }
+                }
+            }
+            if(providers.isNotEmpty())item(key="summary"){
+                Glass(Modifier.fillMaxWidth(),radius=24.dp,panel=true){
+                    Column(Modifier.padding(12.dp),verticalArrangement=Arrangement.spacedBy(7.dp)){
+                        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceEvenly){
+                            SourceMetric("全部",providers.size,category==0){category=0}
+                            SourceMetric("启用",enabledCount,category==1){category=1}
+                            SourceMetric("失败",failed.size,category==2){category=2}
+                            SourceMetric("兼容",usable.size,category==3){category=3}
+                        }
+                        if(l.testingSources){
+                            LinearProgressIndicator(
+                                progress={l.sourceTestDone.toFloat()/l.sourceTestTotal.coerceAtLeast(1)},
+                                modifier=Modifier.fillMaxWidth())
+                            Row(verticalAlignment=Alignment.CenterVertically){
+                                Text("检测中 · ${l.sourceTestDone} / ${l.sourceTestTotal}",fontSize=12.sp,color=mute,modifier=Modifier.weight(1f))
+                                Link("停止检测"){l.cancelSourceTests()}
+                            }
+                        }else if(failed.isNotEmpty()){
+                            Text("失效或不支持的图源已自动选中。暂时网络故障及无搜索结果不算失败。",
+                                color=mute,fontSize=12.sp,lineHeight=17.sp)
+                        }
+                        if(l.sourcesSaving)Small("正在后台保存图源修改…")
+                    }
+                }
+                Field(filter,"筛选图源名、分组或网址"){filter=it}
+                Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(5.dp)){
+                    Text("图源列表 · ${view.size}",Modifier.weight(1f),fontSize=17.sp,fontWeight=FontWeight.SemiBold)
+                    Tool(Icons.Rounded.Sort,"排序和管理"){showTools=!showTools}
+                    if(providers.isNotEmpty())Tool(Icons.Rounded.Search,"去搜索"){l.go(Screen.Search)}
+                }
+                Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                    val compatibleIds=view.filter{reasons.containsKey(it.id)&&reasons[it.id]==null}.map{it.id}.toSet()
+                    val visibleIds=view.map{it.id}.toSet()
+                    FilledTonalButton(onClick={l.setSourceEnabled(compatibleIds,true)},modifier=Modifier.weight(1f),
+                        enabled=compatibleIds.isNotEmpty()){Text("一键启用")}
+                    OutlinedButton(onClick={l.setSourceEnabled(visibleIds,false)},modifier=Modifier.weight(1f),
+                        enabled=visibleIds.isNotEmpty()){Text("一键停用")}
+                }
+                AnimatedVisibility(showTools,enter=if(l.reduce)fadeIn(tween(0))else expandVertically(spring(.96f,480f))+fadeIn(),
+                    exit=if(l.reduce)fadeOut(tween(0))else shrinkVertically(spring(.96f,480f))+fadeOut()){
+                    Glass(Modifier.fillMaxWidth(),radius=20.dp,panel=true){
+                        Column(Modifier.padding(10.dp),verticalArrangement=Arrangement.spacedBy(5.dp)){
+                            Small("排序")
+                            Filters(listOf("导入顺序","名称","分组","测速"),order){order=it}
+                            Field(keyword,"测试关键词"){keyword=it}
+                            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){
+                                Link(if(l.testingSources)"停止检测" else "检测当前列表"){
+                                    if(l.testingSources)l.cancelSourceTests()
+                                    else{excluded=emptySet();l.testSources(view.filter{reasons.containsKey(it.id)&&reasons[it.id]==null},keyword)}
+                                }
+                                Link("启用正常"){l.enableHealthySources()}
+                                Link("清空"){l.sheet="clearSources"}
+                            }
+                        }
+                    }
+                }
+                if(!showTools&&!l.testingSources){
+                    TextButton(onClick={excluded=emptySet();l.testSources(view.filter{reasons.containsKey(it.id)&&reasons[it.id]==null},keyword)},
+                        enabled=view.any{reasons.containsKey(it.id)&&reasons[it.id]==null}){
+                        Icon(Icons.Rounded.FactCheck,null,Modifier.size(18.dp));Spacer(Modifier.width(6.dp));Text("检测当前列表")
                     }
                 }
             }
             items(view,key={it.id}){ p->
                 val reason=reasons[p.id]
                 val compatible=reasons.containsKey(p.id)&&reason==null
-                Row(Modifier.fillMaxWidth().clip(rounded).background(card).clickable{selectedId=p.id}
-                    .padding(start=14.dp,end=9.dp,top=10.dp,bottom=10.dp),
-                    verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(6.dp)){
-                    Column(Modifier.weight(1f)){
-                        Line(p.name,true)
-                        val health=l.sourceInfo[p.id]
-                        Small(reason ?: health?.let{"${it.status} · ${it.detail}"} ?: p.host)
-                        if(reason==null&&p["bookSourceGroup"].isNotBlank())Small(p["bookSourceGroup"])
+                val status=health[p.id]
+                val isFailed=p.id in failed
+                Glass(Modifier.fillMaxWidth(),radius=21.dp,panel=true){
+                    Row(Modifier.fillMaxWidth().clickable{selectedId=p.id}
+                        .padding(start=if(isFailed)4.dp else 14.dp,end=5.dp,top=9.dp,bottom=9.dp),
+                        verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(7.dp)){
+                        if(isFailed)Checkbox(checked=p.id in selected,
+                            onCheckedChange={checked->excluded=if(checked)excluded-p.id else excluded+p.id})
+                        Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(3.dp)){
+                            Line(p.name,true)
+                            val caption=reason?:status?.let{"${it.status} · ${it.detail}"}?:p.host
+                            Text(caption,color=if(isFailed)MaterialTheme.colorScheme.error else if(status?.status=="正常")accent else mute,
+                                fontSize=12.sp,maxLines=2,lineHeight=16.sp,overflow=TextOverflow.Ellipsis)
+                            if(reason==null&&p["bookSourceGroup"].isNotBlank())Small(p["bookSourceGroup"])
+                        }
+                        LiquidSwitch(p.active,{on->l.setSourceEnabled(setOf(p.id),on)},enabled=compatible)
+                        Tool(Icons.Rounded.MoreHoriz,"管理"){selectedId=p.id}
                     }
-                    LiquidSwitch(p.active,{on->if(!l.sourcesSaving)l.persistSources(providers.map{if(it.id==p.id)it.copy(active=on)else it})},
-                        enabled=compatible&&!l.sourcesSaving)
-                    Tool(Icons.Rounded.MoreHoriz,"管理"){selectedId=p.id}
+                }
+            }
+        }
+        if(failed.isNotEmpty())Glass(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=8.dp),radius=22.dp,lifted=true){
+            Row(Modifier.fillMaxWidth().padding(10.dp),verticalAlignment=Alignment.CenterVertically,
+                horizontalArrangement=Arrangement.spacedBy(6.dp)){
+                Column(Modifier.weight(1f)){
+                    Line("已选 ${selected.size} 个失败图源",true)
+                    TextButton(onClick={excluded=if(selected.isEmpty())emptySet()else failed},
+                        contentPadding=PaddingValues(0.dp)){Text(if(selected.isEmpty())"全选失败" else "取消选择")}
+                }
+                Button(onClick={deleteConfirm=selected},enabled=selected.isNotEmpty(),
+                    colors=ButtonDefaults.buttonColors(containerColor=MaterialTheme.colorScheme.error)){
+                    Icon(Icons.Rounded.DeleteOutline,null,Modifier.size(17.dp));Spacer(Modifier.width(4.dp));Text("删除所选")
                 }
             }
         }
     }
-    if(l.previewSources.isNotEmpty())Panel("导入图源预览",l::cancelSourceImport){
+    if(deleteConfirm!=null)AlertDialog(
+        onDismissRequest={deleteConfirm=null},title={Text("删除 ${deleteConfirm!!.size} 个图源？")},
+        text={Text("仅移除图源规则，已经保存的漫画章节及阅读记录仍保留。")},
+        confirmButton={TextButton(onClick={l.deleteSources(deleteConfirm.orEmpty());deleteConfirm=null;selectedId=null}){
+            Text("删除",color=MaterialTheme.colorScheme.error)
+        }},dismissButton={Link("取消"){deleteConfirm=null}})
+    if(l.previewSources.isNotEmpty()&&!LocalNavigationPreview.current)Panel("导入图源预览",l::cancelSourceImport){
         Hint(l.importSummary)
-        Hint("未识别的特殊规则仍可保留供编辑，但不会强制启用。确认后仅在文件写入成功时提示导入完成。")
-        Button(onClick=l::confirmSourceImport,enabled=!l.importing&&!l.sourcesSaving,modifier=Modifier.fillMaxWidth()){
-            Text("确认保存")
+        Hint("兼容规则默认启用，保存成功后自动检测。未识别规则保留编辑，失败图源会被选中，删除前需确认。")
+        Button(onClick={excluded=emptySet();l.confirmSourceImport()},enabled=!l.importing&&!l.sourcesSaving,modifier=Modifier.fillMaxWidth()){
+            Text("保存并检测")
         }
         Link("取消"){l.cancelSourceImport()}
     }
@@ -899,7 +1064,7 @@ fun Sources(l: Library) {
                 l.sourceInfo[p.id]?.let{ h->Hint("${h.status} · ${h.detail} · ${h.ms}ms") }
                 Field(keyword,"输入测试关键词"){keyword=it}
                 Link("检测搜索、目录和图片"){
-                    if(!l.testingSources&&reasons.containsKey(p.id)&&reasons[p.id]==null)l.testSources(listOf(p),keyword)
+                    if(!l.testingSources&&reasons.containsKey(p.id)&&reasons[p.id]==null){excluded=excluded-p.id;l.testSources(listOf(p),keyword)}
                 }
                 Link(if(edit)"取消编辑" else "编辑分组和解析规则"){edit=!edit}
                 if(edit){
@@ -910,13 +1075,24 @@ fun Sources(l: Library) {
                         label={Text(key)},minLines=3,maxLines=6,shape=rounded)
                     Button(onClick={
                         val updated=p.copy(rules=p.rules+drafts+("bookSourceGroup" to group))
-                        l.persistSources(providers.map{if(it.id==p.id)updated else it})
+                        l.persistSources(l.providers.map{if(it.id==p.id)updated else it})
                         edit=false;selectedId=null
-                    },enabled=!l.sourcesSaving,modifier=Modifier.fillMaxWidth()){Text("保存规则")}
+                    },modifier=Modifier.fillMaxWidth()){Text("保存规则")}
                 }
-                Link("删除此图源"){if(!l.sourcesSaving){l.persistSources(providers-p);selectedId=null}}
+                Link("删除此图源"){selectedId=null;deleteConfirm=setOf(p.id)}
             }
         }
+    }
+}
+
+@Composable
+private fun SourceMetric(label:String,value:Int,selected:Boolean,choose:()->Unit){
+    val color=if(selected)accent else MaterialTheme.colorScheme.onSurface
+    Column(Modifier.clip(RoundedCornerShape(15.dp)).background(if(selected)accent.copy(.12f)else Color.Transparent)
+        .clickable(onClick=choose).padding(horizontal=10.dp,vertical=7.dp),
+        horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(2.dp)){
+        Text(value.toString(),fontSize=22.sp,fontWeight=FontWeight.SemiBold,color=color)
+        Text(label,fontSize=12.sp,color=if(selected)accent else mute)
     }
 }
 
@@ -935,7 +1111,8 @@ fun Downloads(l: Library) {
             }
             LazyColumn(verticalArrangement=Arrangement.spacedBy(8.dp)){
                 items(l.queue,key={it.id}){ task->
-                    Column(Modifier.fillMaxWidth().clip(rounded).background(card).padding(14.dp)){
+                    Glass(Modifier.fillMaxWidth(),radius=22.dp,panel=true){
+                        Column(Modifier.fillMaxWidth().padding(14.dp)){
                         Line(task.book.title+" · "+task.chapter.name,true)
                         Small("${task.status} · ${task.completed}/${task.total} 页")
                         if(task.total>0)LinearProgressIndicator(progress={ (task.completed.toFloat()/task.total).coerceIn(0f,1f) },modifier=Modifier.fillMaxWidth().padding(top=7.dp))
@@ -943,6 +1120,7 @@ fun Downloads(l: Library) {
                         Row{
                             if(task.status=="失败"||task.status=="已暂停")Link("重试"){l.retryDownload(task.id)}
                             Link("移除任务"){l.removeDownload(task.id)}
+                        }
                         }
                     }
                 }
@@ -955,12 +1133,13 @@ fun Downloads(l: Library) {
                     if(l.saved.isEmpty())Hint("从作品详情选择要下载的章节。")
                 }
                 items(l.saved,key={it.folder}){saved->
-                    Row(Modifier.fillMaxWidth().clip(rounded).background(card)
-                        .clickable{l.open(saved.book,true,true,l.history.find{it.book.id==saved.book.id&&it.chapter.url==saved.chapter.url}
+                    Glass(Modifier.fillMaxWidth(),radius=22.dp,panel=true){
+                    Row(Modifier.fillMaxWidth().clickable{l.open(saved.book,true,true,l.history.find{it.book.id==saved.book.id&&it.chapter.url==saved.chapter.url}
                             ?:Spot(saved.book,saved.chapter,0,saved.count))}.padding(14.dp),
                         verticalAlignment=Alignment.CenterVertically){
                         Column(Modifier.weight(1f)){Line(saved.book.title,true);Small("${saved.chapter.name} · ${saved.count} 页")}
                         Link("删除"){l.erase(listOf(saved))}
+                    }
                     }
                 }
             }
@@ -975,9 +1154,10 @@ fun Panel(title: String, close: () -> Unit, body: @Composable ColumnScope.() -> 
         onDismissRequest = close,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false),
         shape = RoundedCornerShape(topStart=34.dp,topEnd=34.dp),
-        containerColor = card,
+        containerColor = MaterialTheme.colorScheme.surface.copy(.98f),
         tonalElevation = 0.dp,
     ) {
+        StaticGlass {
         Column(inset.fillMaxWidth().navigationBarsPadding().imePadding().padding(bottom = 20.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
@@ -991,6 +1171,7 @@ fun Panel(title: String, close: () -> Unit, body: @Composable ColumnScope.() -> 
                 Tool(Icons.Rounded.Close, "关闭", action = close)
             }
             body()
+        }
         }
     }
 }
@@ -1080,6 +1261,26 @@ private fun PageBody(l:Library,page:Screen){
     }
 }
 
+/** Previewing the reader must not start a second reader, reset its progress,
+ * or initiate a fresh network request just because the user touched Back. */
+@Composable
+private fun NavigationPreview(l:Library,page:Screen){
+    CompositionLocalProvider(LocalNavigationPreview provides true){
+        if(page==Screen.Reader){
+            Box(Modifier.fillMaxSize().background(Color(0xff121216)),contentAlignment=Alignment.Center){
+                val path=l.pages.getOrNull(l.pos)
+                if(!path.isNullOrBlank()){
+                    AsyncImage(remember(path){
+                        request(l,path).newBuilder().networkCachePolicy(coil.request.CachePolicy.DISABLED).build()
+                    },null,imageLoader=l.host.images,contentScale=ContentScale.Fit,modifier=Modifier.fillMaxSize())
+                }
+                Text(l.current.title,color=Color.White,modifier=Modifier.align(Alignment.TopCenter).padding(16.dp),
+                    maxLines=1,overflow=TextOverflow.Ellipsis)
+            }
+        }else PageBody(l,page)
+    }
+}
+
 /**
  * Horizontal push/pop with background parallax. Android predictive-back
  * samples control the actual foreground displacement; a cancelled gesture
@@ -1088,26 +1289,55 @@ private fun PageBody(l:Library,page:Screen){
 @Composable
 fun Root(l: Library) {
     var backProgress by remember{mutableFloatStateOf(0f)}
+    var backVelocity by remember{mutableFloatStateOf(0f)}
     var gestureActive by remember{mutableStateOf(false)}
+    var committedPop by remember{mutableStateOf<Pair<Screen,Screen>?>(null)}
     val coverRoute=remember{CoverRoute()}
     val glassMenu=remember{GlassMenuHost()}
     val layoutSign=if(LocalLayoutDirection.current==LayoutDirection.Rtl)-1 else 1
     var swipeSign by remember{mutableFloatStateOf(layoutSign.toFloat())}
     BackHandler(enabled=glassMenu.entry==null&&(l.screen==Screen.Home||l.sheet.isNotEmpty())){l.back()}
     PredictiveBackHandler(enabled=glassMenu.entry==null&&l.screen!=Screen.Home&&l.sheet.isEmpty()) { events ->
+        val from=l.screen
+        val destination=l.backPreview
+        var lastTime=System.nanoTime()
         try {
             gestureActive=true
+            backVelocity=0f
             events.collect { event->
+                val now=System.nanoTime()
                 swipeSign=if(event.swipeEdge==BackEventCompat.EDGE_RIGHT)-1f else 1f
-                backProgress=event.progress.coerceIn(0f,1f)
+                val next=event.progress.coerceIn(0f,1f)
+                val seconds=((now-lastTime)/1e9f).coerceAtLeast(.008f)
+                backVelocity=((next-backProgress)/seconds).coerceIn(-4f,4f)
+                backProgress=next
+                lastTime=now
+            }
+            if(!l.reduce){
+                // Complete the same finger-driven displacement. The incoming page
+                // is already underneath, so the ensuing page change must not slide again.
+                animate(backProgress,1f,initialVelocity=backVelocity.coerceAtLeast(0f),
+                    animationSpec=spring(.98f,620f)){v,_->backProgress=v.coerceIn(0f,1f)}
+                committedPop=from to destination
             }
             l.back()
+            backProgress=0f
+            backVelocity=0f
         } catch (_: CancellationException) {
-            // The same destination remains selected; the spring animates to rest.
-        } finally {gestureActive=false;backProgress=0f}
+            // Cancellation leaves the currently displayed progress intact;
+            // the effect below takes it back to zero with the same velocity.
+        } finally {gestureActive=false}
     }
-    val settle by animateFloatAsState(backProgress,if(l.reduce)snap()else spring(.87f,480f),label="返回手势")
-    val track=if(gestureActive)backProgress else settle
+    LaunchedEffect(gestureActive,l.reduce){
+        if(!gestureActive){
+            if(l.reduce)backProgress=0f
+            else animate(backProgress,0f,initialVelocity=backVelocity,
+                animationSpec=spring(.98f,520f)){v,_->if(!gestureActive)backProgress=v.coerceIn(0f,1f)}
+            backVelocity=0f
+        }
+    }
+    LaunchedEffect(l.screen){delay(220);committedPop=null}
+    val track=backProgress
     SystemDisplay(l)
     val holder=rememberSaveableStateHolder()
     var compact by remember{mutableFloatStateOf(0f)}
@@ -1132,27 +1362,35 @@ fun Root(l: Library) {
                 CircularProgressIndicator();Text("正在整理书架…")
             }
         }
-        else if(l.screen==Screen.Reader)Box(Modifier.graphicsLayer{
-            if(!l.reduce)translationX=size.width*track*swipeSign
-        }){Reader(l)}
+        else if(l.screen==Screen.Reader)Box(Modifier.fillMaxSize()){
+            if(track>.001f&&!l.reduce)Box(Modifier.fillMaxSize().background(sceneBrush()).safeDrawingPadding()
+                .graphicsLayer{translationX=-(1f-track)*size.width*.25f*swipeSign}.clearAndSetSemantics{}){
+                StaticGlass{NavigationPreview(l,l.backPreview)}
+            }
+            Box(Modifier.graphicsLayer{
+                if(!l.reduce)translationX=size.width*track*swipeSign
+            }){Reader(l)}
+        }
         else Layered(l,
             body={
                 Box(Modifier.fillMaxSize().nestedScroll(scroll).clipToBounds(),contentAlignment=Alignment.TopCenter){
                     // The preceding page is visible as the user pulls the current page.
-                    val preview=if(l.screen==Screen.Detail)l.previous else Screen.Home
+                    val preview=l.backPreview
                     if(track>.001f && l.screen!=Screen.Home && preview!=l.screen && !l.reduce)
-                        Box(Modifier.fillMaxSize().background(background).graphicsLayer{
+                        Box(Modifier.fillMaxSize().background(sceneBrush()).graphicsLayer{
                             translationX=-(1f-track)*size.width*.25f*swipeSign
                         }.clearAndSetSemantics{}.safeDrawingPadding(),contentAlignment=Alignment.TopCenter){
-                            Box(Modifier.widthIn(max=840.dp).fillMaxSize()){PageBody(l,preview)}
+                            Box(Modifier.widthIn(max=840.dp).fillMaxSize()){NavigationPreview(l,preview)}
                         }
                     AnimatedContent(
                         targetState=l.screen,
                         transitionSpec={
-                            if(l.reduce || initialState in rootTabs && targetState in rootTabs)
-                                fadeIn(tween(if(l.reduce)0 else 180)) togetherWith fadeOut(tween(if(l.reduce)0 else 140))
+                            if(l.reduce || committedPop==(initialState to targetState))
+                                fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+                            else if(initialState in rootTabs && targetState in rootTabs)
+                                fadeIn(tween(180)) togetherWith fadeOut(tween(140))
                             else {
-                                val pop=targetState in rootTabs || initialState==Screen.Detail&&targetState==l.previous
+                                val pop=l.navigationIsBack || targetState in rootTabs
                                 if(pop){
                                     (slideInHorizontally(spring(.94f,500f)){ -it*layoutSign/3 }+fadeIn(tween(160))) togetherWith
                                         (slideOutHorizontally(spring(.93f,500f)){it*layoutSign}+fadeOut(tween(240)))
@@ -1169,7 +1407,7 @@ fun Root(l: Library) {
                     ){page->
                         CompositionLocalProvider(LocalCoverPage provides page.name,
                             LocalCoverRoute provides coverRoute, LocalGlassMenu provides glassMenu){
-                        Box(Modifier.fillMaxSize().background(background).safeDrawingPadding(),contentAlignment=Alignment.TopCenter){
+                        Box(Modifier.fillMaxSize().background(sceneBrush()).safeDrawingPadding(),contentAlignment=Alignment.TopCenter){
                             Box(Modifier.widthIn(max=840.dp).fillMaxSize()){
                                 holder.SaveableStateProvider(if(page==Screen.Detail)"book:"+l.current.id else page.name){
                                     PageBody(l,page)
