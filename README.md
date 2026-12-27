@@ -1,4 +1,4 @@
-# 雾漫 · MistReader 3.1
+# 雾漫 · MistReader 3.1.1
 
 [![Android](https://github.com/glc16828/MistReader/actions/workflows/android.yml/badge.svg)](https://github.com/glc16828/MistReader/actions/workflows/android.yml)
 
@@ -12,6 +12,11 @@ Android 14（API 34）及以上的漫画阅读器。支持本地导入、自定�
 - **书架**　作品详情右上角可收藏。书架支持搜索、按标题或阅读顺序排列，以及在读、未读、本地和书签筛选。历史页可以删除单条记录。
 - **阅读器**　点画面中央隐藏工具栏，点页码跳转。可设置条漫、左右方向翻页、画面亮度、音量键翻页及隐藏工具栏时的页码。书签记录具体章节和页数。
 - **偏好设置**　从底栏「设置」可开关沉浸阅读、屏幕常亮、触感反馈、玻璃折射和减少动态效果。使用原生着色器处理玻璃高光和折射，设备性能不足时可选择省电模式。
+
+## 3.1.1 网络兼容修复
+
+- 公网 DNS 混合结果只使用通过检查的地址；支持公网 IPv4 的合法 DNS64/NAT64 地址及 Android 当前网络声明的 /96 转换前缀。仍拒绝内网、回环、测试网、伪造转换与凭据请求。
+- 预览网络测试包使用独立 ID `cn.mist.reader.next.preview.network`，可与旧预览和正式版并存。
 
 ## 3.1 更新
 
@@ -49,7 +54,7 @@ python tests/smoke.py
 
 Windows 使用 gradlew.bat。项目检查、JUnit 规则测试和 Robolectric 界面测试均使用本地模拟数据。真机验证建议覆盖光线传感器、刘海屏、音量键、长条图片、旧版迁移和低端设备动画。
 
-GitHub Actions 生成 MistReader-debug、R8 精简的 MistReader-compact-preview 和 MistReader-release-unsigned。后者需要开发者自行签名。项目不包含签名密钥。自动构建的预览调试包使用独立应用 ID `cn.mist.reader.next.preview`，可以和正式版并存；正式版本仍使用原 ID 和维护者签名。不要卸载已有正式版来测试预览。
+GitHub Actions 生成 MistReader-debug、R8 精简的 MistReader-compact-preview 和 MistReader-release-unsigned。后者需要开发者自行签名。项目不包含签名密钥。调试包使用独立应用 ID `cn.mist.reader.next.preview`，网络测试 APK 使用 `cn.mist.reader.next.preview.network`，均可和正式版并存；正式版本仍使用原 ID 和维护者签名。不要卸载已有正式版来测试预览。
 
 ## 维护
 

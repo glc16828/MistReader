@@ -1,6 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
-    <application android:label="雾漫预览" tools:replace="android:label">
-        <activity-alias android:name="cn.mist.reader.IconClassic" android:label="雾漫预览" tools:replace="android:label" />
-        <activity-alias android:name="cn.mist.reader.IconAnimal" android:label="雾漫预览" tools:replace="android:label" />
+    <application android:label="雾漫网络测试" tools:replace="android:label">
+        <activity-alias android:name="cn.mist.reader.IconClassic" android:label="雾漫网络测试" tools:replace="android:label" />
+        <activity-alias android:name="cn.mist.reader.IconAnimal" android:label="雾漫网络测试" tools:replace="android:label" />
     </application>
 </manifest>

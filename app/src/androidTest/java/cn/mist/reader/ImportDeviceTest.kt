@@ -98,4 +98,18 @@ class ImportDeviceTest {
         }
     }
 
+    @Test
+    fun androidDns64AndMixedAddressCompatibility() {
+        fun ip(s:String) = java.net.InetAddress.getByName(s)
+        val translated = ip("64:ff9b::2ba1:dac2")
+        val local = ip("64:ff9b::c0a8:101")
+        val public6 = ip("2606:4700::6810:b470")
+        assertTrue(publicAddress(translated))
+        assertFalse(publicAddress(local))
+        assertEquals(listOf(translated,public6),approvedDnsAddresses(listOf(local,translated,public6)))
+        val carrierPrefix=ip("64:ff9b:1:abcd::").address.copyOfRange(0,12)
+        assertTrue(publicAddress(ip("64:ff9b:1:abcd::2ba1:dac2"),carrierPrefix))
+        assertFalse(publicAddress(ip("64:ff9b:1:abcd::c0a8:101"),carrierPrefix))
+    }
+
 }

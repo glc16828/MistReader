@@ -4,6 +4,7 @@ package cn.mist.reader
 
 import android.content.Context
 import android.hardware.*
+import android.net.ConnectivityManager
 import android.os.*
 import android.view.*
 import androidx.activity.ComponentActivity
@@ -78,6 +79,13 @@ class Main : ComponentActivity() {
         enableEdgeToEdge()
         installDiagnostics()
         appearance=Appearance(this)
+        val appContext=applicationContext
+        configureNat64Prefix {
+            val manager=appContext.getSystemService(ConnectivityManager::class.java)
+            val prefix=manager?.let { cm -> cm.activeNetwork?.let { cm.getLinkProperties(it)?.nat64Prefix } }
+            prefix?.takeIf { it.prefixLength==96 && it.address.address.size==16 }
+                ?.address?.address?.copyOfRange(0,12)
+        }
         images =
             ImageLoader.Builder(this)
                 .okHttpClient(Network.client)

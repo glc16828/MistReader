@@ -179,11 +179,24 @@ fun unpack(bytes: ByteArray): String {
 
 fun encode(s: String) = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
 
-private fun publicAddress(a: InetAddress): Boolean {
+// Android mobile networks may expose a public IPv4 endpoint as a DNS64 IPv6 address.
+// Check the embedded IPv4 target, never trust a translation prefix blindly.
+private val wellKnownNat64 = byteArrayOf(0, 0x64, 0xff.toByte(), 0x9b.toByte(), 0, 0, 0, 0, 0, 0, 0, 0)
+@Volatile private var nat64PrefixReader: () -> ByteArray? = { null }
+
+fun configureNat64Prefix(reader: () -> ByteArray?) {
+    nat64PrefixReader = reader
+}
+
+private fun activeNat64Prefix(): ByteArray? =
+    runCatching { nat64PrefixReader()?.takeIf { it.size == 12 } }.getOrNull()
+
+internal fun publicAddress(a: InetAddress, nat64Prefix: ByteArray? = null): Boolean {
     if (a.isAnyLocalAddress || a.isLinkLocalAddress || a.isLoopbackAddress ||
         a.isSiteLocalAddress || a.isMulticastAddress
     ) return false
-    val bytes = a.address.map { it.toInt() and 0xff }
+    val raw = a.address
+    val bytes = raw.map { it.toInt() and 0xff }
     if (bytes.size == 4) {
         val (x, y, z, _) = bytes
         return x in 1..223 && x != 127 &&
@@ -193,11 +206,29 @@ private fun publicAddress(a: InetAddress): Boolean {
             !(x == 198 && y == 51 && z == 100) &&
             !(x == 203 && y == 0 && z == 113)
     }
-    // IPv6 global unicast only; refuse local, mapped, translation, and documentation ranges.
-    return bytes.size == 16 && bytes[0] in 0x20..0x3f &&
+    if (raw.size != 16) return false
+    val prefix = raw.copyOfRange(0, 12)
+    // Android LinkProperties reports a /96 Pref64 if the active network uses NAT64.
+    // Allow the well-known prefix or an OS-advertised translation prefix in globally
+    // routed space / the RFC 8215 local translation block. Reject arbitrary ULA,
+    // link-local, and other reserved prefixes as before.
+    val globalUnicast = bytes[0] in 0x20..0x3f &&
         !(bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0d && bytes[3] == 0xb8) &&
-        !(bytes[0] == 0x20 && bytes[1] == 0x02) // 6to4 can encode private addresses
+        !(bytes[0] == 0x20 && bytes[1] == 0x02)
+    val platformTranslation = nat64Prefix?.size == 12 && prefix.contentEquals(nat64Prefix) &&
+        (globalUnicast || bytes.take(6) == listOf(0, 0x64, 0xff, 0x9b, 0, 1))
+    if (prefix.contentEquals(wellKnownNat64) || platformTranslation) {
+        return publicAddress(InetAddress.getByAddress(raw.copyOfRange(12, 16)))
+    }
+    // IPv6 global unicast only; refuse local, mapped, unrecognized translation, and documentation ranges.
+    return globalUnicast // 6to4 can encode private addresses
 }
+
+/** A mixed DNS response must not suppress a reachable public address.
+ * Return only approved addresses; OkHttp will never receive the rejected ones.
+ */
+internal fun approvedDnsAddresses(found: List<InetAddress>, nat64Prefix: ByteArray? = null): List<InetAddress> =
+    found.filter { publicAddress(it, nat64Prefix) }.distinct()
 
 private fun publicHost(host: String): Boolean {
     val h = host.trimEnd('.').lowercase()
@@ -206,7 +237,7 @@ private fun publicHost(host: String): Boolean {
         h.endsWith(".home") || h.endsWith(".onion")
     ) return false
     if (h.contains(':') || h.matches(Regex("[0-9.]+"))) {
-        return try { publicAddress(InetAddress.getByName(h)) } catch (_: Exception) { false }
+        return try { publicAddress(InetAddress.getByName(h), activeNat64Prefix()) } catch (_: Exception) { false }
     }
     return h.contains('.')
 }
@@ -709,8 +740,10 @@ object Network {
             override fun lookup(hostname: String): List<InetAddress> {
                 if(!publicHost(hostname))throw UnknownHostException("仅支持公网地址")
                 val found=Dns.SYSTEM.lookup(hostname)
-                if(found.isEmpty() || found.any{!publicAddress(it)})throw UnknownHostException("仅支持公网地址")
-                return found
+                val approved=approvedDnsAddresses(found,activeNat64Prefix())
+                if(approved.isEmpty())throw UnknownHostException(
+                    "DNS 未返回可用公网地址（IPv4 ${found.count{it.address.size == 4}} 条，IPv6 ${found.count{it.address.size == 16}} 条）")
+                return approved
             }
         })
         .followRedirects(false)
