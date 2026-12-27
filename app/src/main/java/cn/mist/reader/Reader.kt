@@ -44,7 +44,7 @@ fun Detail(l: Library) {
         remember(chapters, term, reverse) {
             chapters.indices
                 .filter { chapters[it].name.contains(term, true) }
-                .let { if (reverse) it.reversed() else it }
+                .let { if (reverse) it.asReversed() else it }
         }
     val state = rememberLazyGridState()
     val scope = rememberCoroutineScope()

@@ -251,7 +251,7 @@ object Rules {
                         }
                         .getOrDefault(emptyList())
                 }
-            if (a.isNotEmpty()) return if (r.startsWith("-")) a.reversed() else a
+            if (a.isNotEmpty()) return if (r.startsWith("-")) a.asReversed() else a
         }
         return emptyList()
     }

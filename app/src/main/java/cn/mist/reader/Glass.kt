@@ -32,8 +32,11 @@ fun Layered(l: Library, body: @Composable () -> Unit, overlay: @Composable () ->
     Box(Modifier.fillMaxSize()) {
         Box(
             Modifier.fillMaxSize().drawWithContent {
-                layer.record { this@drawWithContent.drawContent() }
-                drawLayer(layer)
+                // Software canvases (screenshots and low-end devices) cannot draw RenderNodes.
+                if (drawContext.canvas.nativeCanvas.isHardwareAccelerated) {
+                    layer.record { this@drawWithContent.drawContent() }
+                    drawLayer(layer)
+                } else drawContent()
             }
         ) {
             body()
@@ -138,7 +141,10 @@ fun Glass(
                         renderEffect = effect
                         clip = true
                     }
-                    .drawBehind { translate(-origin.x, -origin.y) { drawLayer(layer) } }
+                    .drawBehind {
+                    if (drawContext.canvas.nativeCanvas.isHardwareAccelerated)
+                        translate(-origin.x, -origin.y) { drawLayer(layer) }
+                }
             )
         Box(
             Modifier.matchParentSize()

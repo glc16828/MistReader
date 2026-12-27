@@ -76,9 +76,15 @@ class NativeTest {
         ui.runOnIdle { ui.activity.lib.back() }
         ui.onNodeWithText("设置").performClick()
         ui.onNodeWithText("沉浸全屏").assertExists()
+        ui.onNodeWithText("深色模式").performClick()
+        ui.runOnIdle { assertTrue(ui.activity.lib.dark) }
+        shot("settings")
+        ui.onNodeWithText("深色模式").performClick()
         ui.runOnIdle { ui.activity.lib.back() }
         shot("home")
         ui.onNodeWithText("鲸落云端").performClick()
+        ui.onNodeWithText("开始阅读").assertExists()
+        shot("detail")
         ui.onNodeWithText("开始阅读").performClick()
         ui.waitUntil(5000) { ui.activity.lib.pages.size == 4 }
         ui.onNodeWithContentDescription("书签").performClick()
