@@ -86,7 +86,7 @@ fun Detail(l: Library) {
                     Modifier.fillMaxWidth(),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    Cover(l, b, Modifier.size(144.dp, 193.dp).shadow(9.dp, rounded).clip(rounded))
+                    Cover(l, b, Modifier.size(144.dp, 193.dp).shadow(9.dp, rounded).clip(rounded),LocalCoverRoute.current?.detailKey(b))
                     Spacer(Modifier.height(18.dp))
                     Heading(b.title)
                     Small(

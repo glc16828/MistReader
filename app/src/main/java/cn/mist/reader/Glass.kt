@@ -107,16 +107,16 @@ private const val OPTIC = """
 """
 
 @android.annotation.TargetApi(33)
-private fun frost(w: Float, h: Float, r: Float, strength: Float, lens: Boolean,
+private fun frost(w: Float, h: Float, r: Float, strength: Float,
+                  shader:android.graphics.RuntimeShader?,
                   dark: Boolean, reader: Boolean, lifted: Boolean): RenderEffect? =
     runCatching {
         val blur = android.graphics.RenderEffect.createBlurEffect(
             strength.coerceAtLeast(0.1f), strength.coerceAtLeast(0.1f),
             android.graphics.Shader.TileMode.CLAMP,
         )
-        if (!lens) blur.asComposeRenderEffect()
+        if (shader==null) blur.asComposeRenderEffect()
         else {
-            val shader = android.graphics.RuntimeShader(OPTIC)
             val radius = min(r, min(w,h)/2).coerceAtLeast(1f)
             shader.setFloatUniform("extent", w/2,h/2)
             shader.setFloatUniform("radius", radius)
@@ -144,6 +144,8 @@ fun Glass(
     val dark = MaterialTheme.colorScheme.background.luminance() < .4f
     val shape = RoundedCornerShape(radius)
     val density = androidx.compose.ui.platform.LocalDensity.current.density
+    val shader=remember(lens,layer){if(lens&&layer!=null&&Build.VERSION.SDK_INT>=33)
+        runCatching{android.graphics.RuntimeShader(OPTIC)}.getOrNull() else null}
     var origin by remember { mutableStateOf(Offset.Zero) }
     var bounds by remember { mutableStateOf(IntSize.Zero) }
     val effect =
@@ -152,12 +154,12 @@ fun Glass(
                 frost(
                     bounds.width.toFloat(), bounds.height.toFloat(), density * radius.value,
                     density * (if (lifted) 1.4f else if (reader) 3.6f else 5.2f),
-                    lens, dark, reader, lifted,
+                    shader, dark, reader, lifted,
                 )
             else null
         }
     val tint =
-        if (reader) Color(0xff111017).copy(alpha = if (effect == null) .78f else if(!lens) .56f else .25f)
+        if (reader) Color(0xff111017).copy(alpha = if (effect == null) .78f else if(shader==null) .56f else .25f)
         else (if(dark) Color(0xff26242b) else Color(0xfffffdf9)).copy(
             alpha=if(effect==null) .90f else if(lifted) .12f else if(dark) .20f else .36f
         )
@@ -189,6 +191,37 @@ fun Glass(
             ), shape,
         ))
         content()
+    }
+}
+
+/** Real backdrop blur, feathered by a layer alpha mask; static fallback avoids GPU work. */
+@Composable
+fun ProgressiveEdgeVeil(modifier:Modifier,progress:Float){
+    val layer=Backdrop.current
+    val quality=Quality.current
+    val background=MaterialTheme.colorScheme.background
+    var origin by remember{mutableStateOf(Offset.Zero)}
+    val density=androidx.compose.ui.platform.LocalDensity.current.density
+    val blur=remember(quality,density,layer){
+        if(layer!=null&&quality!=2)runCatching{
+            android.graphics.RenderEffect.createBlurEffect(7f*density,7f*density,android.graphics.Shader.TileMode.CLAMP).asComposeRenderEffect()
+        }.getOrNull()else null
+    }
+    val alpha=progress.coerceIn(0f,1f)
+    if(layer==null||blur==null){
+        Box(modifier.background(Brush.verticalGradient(listOf(background.copy(alpha=.88f*alpha),Color.Transparent))))
+    } else Box(modifier.onGloballyPositioned{origin=it.positionInRoot()}
+        .graphicsLayer{compositingStrategy=androidx.compose.ui.graphics.CompositingStrategy.Offscreen}
+        .drawWithContent{
+            drawContent()
+            drawRect(Brush.verticalGradient(listOf(Color.White.copy(alpha=alpha),Color.Transparent)),
+                blendMode=BlendMode.DstIn)
+        }){
+        Box(Modifier.matchParentSize().graphicsLayer{renderEffect=blur;clip=true}.drawBehind{
+            if(drawContext.canvas.nativeCanvas.isHardwareAccelerated)
+                translate(-origin.x,-origin.y){drawLayer(layer)}
+        })
+        Box(Modifier.matchParentSize().background(background.copy(.23f)))
     }
 }
 

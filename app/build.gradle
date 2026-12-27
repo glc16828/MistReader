@@ -12,7 +12,7 @@ android {
         applicationId 'cn.mist.reader.next'
         minSdk 34
         targetSdk 35
-        versionCode 5
+        versionCode 6
         versionName '3.1.0'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
@@ -20,6 +20,18 @@ android {
         debug {
             applicationIdSuffix '.preview'
             versionNameSuffix '-preview'
+        }
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+        preview {
+            initWith release
+            applicationIdSuffix '.preview'
+            versionNameSuffix '-preview'
+            signingConfig signingConfigs.debug
+            matchingFallbacks = ['release']
         }
     }
     compileOptions {

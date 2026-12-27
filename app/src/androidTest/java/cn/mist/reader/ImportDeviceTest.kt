@@ -12,7 +12,7 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class ImportDeviceTest {
     private fun await(scenario: ActivityScenario<Main>, condition: (Library) -> Boolean) {
-        val deadline = System.currentTimeMillis() + 20_000L
+        val deadline = System.currentTimeMillis() + 45_000L
         do {
             var ready = false
             scenario.onActivity { ready = condition(it.lib) }
@@ -68,4 +68,34 @@ class ImportDeviceTest {
             await(activity) { it.providers.none { p -> p.name == name } }
         }
     }
+    @Test
+    fun largeProviderPackPersistsAfterRecreation() {
+        val prefix = "大包回归-" + System.currentTimeMillis() + "-"
+        ActivityScenario.launch(Main::class.java).use { activity ->
+            await(activity) { it.ready }
+            // 848 synthetic records, similar to the large import size, with no live sources.
+            val data = (0 until 848).map { i ->
+                fixture(prefix + i) + ("sourceRemark" to "本地测试".repeat(300))
+            }
+            activity.onActivity { host ->
+                host.lib.go(Screen.Sources)
+                val input = File(host.cacheDir, "large-provider-regression.json")
+                input.writeText(Gson().toJson(data))
+                host.lib.prepareSourceImport(Uri.fromFile(input))
+            }
+            await(activity) { !it.importing && it.previewSources.size == 848 }
+            activity.onActivity { it.lib.confirmSourceImport() }
+            await(activity) { !it.importing && it.providers.count { p -> p.name.startsWith(prefix) } == 848 }
+            androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+            activity.recreate()
+            await(activity) { it.ready && it.providers.count { p -> p.name.startsWith(prefix) } == 848 }
+            activity.onActivity { host ->
+                host.lib.go(Screen.Sources)
+                assertTrue(host.lib.providers.filter { it.name.startsWith(prefix) }.none { it.active })
+                host.lib.persistSources(host.lib.providers.filterNot { it.name.startsWith(prefix) })
+            }
+            await(activity) { it.providers.none { p -> p.name.startsWith(prefix) } }
+        }
+    }
+
 }

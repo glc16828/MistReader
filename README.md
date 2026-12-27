@@ -15,7 +15,7 @@ Android 14（API 34）及以上的漫画阅读器。支持本地导入、自定�
 
 ## 3.1 更新
 
-- Android 14+：重新设计玻璃折射和高光、按压回弹、悬浮导航、页面过渡、分组设置、深色与低能耗选项。实际帧率依赖设备。
+- Android 14+：重新设计玻璃折射和高光、按压回弹、悬浮导航、封面至详情的位置与尺寸过渡、锚点玻璃菜单、渐进式边缘模糊、分组设置、深色与低能耗选项。实际帧率依赖设备。
 - 启动图标可切换「雾页」与「暖狐」，包含 Android 自适应与系统主题图层。
 - 图源导入可预览、分组、导出、批量检查。文件先原子保存成功，再更新界面；支持受限的声明式规则，具体兼容范围见 [图源格式](docs/sources.md)。不执行第三方 JavaScript、Java 桥接或未知解码器。
 - 阅读器增加双页与纵向分页、单双页布局、双击缩放、图像边缘裁切/滤镜、可调整触控区域、画页预览、阅读配置和预加载。跨页续读保留偏移位置；宽图可选择左半或右半。
@@ -42,14 +42,14 @@ Android 14（API 34）及以上的漫画阅读器。支持本地导入、自定�
 
 ```sh
 python tests/smoke.py
-./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
+./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:assemblePreview
 # 使用 Android 14+ 模拟器或已连接测试设备运行导入回归测试
 ./gradlew :app:connectedDebugAndroidTest
 ```
 
 Windows 使用 gradlew.bat。项目检查、JUnit 规则测试和 Robolectric 界面测试均使用本地模拟数据。真机验证建议覆盖光线传感器、刘海屏、音量键、长条图片、旧版迁移和低端设备动画。
 
-GitHub Actions 生成 MistReader-debug 和 MistReader-release-unsigned。后者需要开发者自行签名。项目不包含签名密钥。自动构建的预览调试包使用独立应用 ID `cn.mist.reader.next.preview`，可以和正式版并存；正式版本仍使用原 ID 和维护者签名。不要卸载已有正式版来测试预览。
+GitHub Actions 生成 MistReader-debug、R8 精简的 MistReader-compact-preview 和 MistReader-release-unsigned。后者需要开发者自行签名。项目不包含签名密钥。自动构建的预览调试包使用独立应用 ID `cn.mist.reader.next.preview`，可以和正式版并存；正式版本仍使用原 ID 和维护者签名。不要卸载已有正式版来测试预览。
 
 ## 维护
 

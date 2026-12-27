@@ -11,6 +11,11 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.activity.BackEventCompat
 import androidx.compose.ui.input.nestedscroll.*
 import androidx.compose.ui.unit.Velocity
 import android.content.ComponentName
@@ -178,36 +183,45 @@ fun request(l: Library, path: String): ImageRequest {
 }
 
 @Composable
-fun Cover(l: Library, b: Book, mod: Modifier) {
+fun Cover(l: Library, b: Book, mod: Modifier, morphKey:String?=null) {
     val path =
         if (b.sid.isEmpty() || l.providers.any { it.id == b.sid && it.active }) b.cover else ""
     AsyncImage(
         remember(path) { request(l, path) },
         b.title,
         imageLoader = l.host.images,
-        modifier = mod.background(MaterialTheme.colorScheme.surfaceVariant),
+        modifier = sharedCoverModifier(morphKey).then(mod).background(MaterialTheme.colorScheme.surfaceVariant),
         contentScale = ContentScale.Crop,
     )
 }
 
 @Composable
 fun BookTile(l: Library, b: Book, onOpen:(()->Unit)?=null,
-             selected:Boolean=false,onSelect:(()->Unit)?=null) {
+             selected:Boolean=false,onSelect:(()->Unit)?=null,anchorArea:String="grid") {
     val last=l.history.find {it.book.id==b.id}
     val meta=l.bookMeta[b.id]
+    val morphKey=coverKey(b,anchorArea)
+    val coverRoute=LocalCoverRoute.current
+    val menuHost=LocalGlassMenu.current
+    var anchor by remember{mutableStateOf(Rect.Zero)}
     var menu by remember {mutableStateOf(false)}
+    val actions=bookActions(l,b,morphKey,coverRoute,onSelect)
     val interaction=remember{MutableInteractionSource()}
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(if(pressed && !l.reduce) .965f else 1f,spring(.76f,450f),label="封面按压")
     Column(
         Modifier.fillMaxWidth().graphicsLayer{scaleX=scale;scaleY=scale}.clip(rounded)
             .combinedClickable(interactionSource=interaction,indication=null,
-                onClick={onOpen?.invoke() ?: l.open(b)},
-                onLongClick={if(l.touch)l.host.window.decorView.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
-                    onSelect?.invoke() ?: run{menu=true}}),
+                onClick={onOpen?.invoke() ?: run{coverRoute?.select(morphKey,b);l.open(b)}},
+                onLongClick={
+                    if(l.touch)l.host.window.decorView.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                    if(onSelect!=null&&onOpen!=null)onSelect()
+                    else if(menuHost!=null&&anchor.width>0f&&anchor.height>0f)menuHost.show(anchor,b.title,actions)
+                    else menu=true
+                }),
     ) {
-        Box {
-            Cover(l,b,Modifier.fillMaxWidth().aspectRatio(.76f).clip(RoundedCornerShape(17.dp)))
+        Box(Modifier.onGloballyPositioned{anchor=it.boundsInRoot()}) {
+            Cover(l,b,Modifier.fillMaxWidth().aspectRatio(.76f).clip(RoundedCornerShape(17.dp)),morphKey)
             if(last!=null)
                 Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(4.dp).background(Color.Black.copy(.20f))) {
                     Box(Modifier.fillMaxWidth(((last.page+1f)/last.total.coerceAtLeast(1)).coerceIn(0f,1f))
@@ -220,16 +234,8 @@ fun BookTile(l: Library, b: Book, onOpen:(()->Unit)?=null,
             if(selected) Box(Modifier.align(Alignment.TopStart).padding(6.dp).size(28.dp).clip(CircleShape)
                 .background(accent),contentAlignment=Alignment.Center){Icon(Icons.Rounded.Check,"已选择",tint=Color.White)}
             DropdownMenu(expanded=menu,onDismissRequest={menu=false},modifier=Modifier.background(card)) {
-                DropdownMenuItem(text={Text("查看详情")},leadingIcon={Icon(Icons.Rounded.AutoStories,null)},
-                    onClick={menu=false;l.open(b)})
-                if(last!=null)DropdownMenuItem(text={Text("继续阅读")},leadingIcon={Icon(Icons.Rounded.PlayArrow,null)},
-                    onClick={menu=false;l.open(b,true)})
-                if(l.shelf.none{it.id==b.id})DropdownMenuItem(text={Text("加入书架")},
-                    leadingIcon={Icon(Icons.Rounded.Add,null)},onClick={
-                    menu=false;l.shelf=listOf(b)+l.shelf;l.keep("shelf",l.shelf);l.notify("已加入书架")
-                }) else listOf("待看","在看","已完结").forEach { status ->
-                    DropdownMenuItem(text={Text("标为$status")},onClick={menu=false;l.setStatus(listOf(b),status)})
-                }
+                actions.forEach{action->DropdownMenuItem(text={Text(action.label)},leadingIcon={Icon(action.icon,null)},
+                    onClick={menu=false;action.run()})}
             }
         }
         Spacer(Modifier.height(7.dp))
@@ -310,6 +316,11 @@ fun Home(l: Library) {
             ) {
                 itemsIndexed(books, key = { _, b -> b.id }) { i, b ->
                     val r = l.history.find { it.book.id == b.id }
+                    val morphKey=coverKey(b,"hero")
+                    val coverRoute=LocalCoverRoute.current
+                    val menuHost=LocalGlassMenu.current
+                    var anchor by remember{mutableStateOf(Rect.Zero)}
+                    val actions=bookActions(l,b,morphKey,coverRoute)
                     Box(
                         Modifier.widthIn(max = 310.dp)
                             .fillParentMaxWidth(.71f)
@@ -328,9 +339,16 @@ fun Home(l: Library) {
                                 }
                             }
                             .clip(RoundedCornerShape(26.dp))
-                            .clickable { l.open(b, r != null) }
+                            .onGloballyPositioned{anchor=it.boundsInRoot()}
+                            .combinedClickable(
+                                onClick={coverRoute?.select(morphKey,b);l.open(b,r!=null)},
+                                onLongClick={
+                                    if(l.touch)l.host.window.decorView.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                                    if(menuHost!=null&&anchor.width>0f&&anchor.height>0f)menuHost.show(anchor,b.title,actions)
+                                }
+                            )
                     ) {
-                        Cover(l, b, Modifier.fillMaxSize())
+                        Cover(l, b, Modifier.fillMaxSize(),morphKey)
                         Box(
                             Modifier.matchParentSize()
                                 .background(
@@ -387,7 +405,7 @@ fun Home(l: Library) {
                     contentPadding = PaddingValues(horizontal = 19.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    items(l.shelf.take(10)) { b -> Box(Modifier.width(113.dp)) { BookTile(l, b) } }
+                    items(l.shelf.take(10)) { b -> Box(Modifier.width(113.dp)) { BookTile(l, b,anchorArea="recent-shelf") } }
                 }
             }
         }
@@ -401,7 +419,7 @@ fun Home(l: Library) {
             if(l.newUpdates.isEmpty())item{ Box(inset){Hint(if(l.updating)"正在检查书架…" else "暂无新章节")} }
             else item {
                 LazyRow(contentPadding=PaddingValues(horizontal=19.dp),horizontalArrangement=Arrangement.spacedBy(12.dp)) {
-                    items(l.newUpdates,key={it.id}){ b->Box(Modifier.width(113.dp)){BookTile(l,b)} }
+                    items(l.newUpdates,key={it.id}){ b->Box(Modifier.width(113.dp)){BookTile(l,b,anchorArea="recent-updates")} }
                 }
             }
         }
@@ -530,16 +548,18 @@ fun History(l: Library) {
             verticalArrangement = Arrangement.spacedBy(9.dp),
         ) {
             items(l.history, key = { it.book.id }) { r ->
+                val morphKey=coverKey(r.book,"history")
+                val route=LocalCoverRoute.current
                 Row(
                     Modifier.fillMaxWidth()
                         .clip(rounded)
                         .background(card)
-                        .clickable { l.open(r.book, true) }
+                        .clickable { route?.select(morphKey,r.book);l.open(r.book, true) }
                         .padding(10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Cover(l, r.book, Modifier.size(54.dp, 72.dp).clip(RoundedCornerShape(11.dp)))
+                    Cover(l, r.book, Modifier.size(54.dp, 72.dp).clip(RoundedCornerShape(11.dp)),morphKey)
                     Column(Modifier.weight(1f)) {
                         Line(r.book.title, true)
                         Small("${r.chapter.name} · ${r.page+1} / ${r.total} 页")
@@ -1069,11 +1089,18 @@ private fun PageBody(l:Library,page:Screen){
 fun Root(l: Library) {
     var backProgress by remember{mutableFloatStateOf(0f)}
     var gestureActive by remember{mutableStateOf(false)}
-    BackHandler(enabled=l.screen==Screen.Home||l.sheet.isNotEmpty()){l.back()}
-    PredictiveBackHandler(enabled=l.screen!=Screen.Home&&l.sheet.isEmpty()) { events ->
+    val coverRoute=remember{CoverRoute()}
+    val glassMenu=remember{GlassMenuHost()}
+    val layoutSign=if(LocalLayoutDirection.current==LayoutDirection.Rtl)-1 else 1
+    var swipeSign by remember{mutableFloatStateOf(layoutSign.toFloat())}
+    BackHandler(enabled=glassMenu.entry==null&&(l.screen==Screen.Home||l.sheet.isNotEmpty())){l.back()}
+    PredictiveBackHandler(enabled=glassMenu.entry==null&&l.screen!=Screen.Home&&l.sheet.isEmpty()) { events ->
         try {
             gestureActive=true
-            events.collect { event->backProgress=event.progress.coerceIn(0f,1f) }
+            events.collect { event->
+                swipeSign=if(event.swipeEdge==BackEventCompat.EDGE_RIGHT)-1f else 1f
+                backProgress=event.progress.coerceIn(0f,1f)
+            }
             l.back()
         } catch (_: CancellationException) {
             // The same destination remains selected; the spring animates to rest.
@@ -1084,7 +1111,7 @@ fun Root(l: Library) {
     SystemDisplay(l)
     val holder=rememberSaveableStateHolder()
     var compact by remember{mutableFloatStateOf(0f)}
-    LaunchedEffect(l.screen){compact=0f}
+    LaunchedEffect(l.screen,l.reduce){compact=0f;glassMenu.clear();coverRoute.navigate(l.screen,l.current,l.reduce)}
     val scroll=remember{
         object:NestedScrollConnection {
             override fun onPostScroll(consumed:Offset,available:Offset,source:NestedScrollSource):Offset {
@@ -1106,7 +1133,7 @@ fun Root(l: Library) {
             }
         }
         else if(l.screen==Screen.Reader)Box(Modifier.graphicsLayer{
-            if(!l.reduce)translationX=size.width*track
+            if(!l.reduce)translationX=size.width*track*swipeSign
         }){Reader(l)}
         else Layered(l,
             body={
@@ -1115,7 +1142,7 @@ fun Root(l: Library) {
                     val preview=if(l.screen==Screen.Detail)l.previous else Screen.Home
                     if(track>.001f && l.screen!=Screen.Home && preview!=l.screen && !l.reduce)
                         Box(Modifier.fillMaxSize().background(background).graphicsLayer{
-                            translationX=-(1f-track)*size.width*.25f
+                            translationX=-(1f-track)*size.width*.25f*swipeSign
                         }.clearAndSetSemantics{}.safeDrawingPadding(),contentAlignment=Alignment.TopCenter){
                             Box(Modifier.widthIn(max=840.dp).fillMaxSize()){PageBody(l,preview)}
                         }
@@ -1127,19 +1154,21 @@ fun Root(l: Library) {
                             else {
                                 val pop=targetState in rootTabs || initialState==Screen.Detail&&targetState==l.previous
                                 if(pop){
-                                    (slideInHorizontally(spring(.94f,500f)){ -it/3 }+fadeIn(tween(160))) togetherWith
-                                        (slideOutHorizontally(spring(.93f,500f)){it}+fadeOut(tween(240)))
+                                    (slideInHorizontally(spring(.94f,500f)){ -it*layoutSign/3 }+fadeIn(tween(160))) togetherWith
+                                        (slideOutHorizontally(spring(.93f,500f)){it*layoutSign}+fadeOut(tween(240)))
                                 } else {
-                                    (slideInHorizontally(spring(.94f,500f)){it}+fadeIn(tween(120))) togetherWith
-                                        (slideOutHorizontally(spring(.95f,500f)){-it/3}+fadeOut(tween(230)))
+                                    (slideInHorizontally(spring(.94f,500f)){it*layoutSign}+fadeIn(tween(120))) togetherWith
+                                        (slideOutHorizontally(spring(.95f,500f)){-it*layoutSign/3}+fadeOut(tween(230)))
                                 }
                             }
                         },
                         modifier=Modifier.fillMaxSize().graphicsLayer{
-                            if(!l.reduce)translationX=size.width*track
+                            if(!l.reduce)translationX=size.width*track*swipeSign
                         },
                         label="页面动效"
                     ){page->
+                        CompositionLocalProvider(LocalCoverPage provides page.name,
+                            LocalCoverRoute provides coverRoute, LocalGlassMenu provides glassMenu){
                         Box(Modifier.fillMaxSize().background(background).safeDrawingPadding(),contentAlignment=Alignment.TopCenter){
                             Box(Modifier.widthIn(max=840.dp).fillMaxSize()){
                                 holder.SaveableStateProvider(if(page==Screen.Detail)"book:"+l.current.id else page.name){
@@ -1147,17 +1176,19 @@ fun Root(l: Library) {
                                 }
                             }
                         }
+                        }
                     }
                 }
             },
             overlay={
                 Box(Modifier.fillMaxSize()){
                     if(compact>.01f && l.screen in rootTabs){
-                        Box(Modifier.align(Alignment.TopCenter).fillMaxWidth().height(34.dp)
-                            .background(Brush.verticalGradient(listOf(background.copy(alpha=.88f*compact),Color.Transparent))))
+                        ProgressiveEdgeVeil(Modifier.align(Alignment.TopCenter).fillMaxWidth().height(58.dp),compact)
                     }
                     if(l.screen in rootTabs)Dock(l,Modifier.align(Alignment.BottomCenter),compact)
                     if(l.importing||l.sourcesSaving)LinearProgressIndicator(Modifier.align(Alignment.TopCenter).statusBarsPadding().fillMaxWidth())
+                    CoverMorph(l,coverRoute,Modifier.matchParentSize())
+                    AnchoredGlassMenu(glassMenu,Modifier.matchParentSize())
                 }
             })
     }
