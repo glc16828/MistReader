@@ -9,8 +9,8 @@ requests = []
 errors = []
 sample = {
     "bookSourceName": "测试", "bookSourceUrl": "https://test.invalid",
-    "ruleSearchUrl": "https://test.invalid/search?q=searchKey&p=searchPage",
-    "ruleSearchList": "$.books", "ruleSearchName": "$.title",
+    "ruleSearchUrl": "/search?q={{searchKey}}&p={{searchPage}}",
+    "ruleSearchList": "$['books']", "ruleSearchName": "$.title",
     "ruleSearchNoteUrl": "$.url", "ruleChapterList": "li",
     "ruleChapterName": "a@text", "ruleContentUrl": "a@href",
     "ruleBookContent": "img@src", "active": True,
@@ -52,17 +52,35 @@ with sync_playwright() as pw:
     page.route("**/*", serve)
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.on("dialog", lambda dialog: dialog.accept())
+    page.add_init_script("""
+        window.Mist = {
+          settings(){}, theme(){}, lens(){}, feedback(){}, reduceMotion(){return false},
+          immersive(v){window.fullscreenTest=v}, volumeEnabled(v){window.volumeTest=v}
+        };
+    """)
     page.goto("https://reader.invalid/index.html")
     until("!!db")
     assert page.evaluate("sources.length") == 0
     page.locator(".hero").first.click()
     page.locator(".primary").click()
     page.wait_for_selector("#paper")
-    page.evaluate("jump(2);mode();back();back()")
+    page.evaluate("jump(2);mode();toggleMark();readerSettings();setLight(72);chooseMode(2)")
+    assert page.evaluate("chapterMarks().length===1 && ls.rtl==='1' && ls.dim==='28'")
+    page.evaluate("readerPreference('volume',true);setReaderVolume(true);volumeStep(-1)")
+    until("pos===1 && volumeTest && fullscreenTest")
+    page.evaluate("gotoMark(0)")
+    until("pos===2")
+    page.evaluate("back();favorite();back()")
+    assert page.evaluate("!volumeTest && !fullscreenTest && shelf.length===1")
     page.reload()
     page.locator(".mini").click()
     until("view==='reader' && pos===2 && single")
-    page.evaluate("back();back()")
+    page.evaluate("back();go(1)")
+    page.get_by_text("书签",exact=True).click()
+    assert page.locator(".tile").count()==1
+    page.fill("#shelfQuery","不存在")
+    assert page.locator(".tile").count()==0
+    page.evaluate("go(0)")
     bar = page.locator("nav").bounding_box()
     x, y = bar["x"], bar["y"] + 22
     page.mouse.move(x + 27, y)
@@ -84,12 +102,22 @@ with sync_playwright() as pw:
     page.get_by_text("云海", exact=True).click()
     page.get_by_text("第一话", exact=True).click()
     until("document.querySelector('#paper img')?.naturalWidth>0")
-    page.evaluate("back();go(3)")
+    page.evaluate("back();openOfflineSheet()")
+    page.locator("#offline-actions .primary").click()
+    until("offlineStore.records.size===1 && !offlineTask")
+    page.evaluate("closeOfflineSheet();go(3)")
     page.get_by_text("清空", exact=True).click()
     page.reload()
     until("!!db")
     assert page.evaluate("sources.length") == 0
-    assert requests == ["/rules", "/search", "/book", "/one"]
+    page.evaluate("openDownloads()")
+    page.locator("#offline-items .grow").first.click()
+    until("view==='reader' && pages[0]?.startsWith('blob:') && document.querySelector('#paper img')?.naturalWidth>0")
+    assert page.evaluate("!ls.recent.includes('blob:')")
+    page.evaluate("back();openDownloads()")
+    page.get_by_text("清空下载",exact=True).click()
+    until("offlineStore.records.size===0 && offlineLinks.size===0")
+    assert requests == ["/rules", "/search", "/book", "/one", "/one"]
     assert not errors, errors
     print("PASS offline, resume, drag, source import, search, reader, clear")
     browser.close()

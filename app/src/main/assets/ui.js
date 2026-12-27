@@ -11,6 +11,8 @@ const esc = (s) =>
       ],
   );
 const icons = {
+  preferences:
+    "M3 7H7M12 7H21M3 17H12M17 17H21M12 7a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0M17 17a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0",
   home: "M3 10L12 2L21 10V21H15V14H9V21H3Z",
   books: "M3 4H7V20H3ZM10 4V20M14 5L18 4L22 19L18 20Z",
   time: "M3 12A9 9 0 1 0 12 3A9 9 0 0 0 3 12M12 7V12L16 14",
@@ -92,6 +94,7 @@ function localBook(id, title, items) {
     .sort((a, b) => a[0].localeCompare(b[0], "zh", { numeric: true }))
     .map((a) => "/local/" + id + "/" + a[1]);
   let b = { id, title, source: "本地", cover: pages[0], pages, local: true };
+  resetShelf();
   shelf.unshift(b);
   save();
   go(1);
@@ -118,6 +121,12 @@ function head() {
     "<header><h1>" +
     tabs[tab] +
     "</h1><div class=line>" +
+    (tab === 0 && window.Mist?.settings
+      ? '<button class=circle aria-label="偏好设置" onclick="Mist.settings()">' +
+        ic("preferences") +
+        "</button>"
+      : "") +
+    (tab === 1 ? btn("download", "openDownloads()") : "") +
     btn("plus", "imports()") +
     btn(ls.dark === "1" ? "sun" : "moon", "change()") +
     "</div></header>"
@@ -200,6 +209,14 @@ function row(icon, title, sub, fn) {
   );
 }
 function start(v) {
+  window.Mist?.lens?.(0, 0, 0, 0);
+  if (view === "reader" && v !== "reader") {
+    window.Mist?.immersive?.(false);
+    window.setReaderVolume?.(false);
+  }
+  window.releaseOfflinePages?.();
+  document.body.dataset.view = v;
+
   serial++;
   view = v;
   refs = [];
@@ -210,8 +227,10 @@ function start(v) {
   scrollTo(0, 0);
 }
 function go(i) {
+  if (view === "main" && tab !== i) window.Mist?.feedback?.();
   start("main");
   tab = i;
+  document.body.dataset.tab = i;
   offset = 0;
   main.innerHTML = head();
   if (i === 0) {
@@ -219,10 +238,12 @@ function go(i) {
     main.innerHTML +=
       sec(
         h < 6 ? "夜深了" : h < 12 ? "早上好" : h < 18 ? "下午好" : "晚上好",
-        "<span class=small>原创短漫</span>",
+        historyList.length
+          ? '<button class=red onclick="go(2)">继续阅读 ›</button>'
+          : "<span class=small>原创短漫</span>",
       ) +
       "<div class=rail>" +
-      samples
+      homeBooks()
         .map(
           (b) =>
             "<button class=hero " +
@@ -230,27 +251,16 @@ function go(i) {
             ">" +
             img(b) +
             '<div class="caption line"><div class=grow><b>' +
-            b.title +
+            esc(b.title) +
             "</b><span>" +
-            b.source +
-            "　·　全 4 页</span></div><div class=circle>" +
+            esc(homeMeta(b)) +
+            "</span></div><div class=circle>" +
             ic("book") +
             "</div></div></button>",
         )
         .join("") +
       "</div>" +
-      sec(
-        shelf.length ? "最近收藏" : "短漫精选",
-        shelf.length ? '<button class=red onclick="go(1)">全部 ›</button>' : "",
-      ) +
-      grid(
-        shelf.length
-          ? shelf.slice(0, 6)
-          : [samples[2], samples[0], samples[1]].map((b, i) => ({
-              ...b,
-              cover: ["p01.jpg", "p12.jpg", "p22.jpg"][i],
-            })),
-      ) +
+      homeSection() +
       "<div class=box>" +
       row(
         "source",
@@ -260,44 +270,17 @@ function go(i) {
           : "导入异次元图源，搜索更多漫画",
         "go(3)",
       ) +
-      row("download", "本地导入", "CBZ、ZIP 或多张图片", "imports()") +
+      row("books", "本地导入", "CBZ、ZIP 或多张图片", "imports()") +
+      row(
+        "download",
+        "离线下载",
+        "查看已保存的章节与存储占用",
+        "openDownloads()",
+      ) +
       "</div>";
   }
-  if (i === 1)
-    main.innerHTML +=
-      sec("我的收藏", "<span class=small>" + shelf.length + " 部</span>") +
-      (shelf.length
-        ? grid(shelf)
-        : empty("books", "书架还是空的", "导入本地漫画", "imports()"));
-  if (i === 2)
-    main.innerHTML += historyList.length
-      ? sec(
-          "最近阅读",
-          '<button class=red onclick="clearRecent()">清空</button>',
-        ) +
-        "<div class=box>" +
-        historyList
-          .map(
-            (b) =>
-              "<button class=row " +
-              action(b) +
-              ">" +
-              img(b) +
-              "<div class=grow><b class=clip>" +
-              esc(b.title) +
-              '</b><span class="small clip">' +
-              esc(b.chapter) +
-              " · " +
-              (b.pos + 1) +
-              " / " +
-              b.count +
-              " 页</span></div>" +
-              ic("arrow") +
-              "</button>",
-          )
-          .join("") +
-        "</div>"
-      : empty("time", "还没有阅读记录", "去看短漫", "go(0)");
+  if (i === 1) drawShelf();
+  if (i === 2) drawHistory();
   if (i === 3) sourcesUI();
   if (i === 4) {
     main.innerHTML +=
@@ -339,6 +322,7 @@ function imports() {
     "<h2>添加漫画</h2><div></div></header><div class=box>" +
     row("books", "漫画压缩包", "选择 ZIP 或 CBZ 文件", "pick(1)") +
     row("download", "从相册导入", "多选图片，按文件名排序", "pick(2)") +
+    row("download", "下载管理", "阅读与管理离线章节", "openDownloads()") +
     row("source", "在线图源", "从链接或文件导入", "go(3)") +
     "</div><p class=small>本地漫画会复制到应用中，移出书架时删除副本。</p>";
 }
@@ -389,7 +373,7 @@ function listSources() {
         let s = sources[i],
           ok = supported(s);
         return (
-          "<button class=row " +
+          '<div class="sourceItem line"><button class=row ' +
           (ok ? "" : "disabled") +
           ' onclick="toggle(' +
           i +
@@ -399,7 +383,9 @@ function listSources() {
           esc(s.bookSourceUrl) +
           "</span></span><span class=red>" +
           (ok ? (s.active ? "已启用" : "启用") : "需专用规则") +
-          "</span></button>"
+          '</span></button><button type=button class="moreSource" aria-label="管理此图源" onclick="manageSource(' +
+          i +
+          ')">•••</button></div>'
         );
       })
       .join("") +
@@ -415,6 +401,7 @@ function toggle(i) {
   s.active = !s.active;
   results = [];
   status = "";
+  searchReport.clear();
   canLoad = false;
   persist();
   listSources();
@@ -425,6 +412,7 @@ function removeAll() {
     canLoad = false;
     results = [];
     status = "";
+    searchReport.clear();
     persist();
     go(3);
   }
@@ -437,6 +425,7 @@ function showResults() {
     "<p class=small>" +
     esc(status) +
     "</p>" +
+    (query ? searchBreakdown() : "") +
     grid(query ? results : samples) +
     (canLoad
       ? '<button class=pill style="display:block;margin:20px auto" onclick="runSearch(true)">加载更多</button>'
@@ -455,6 +444,7 @@ async function runSearch(more = false) {
     added = 0;
   query = $("#q").value.trim();
   $("#q").blur();
+  if (!more) searchReport.clear();
   let token = ++serial;
   if (!more)
     results = [...shelf.filter((b) => b.pages), ...samples].filter(
@@ -468,13 +458,22 @@ async function runSearch(more = false) {
   showResults();
   await Promise.all(
     a.map(async (s) => {
-      let books = [];
+      let books = [],
+        error = "",
+        began = performance.now();
       try {
         books = await search(s, query, page);
-      } catch {
+      } catch (e) {
+        error = e.message;
         fail++;
       }
       if (serial !== token) return;
+      searchReport.set(s.id, {
+        name: s.bookSourceName,
+        count: books.length,
+        error,
+        elapsed: Math.round(performance.now() - began),
+      });
       for (let b of books)
         if (!results.some((ex) => ex.id === b.id)) {
           results.push(b);
@@ -505,6 +504,9 @@ let reversed = false,
   single = ls.single === "1",
   resumeY = 0;
 function back() {
+  if (typeof closeOfflineSheet === "function" && closeOfflineSheet())
+    return true;
+  if (closeReaderPanel()) return true;
   if (view === "reader") {
     start("detail");
     drawDetail();
@@ -555,51 +557,56 @@ function resume() {
   read(Math.max(i, 0), i >= 0 ? r.pos : 0);
 }
 function drawDetail() {
-  let b = current,
+  const b = current,
     r = recent(b),
-    a = chapters.map((c, i) => i);
-  if (reversed) a.reverse();
+    marks = chapterMarks();
+  const canResume = r && chapters.some((c) => c.url === r.chapterUrl);
+  const summary = [b.author, b.source, b.pages ? b.pages.length + " 页" : ""]
+    .filter(Boolean)
+    .join(" · ");
   main.innerHTML =
-    '<div style="position:absolute;inset:0;overflow:hidden;height:360px;z-index:-1">' +
+    "<div class=reader-cover>" +
     img(b, "tint") +
     "</div><header>" +
     btn("back", "back()") +
+    "<div class=line>" +
+    (marks.length
+      ? readerControl("markList", "查看书签", "marksPanel()", "class=circle")
+      : "") +
     btn(has(b) ? "check" : "plus", "favorite()") +
-    "</header><div class=center>" +
+    '</div></header><div class="center reader-intro">' +
     img(b, "poster") +
     "<h2>" +
     esc(b.title) +
-    "</h2><p class=small>" +
-    esc(
-      [b.author, b.source, b.pages ? b.pages.length + " 页" : ""]
-        .filter(Boolean)
-        .join(" · "),
-    ) +
-    '</p><button class=primary style="margin:16px 0;width:75%" onclick="resume()">' +
-    (r ? "继续阅读 · 第 " + (r.pos + 1) + " 页" : "开始阅读") +
-    "</button></div><p class=small>" +
+    '</h2><p class="small clip">' +
+    esc(summary) +
+    "</p>" +
+    '<button class="primary clip" onclick="resume()">' +
+    (canResume ? "继续阅读 · 第 " + (r.pos + 1) + " 页" : "开始阅读") +
+    "</button>" +
+    (canResume
+      ? '<div class=reader-fraction><span style="width:' +
+        Math.min(100, (100 * (r.pos + 1)) / r.count) +
+        '%"></span></div>'
+      : "") +
+    (typeof offlineButton === "function" ? offlineButton(b, chapters) : "") +
+    '</div><p class="small reader-description">' +
     esc(b.intro) +
     "</p>" +
     sec(
-      "目录 · " + a.length,
-      '<button class=red onclick="reversed=!reversed;drawDetail()">' +
-        (reversed ? "恢复顺序" : "倒序") +
-        "</button>",
+      "目录 · " + chapters.length,
+      chapters.length > 1
+        ? '<button id=sortChapters class=red onclick="sortChapters()">' +
+            readerIcon("sort") +
+            (reversed ? "恢复顺序" : "倒序") +
+            "</button>"
+        : "",
     ) +
-    "<div class=chapters>" +
-    a
-      .map(
-        (i) =>
-          '<button class="clip ' +
-          (r && r.chapterUrl === chapters[i].url ? "red" : "") +
-          '" onclick="read(' +
-          i +
-          ')">' +
-          esc(chapters[i].name) +
-          "</button>",
-      )
-      .join("") +
-    "</div>";
+    (chapters.length > 18
+      ? '<input id=chapterSearch class=field type=search placeholder="搜索章节" oninput="filterDirectory(this.value)">'
+      : "") +
+    "<div class=chapters id=chapterGrid></div>";
+  filterDirectory();
 }
 function favorite() {
   let b = current;
@@ -608,6 +615,7 @@ function favorite() {
     shelf = shelf.filter((x) => x.id !== b.id);
     if (b.local) {
       Mist.remove(b.id);
+      updateMarks([]);
       historyList = historyList.filter((x) => x.id !== b.id);
       results = results.filter((x) => x.id !== b.id);
     }
@@ -623,7 +631,9 @@ function favorite() {
 }
 async function read(i, p = 0) {
   if (i < 0 || i >= chapters.length) return toast("已到章节边界");
+  setReaderVolume(false);
   start("reader");
+  window.Mist?.immersive?.(true);
   document.body.classList.add("reading");
   ci = i;
   let token = serial;
@@ -632,8 +642,9 @@ async function read(i, p = 0) {
   try {
     let a = await pagesOf(current, chapters[i]);
     if (token !== serial) return;
+    if (!a.length) throw Error("暂无可读画页");
     pages = a;
-    pos = Math.min(p, a.length - 1);
+    pos = Math.max(0, Math.min(p, a.length - 1));
     renderReader();
   } catch (e) {
     if (token === serial)
@@ -643,13 +654,15 @@ async function read(i, p = 0) {
 }
 function track() {
   if (!$("#progress")) return;
-  $("#progress").textContent = pos + 1 + " / " + pages.length;
+  showPosition(pos);
+  refreshMark();
   $("#slider").value = pos;
   let c = chapters[ci],
     b = {
       ...current,
       pos,
       count: pages.length,
+      lastReadAt: Date.now(),
       chapter: c.name,
       chapterUrl: c.url,
     };
@@ -657,32 +670,6 @@ function track() {
   save();
 }
 let jumping = false;
-function renderReader() {
-  let c = chapters[ci];
-  main.innerHTML =
-    '<div class=readerbar><button onclick="back()">' +
-    ic("back") +
-    '</button><b class="grow clip">' +
-    esc(current.title) +
-    " · " +
-    esc(c.name) +
-    '</b><button onclick="mode()">' +
-    (single ? "切换条漫" : "切换单页") +
-    '</button></div><div id=paper class="' +
-    (single ? "single" : "") +
-    '" onclick="tap(event)"></div><div class="readerbar bottom"><div class=line><button onclick="read(ci-1)">上一话</button><span class="grow center" id=progress></span><button onclick="read(ci+1)">下一话</button></div><input type=range min=0 max="' +
-    (pages.length - 1) +
-    '" id=slider onchange="jump(+this.value)"><div class=line><button onclick="step(-1)">上一页</button><button class="grow center" onclick="back()">目录</button><button onclick="step(1)">下一页</button></div></div>';
-  if (!single)
-    $("#paper").innerHTML =
-      pages.map((p, i) => "<div class=page>" + pic(i) + "</div>").join("") +
-      '<div class=center style="padding:26px 0 170px"><button class=pill onclick="event.stopPropagation();' +
-      (ci + 1 < chapters.length ? "read(ci+1)" : "back()") +
-      '">' +
-      (ci + 1 < chapters.length ? "下一话" : "已读完 · 返回目录") +
-      "</button></div>";
-  jump(pos);
-}
 function pic(i) {
   return (
     '<img alt="第 ' +
@@ -710,33 +697,55 @@ function mode() {
   renderReader();
 }
 function step(d) {
-  if (pos + d < 0 || pos + d >= pages.length)
+  const p = pos + d;
+  if (p < 0 || p >= pages.length)
     return toast(d < 0 ? "已经是第一页" : "已经是最后一页");
-  jump(pos + d);
+  jump(p);
 }
 function jump(p) {
-  pos = p;
+  if (!$("#paper") || !pages.length) return;
+  pos = Math.max(0, Math.min(p, pages.length - 1));
   jumping = true;
   if (single) {
-    $("#paper").innerHTML = pic(p);
+    $("#paper").innerHTML = pic(pos);
     scrollTo(0, 0);
-  } else document.querySelectorAll(".page")[p].scrollIntoView();
+  } else $("#paper").children[pos].scrollIntoView();
   track();
-  requestAnimationFrame(() => requestAnimationFrame(() => (jumping = false)));
+  requestAnimationFrame(() =>
+    requestAnimationFrame(() => {
+      jumping = false;
+    }),
+  );
 }
 function tap(e) {
-  if (single && e.clientX < innerWidth * 0.3) step(-1);
-  else if (single && e.clientX > innerWidth * 0.7) step(1);
+  if (window.visualViewport?.scale > 1.03) return;
+  const shift = ls.rtl === "1" ? -1 : 1;
+  if (single && e.clientX < innerWidth * 0.3) step(-shift);
+  else if (single && e.clientX > innerWidth * 0.7) step(shift);
   else document.body.classList.toggle("hidden");
 }
 window.addEventListener("scroll", () => {
-  if (jumping || view !== "reader" || single || !$("#paper")) return;
-  let a = document.querySelectorAll(".page"),
-    l = 0,
-    h = a.length - 1;
+  if (
+    jumping ||
+    view !== "reader" ||
+    single ||
+    !$("#paper") ||
+    $("#readerPanel")
+  )
+    return;
+  const a = $("#paper").children;
+  let l = 0,
+    h = pages.length - 1;
+  if (
+    scrollY > 0 &&
+    scrollY + innerHeight >= document.documentElement.scrollHeight - 2
+  )
+    l = h;
+  // In a strip choose the upper visible page. Preserve the target of explicit jumps.
   while (l < h) {
-    let m = (l + h) >> 1;
-    if (a[m].getBoundingClientRect().bottom < innerHeight * 0.45) l = m + 1;
+    const m = (l + h) >> 1;
+    if (a[m].getBoundingClientRect().bottom < Math.min(innerHeight * 0.23, 120))
+      l = m + 1;
     else h = m;
   }
   if (l !== pos) {
@@ -744,22 +753,47 @@ window.addEventListener("scroll", () => {
     track();
   }
 });
-let sx, sy;
+let swipe = null;
 window.addEventListener(
   "touchstart",
   (e) => {
-    sx = e.touches[0].clientX;
-    sy = e.touches[0].clientY;
+    swipe =
+      single &&
+      view === "reader" &&
+      e.touches.length === 1 &&
+      e.target.closest("#paper") &&
+      !e.target.closest("button")
+        ? e.touches[0]
+        : null;
   },
   { passive: true },
 );
-window.addEventListener("touchend", (e) => {
-  if (single && view === "reader" && e.target.closest("#paper")) {
-    let d = e.changedTouches[0].clientX - sx;
-    if (Math.abs(d) > 55 && Math.abs(e.changedTouches[0].clientY - sy) < 60)
-      step(d < 0 ? 1 : -1);
-  }
-});
+window.addEventListener("touchcancel", () => (swipe = null));
+window.addEventListener(
+  "touchend",
+  (e) => {
+    if (!swipe || view !== "reader" || !single) return;
+    let origin = swipe;
+    swipe = null;
+    const pt = e.changedTouches[0],
+      dx = pt.clientX - origin.clientX;
+    if (
+      window.visualViewport?.scale > 1.03 ||
+      e.touches.length ||
+      Math.abs(dx) < 48 ||
+      Math.abs(dx) < Math.abs(pt.clientY - origin.clientY) * 1.3
+    )
+      return;
+    if (e.cancelable) e.preventDefault();
+    step((dx < 0 ? 1 : -1) * (ls.rtl === "1" ? -1 : 1));
+  },
+  { passive: false },
+);
+function refreshAppearance() {
+  document.body.classList.toggle("reduced", !!window.Mist?.reduceMotion?.());
+  window.dispatchEvent(new Event("resize"));
+}
+refreshAppearance();
 theme();
 go(0);
 init();

@@ -6,16 +6,29 @@ const keys =
   "ruleSearchUrl ruleSearchList ruleSearchName ruleSearchNoteUrl ruleChapterList ruleContentUrl ruleBookContent".split(
     " ",
   );
+// Expand only the two supported tokens. Expressions never reach a JS engine.
+function queryUrl(s, q, page) {
+  const template = clean(s.ruleSearchUrl).replace(
+    /\{\{\s*(searchKey|searchPage)\s*\}\}/g,
+    "$1",
+  );
+  if (/\{\{/.test(template)) return "";
+  const url = template
+    .replace(/searchPage/g, page)
+    .replace(/searchKey/g, () => encodeURIComponent(q));
+  return absolute(url, s.bookSourceUrl || undefined);
+}
 function supported(s) {
   return (
     keys.every(
       (k) =>
         typeof s[k] == "string" &&
         s[k].trim() &&
-        !/js:|:_\w+_|<js|@http|@web|java\.|\{\{|@\{|@\w+=/i.test(s[k]),
+        !/js:|:_\w+_|<js|@http|@web|java\.|@\{|@\w+=/i.test(s[k]) &&
+        (k === "ruleSearchUrl" || !s[k].includes("{{")),
     ) &&
     !s.ruleBookContentDecoder &&
-    /^https?:/i.test(s.ruleSearchUrl)
+    !!queryUrl(s, "demo", 1)
   );
 }
 function init() {
@@ -61,9 +74,10 @@ function endpoint(type, url, ref = "") {
     encodeURIComponent(ref)
   );
 }
-async function get(url, ref) {
+async function get(url, ref, signal) {
   let r = await fetch(url === "/rules" ? url : endpoint("get", url, ref), {
     cache: "no-store",
+    signal,
   });
   if (!r.ok) {
     let err = await r.text();
@@ -113,7 +127,8 @@ function clean(r) {
   return String(r || "")
     .split(/@put:|@js:|@header:|@charset:/i)[0]
     .trim()
-    .replace(/^@json:/i, "");
+    .replace(/^@(?:json|xpath|css):/i, "")
+    .trim();
 }
 function parse(t) {
   try {
@@ -129,11 +144,14 @@ function steps(root, r, list) {
     for (let k of r
       .replace(/\.\./g, ".*.")
       .replace(/^\$\.?/, "")
+      .replace(/\[['"]([^'"\].]+)['"]\]/g, ".$1")
       .replace(/\[([*\d]+)\]/g, ".$1")
       .split(".")
       .filter(Boolean))
       nodes = nodes
-        .flatMap((n) => (k === "*" && Array.isArray(n) ? n : [n?.[k]]))
+        .flatMap((n) =>
+          k === "*" && n && typeof n === "object" ? Object.values(n) : [n?.[k]],
+        )
         .filter((n) => n != null);
     return nodes.flat();
   }
@@ -184,7 +202,15 @@ function values(n, rule, list = false) {
   for (let branch of r.split("||")) {
     let a = branch.split("&&").flatMap((p) => {
       try {
-        let [q, from, to] = p.split("#"),
+        // In CSS, a leading # identifies an element. A # after the
+        // attribute still introduces a literal substitution.
+        let boundary = list
+          ? -1
+          : p.indexOf("#", Math.max(1, p.lastIndexOf("@") + 1));
+        let [q, from, to] =
+            boundary < 0
+              ? [p]
+              : [p.slice(0, boundary), ...p.slice(boundary + 1).split("#")],
           arr = steps(n, q.trim(), list);
         if (list) return arr;
         return arr
@@ -207,9 +233,8 @@ function photo(url, base, rule) {
   return u ? endpoint("img", u, h ? h[1] : base) : "";
 }
 async function search(s, q, page = 1) {
-  let url = clean(s.ruleSearchUrl)
-    .replace(/searchKey/g, () => encodeURIComponent(q))
-    .replace(/searchPage/g, page);
+  let url = queryUrl(s, q, page);
+  if (!url) throw Error("搜索地址无效");
   let [t, base] = await get(url, s.bookSourceUrl),
     root = parse(t);
   return values(root, s.ruleSearchList, true)
@@ -236,7 +261,7 @@ function source(b) {
   if (!s.active) throw Error("请先启用对应图源");
   return s;
 }
-async function catalog(b) {
+async function networkCatalog(b) {
   let s = source(b),
     [t, base] = await get(b.url, s.bookSourceUrl),
     root = parse(t);
@@ -265,10 +290,10 @@ async function catalog(b) {
   b.intro = val(root, s.ruleIntroduce).slice(0, 190);
   return chapters;
 }
-async function pagesOf(b, c) {
+async function networkPages(b, c, signal) {
   if (c.pages) return c.pages;
   let s = source(b),
-    [t, base] = await get(c.url, b.url);
+    [t, base] = await get(c.url, b.url, signal);
   let pages = values(parse(t), s.ruleBookContent)
     .map((x) => photo(x, base, s.ruleBookContent))
     .filter(Boolean);

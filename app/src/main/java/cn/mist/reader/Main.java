@@ -4,6 +4,8 @@ import android.app.*;
 import android.content.*;
 import android.net.Uri;
 import android.os.*;
+import android.view.KeyEvent;
+import android.view.View;
 import android.webkit.*;
 import java.io.*;
 import java.net.*;
@@ -15,9 +17,90 @@ public class Main extends Activity {
   WebView w;
   String origin = "https://reader.invalid/";
   int kind;
+  boolean useVolume, fullscreen, darkTheme;
+  LensEffect effect;
+  boolean lensDisabled;
+  SharedPreferences prefs;
+  boolean allowLens;
+
+  @Override
+  protected void onResume() {
+    super.onResume();
+    boolean reduce = prefs.getBoolean("reduce", false);
+    allowLens = !reduce && prefs.getBoolean("lens", true);
+    if (!allowLens && effect != null && Build.VERSION.SDK_INT >= 33) w.setRenderEffect(null);
+    js("window.refreshAppearance && window.refreshAppearance()");
+  }
+
+  void applyBars() {
+    int c = fullscreen ? 0xff090a0e : darkTheme ? 0xff101115 : 0xfffafafa;
+    getWindow().setStatusBarColor(c);
+    getWindow().setNavigationBarColor(c);
+    int icons =
+        darkTheme
+            ? 0
+            : View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+    getWindow()
+        .getDecorView()
+        .setSystemUiVisibility(
+            fullscreen
+                ? View.SYSTEM_UI_FLAG_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                : icons);
+  }
+
+  @Override
+  public void onWindowFocusChanged(boolean focused) {
+    super.onWindowFocusChanged(focused);
+    if (focused && fullscreen) applyBars();
+  }
+
+  @Override
+  public boolean dispatchKeyEvent(KeyEvent event) {
+    int code = event.getKeyCode();
+    if (useVolume && (code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN)) {
+      if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0)
+        js(
+            "window.volumeStep && window.volumeStep("
+                + (code == KeyEvent.KEYCODE_VOLUME_DOWN ? 1 : -1)
+                + ")");
+      return true;
+    }
+    return super.dispatchKeyEvent(event);
+  }
+
+  // Keep newer framework types isolated from devices below API 33.
+  @android.annotation.TargetApi(33)
+  static final class LensEffect {
+    private final android.graphics.RuntimeShader shader;
+
+    LensEffect(Activity a) throws IOException {
+      try (InputStream stream = a.getAssets().open("lens.agsl");
+          Scanner scanner = new Scanner(stream, "UTF-8")) {
+        shader = new android.graphics.RuntimeShader(scanner.useDelimiter("\\A").next());
+      }
+    }
+
+    void draw(WebView view, float x, float y, float width, float height) {
+      if (width <= 0 || height <= 0) {
+        view.setRenderEffect(null);
+        return;
+      }
+      shader.setFloatUniform(
+          "bounds",
+          x * view.getWidth(),
+          y * view.getHeight(),
+          width * view.getWidth(),
+          height * view.getHeight());
+      view.setRenderEffect(
+          android.graphics.RenderEffect.createRuntimeShaderEffect(shader, "surfaceImage"));
+    }
+  }
 
   public void onCreate(Bundle b) {
     super.onCreate(b);
+    prefs = getSharedPreferences("display", MODE_PRIVATE);
     w = new WebView(this);
     setContentView(w);
     WebSettings s = w.getSettings();
@@ -27,6 +110,8 @@ public class Main extends Activity {
     s.setDomStorageEnabled(true);
     s.setAllowFileAccess(false);
     s.setAllowContentAccess(false);
+    w.getSettings().setAllowFileAccessFromFileURLs(false);
+    w.getSettings().setAllowUniversalAccessFromFileURLs(false);
     w.addJavascriptInterface(new Bridge(), "Mist");
     w.setWebChromeClient(new WebChromeClient());
     w.setWebViewClient(
@@ -40,7 +125,11 @@ public class Main extends Activity {
             String p = u.getPath();
             try {
               if (!u.toString().startsWith(origin)) throw new IOException();
-              if (p.equals("/rules")) return response("text/plain", openFileInput("rules"));
+              if (p.equals("/rules")) {
+                FileInputStream rules = openFileInput("rules");
+                deleteFile("rules");
+                return response("text/plain", rules);
+              }
               if (p.equals("/get") || p.equals("/img")) return get(u, p.equals("/img"));
               if (p.matches("/local/[0-9]+/[0-9]+"))
                 return response(
@@ -76,13 +165,65 @@ public class Main extends Activity {
 
   public class Bridge {
     @JavascriptInterface
+    public boolean reduceMotion() {
+      return prefs.getBoolean("reduce", false);
+    }
+
+    @JavascriptInterface
+    public void settings() {
+      runOnUiThread(
+          () ->
+              startActivity(
+                  new Intent(Main.this, SettingsActivity.class).putExtra("dark", darkTheme)));
+    }
+
+    @JavascriptInterface
+    public void feedback() {
+      if (prefs.getBoolean("touch", false))
+        runOnUiThread(
+            () -> w.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY));
+    }
+
+    @JavascriptInterface
     public void theme(boolean dark) {
       runOnUiThread(
           () -> {
-            int c = dark ? 0xff101115 : 0xfffafafa;
-            getWindow().setStatusBarColor(c);
-            getWindow().setNavigationBarColor(c);
-            getWindow().getDecorView().setSystemUiVisibility(dark ? 0 : 8208);
+            darkTheme = dark;
+            applyBars();
+          });
+    }
+
+    @JavascriptInterface
+    public void volumeEnabled(boolean enabled) {
+      runOnUiThread(() -> useVolume = enabled);
+    }
+
+    @JavascriptInterface
+    public void immersive(boolean enabled) {
+      runOnUiThread(
+          () -> {
+            fullscreen = enabled && prefs.getBoolean("immersive", true);
+            w.setKeepScreenOn(enabled && prefs.getBoolean("awake", false));
+            applyBars();
+          });
+    }
+
+    @JavascriptInterface
+    public void lens(float x, float y, float width, float height) {
+      if (Build.VERSION.SDK_INT < 33) return;
+      runOnUiThread(
+          () -> {
+            if (!allowLens || lensDisabled || !w.isHardwareAccelerated() || isDestroyed()) return;
+            try {
+              if (effect == null) {
+                if (width <= 0 || height <= 0) return;
+                effect = new LensEffect(Main.this);
+              }
+              effect.draw(w, x, y, width, height);
+            } catch (RuntimeException | IOException e) {
+              lensDisabled = true;
+              w.setRenderEffect(null);
+            }
           });
     }
 
@@ -166,14 +307,18 @@ public class Main extends Activity {
           "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0"
               + " Mobile Safari/537.36");
       String ref = u.getQueryParameter("ref");
-      if (ref != null && ref.startsWith("http")) h.setRequestProperty("Referer", ref);
+      if (ref != null && ref.startsWith("http") && ref.indexOf(10) < 0 && ref.indexOf(13) < 0)
+        h.setRequestProperty("Referer", ref);
       int code = h.getResponseCode();
       if (code >= 300 && code < 400) {
         url = new URL(url, h.getHeaderField("Location"));
         h.disconnect();
         continue;
       }
-      if (code != 200) throw new IOException("HTTP " + code);
+      if (code != 200) {
+        h.disconnect();
+        throw new IOException("HTTP " + code);
+      }
       String type = String.valueOf(h.getContentType()).toLowerCase(Locale.US);
       if (img)
         return response(
@@ -261,10 +406,15 @@ public class Main extends Activity {
   void save(File dir, TreeMap<String, Integer> files, String n, InputStream in) throws Exception {
     int i = files.size();
     if (i >= 3000 || total > 900000000) throw new IOException("请拆分文件");
-    byte[] b = read(in, 32000000);
-    total += b.length;
+    byte[] buffer = new byte[32768];
+    int bytes = 0, nRead;
     try (FileOutputStream out = new FileOutputStream(new File(dir, "" + i))) {
-      out.write(b);
+      while ((nRead = in.read(buffer)) != -1) {
+        bytes += nRead;
+        total += nRead;
+        if (bytes > 32000000 || total > 900000000) throw new IOException("请拆分文件或压缩图片");
+        out.write(buffer, 0, nRead);
+      }
     }
     files.put(n + "#" + i, i);
   }

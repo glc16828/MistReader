@@ -22,12 +22,17 @@ jobs:
           python -m pip install playwright==1.51.0
           export CHROME_BIN="$(command -v google-chrome)"
           python tests/smoke.py
-      - name: Build debug APK
+      - name: Build debug and unsigned release APKs
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon :app:assembleDebug
+          ./gradlew --no-daemon :app:assembleDebug :app:assembleRelease
       - uses: actions/upload-artifact@v4
         with:
           name: MistReader-debug
           path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MistReader-release-unsigned
+          path: app/build/outputs/apk/release/*-unsigned.apk
           if-no-files-found: error

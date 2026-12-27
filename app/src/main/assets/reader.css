@@ -1,0 +1,346 @@
+.reader-cover {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  height: 360px;
+  z-index: -1;
+  pointer-events: none;
+}
+.reader-intro {
+  max-width: 500px;
+  margin: auto;
+}
+.reader-intro h2,
+.reader-description {
+  overflow-wrap: anywhere;
+}
+.reader-intro .primary {
+  width: 80%;
+  margin: 16px auto;
+  display: block;
+  padding: 13px 18px;
+}
+.reader-fraction {
+  width: 68%;
+  height: 4px;
+  border-radius: 4px;
+  background: var(--line);
+  margin: -4px auto 16px;
+}
+.reader-fraction span {
+  background: var(--accent);
+  border-radius: inherit;
+  height: 100%;
+  display: block;
+}
+.reader-description {
+  margin-top: 10px;
+}
+#sortChapters svg {
+  width: 18px;
+  margin-right: 5px;
+}
+#chapterSearch {
+  margin: 0 0 14px;
+}
+#chapterGrid .red {
+  background: var(--wash);
+}
+body.reading {
+  --glass: #202027bd;
+  --accent: #ff5478;
+  --sub: #bdbdc6;
+  --ink: white;
+  --line: #ffffff20;
+}
+#paper.single {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  touch-action: pan-y pinch-zoom;
+}
+#paper.single img {
+  width: 100%;
+  height: 100%;
+  max-width: 100%;
+  object-fit: contain;
+}
+.reader-end {
+  padding: 22px 0 170px;
+}
+#dimmer {
+  position: fixed;
+  inset: 0;
+  background: black;
+  pointer-events: none;
+  z-index: 3;
+}
+#quietPage {
+  position: fixed;
+  bottom: 13px;
+  right: 12px;
+  font-size: 11px;
+  padding: 4px 10px;
+  border-radius: 15px;
+  background: #171721a8;
+  z-index: 4;
+  pointer-events: none;
+  font-variant-numeric: tabular-nums;
+}
+body:not(.hidden) #quietPage {
+  display: none;
+}
+.reading .readerbar {
+  max-width: 540px;
+  left: 0;
+  right: 0;
+  margin: auto;
+  padding: 6px 10px;
+  gap: 4px;
+  background: linear-gradient(125deg, #ffffff12, transparent 47%), var(--glass);
+  border-color: #ffffff42;
+  box-shadow:
+    inset 0 1px #ffffff35,
+    0 6px 22px #0002;
+  transition:
+    transform 0.32s cubic-bezier(0.2, 0.85, 0.33, 1.1),
+    opacity 0.22s;
+}
+.reading .readerbar button,
+.reader-sheet button:not(.primary) {
+  min-height: 42px;
+  min-width: 39px;
+  text-align: center;
+}
+.readerbar button:disabled {
+  opacity: 0.32;
+}
+.reader-top .grow span {
+  color: #ffffffb8;
+  font-size: 12px;
+  margin-top: 1px;
+}
+.reader-top #bookmark[aria-pressed="true"] svg {
+  color: var(--accent);
+  fill: var(--accent);
+}
+.reading.hidden .readerbar {
+  display: flex;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(-110%);
+}
+.reading.hidden .readerbar.bottom {
+  display: block;
+  transform: translateY(110%);
+}
+.page-controls,
+.reader-tools,
+.reader-setting {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.page-controls {
+  border-bottom: 1px solid var(--line);
+}
+.page-controls input {
+  flex: 1;
+}
+.page-controls #progress {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  padding: 0 5px;
+}
+.reader-tools {
+  padding-top: 5px;
+  padding-bottom: 3px;
+}
+.reader-tools button {
+  flex: 1;
+}
+.reader-tools span {
+  font-size: 11px;
+  display: block;
+  margin-top: 3px;
+}
+.reader-tools svg {
+  width: 21px;
+  height: 21px;
+}
+#readerPanel {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  background: #08080e77;
+  z-index: 9;
+  overscroll-behavior: contain;
+  overflow: auto;
+}
+.reader-sheet {
+  margin: 12px;
+  width: min(100% - 24px, 540px);
+  padding: 11px 18px 20px;
+  border-radius: 29px;
+  max-height: 88vh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  animation: rise-sheet 0.24s ease-out;
+  background: var(--card);
+}
+.reading .reader-sheet {
+  background: linear-gradient(135deg, #ffffff0e, transparent), #222228ed;
+  border-color: #ffffff38;
+}
+@keyframes rise-sheet {
+  from {
+    opacity: 0.45;
+    transform: translateY(14px);
+  }
+}
+.reader-sheet header {
+  margin: 0 0 8px;
+}
+.reader-sheet header button {
+  border-radius: 23px;
+  background: var(--line);
+}
+.reader-sheet header svg {
+  width: 18px;
+}
+.reader-sheet h2 {
+  font-size: 20px;
+}
+.reader-setting {
+  min-height: 48px;
+  gap: 8px;
+}
+.reader-setting b {
+  font-size: 14px;
+}
+.reader-setting button.grow {
+  text-align: left !important;
+}
+.reader-setting > svg {
+  width: 17px;
+}
+.reader-tabs {
+  background: var(--line);
+  padding: 3px;
+  border-radius: 24px;
+}
+.reader-tabs button {
+  padding: 0 12px;
+  font-size: 14px;
+  min-height: 34px !important;
+}
+.reader-tabs .chosen {
+  background: var(--accent);
+  border-radius: 20px;
+}
+.mode-hint,
+.mark-empty {
+  font-size: 12px;
+  color: var(--sub);
+  margin: 4px 0 10px;
+}
+.mark-empty {
+  text-align: center;
+  padding: 20px;
+  line-height: 2;
+}
+.light-range input {
+  flex: 1;
+  accent-color: var(--accent);
+  min-height: 36px;
+}
+.reader-switch {
+  appearance: none;
+  -webkit-appearance: none;
+  margin: 0;
+  width: 45px;
+  height: 27px;
+  border-radius: 18px;
+  background: var(--line);
+  padding: 3px;
+}
+.reader-switch:checked {
+  background: var(--accent);
+}
+.reader-switch:before {
+  content: "";
+  display: block;
+  width: 21px;
+  height: 21px;
+  border-radius: 100%;
+  background: white;
+  box-shadow: 0 1px 4px #0202052b;
+  transition: transform 0.2s;
+}
+.reader-switch:checked:before {
+  transform: translateX(18px);
+}
+#seekForm {
+  padding-top: 8px;
+  font-size: 14px;
+}
+#pageNumber {
+  flex: 1;
+  background: var(--line);
+  border-radius: 14px;
+  padding: 12px 15px;
+}
+.mark-item {
+  border-top: 1px solid var(--line);
+  padding: 9px 0;
+}
+.mark-item .grow {
+  text-align: left !important;
+  min-width: 0 !important;
+}
+.mark-item .grow span {
+  display: block;
+  color: var(--sub);
+  font-size: 12px;
+  margin-top: 3px;
+}
+.mark-item svg {
+  width: 17px;
+  color: var(--sub);
+}
+@media (max-height: 480px) {
+  .reading .readerbar {
+    top: 5px;
+    padding: 0 8px;
+  }
+  .reading .readerbar.bottom {
+    top: auto;
+    bottom: 5px;
+    display: flex;
+    gap: 0;
+  }
+  .page-controls,
+  .reader-tools {
+    flex: 1;
+    border: 0;
+    min-width: 0;
+  }
+  .reader-tools button,
+  .page-controls button {
+    min-width: 29px !important;
+  }
+  .reader-tools span {
+    display: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .reading .readerbar,
+  .reader-switch:before {
+    transition: none;
+  }
+  .reader-sheet {
+    animation: none;
+  }
+}

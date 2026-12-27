@@ -1,0 +1,21 @@
+// A capsule signed-distance field in the WebView's physical pixel space.
+// Keep the center flat to protect the legibility of the tab labels.
+uniform shader surfaceImage;
+uniform float4 bounds;
+half4 main(float2 position) {
+    float2 halfSize = bounds.zw * 0.5;
+    float2 local = position - bounds.xy - halfSize;
+    if (abs(local.x) >= halfSize.x || abs(local.y) >= halfSize.y)
+        return surfaceImage.eval(position);
+    float radius = min(halfSize.x, halfSize.y);
+    float2 axis = halfSize - float2(radius);
+    float2 radial = local - clamp(local, -axis, axis);
+    float t = length(radial) / max(1.0, radius);
+    if (t >= 1.0) return surfaceImage.eval(position);
+    float bevel = smoothstep(0.56,0.94,t) * (1.0 - smoothstep(0.94,1.0,t));
+    float2 normal = radial / max(1.0, length(radial));
+    float2 samplePoint = position - normal * (radius * 0.096 * bevel);
+    half4 color = surfaceImage.eval(samplePoint);
+    float sheen = max(dot(normal,float2(-0.6,-0.8)),0.0);
+    return half4(mix(color.rgb, half3(color.a), half(sheen*bevel*0.21)), color.a);
+}
