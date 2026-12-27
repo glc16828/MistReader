@@ -240,19 +240,17 @@ fun ReaderOptions(l: Library, perBook: Boolean = false) {
             enableIndependentReaderProfile(l, it)
         }
     }
-    Small("阅读预设")
-    Filters(listOf("漫画", "条漫", "横屏双页"), -1) { i ->
-        changeReaderProfile(l) { p ->
-            when (i) {
-                0 -> p.copy(mode = 2, fit = 0, crop = true, wide = 0)
-                1 -> p.copy(mode = 0, fit = 1, crop = false, gap = false, wide = 0)
-                else -> p.copy(mode = 4, fit = 0, coverSingle = true, crop = false, wide = 0)
-            }
+    Small("阅读方式")
+    Filters(listOf("条漫滚动", "左→右翻页", "右→左翻页", "上下翻页", "双页 左→右", "双页 右→左"),
+        readerModeChoice(p.mode)) { choice ->
+        changeReaderProfile(l) { old ->
+            old.copy(mode = readerModeFromChoice(choice, old.mode in 3..4))
         }
     }
-    Small("阅读方式")
-    Filters(listOf("条漫", "向左翻", "向右翻", "自动双页·左", "自动双页·右", "双页·左", "双页·右", "纵向分页"), p.mode) {
-        changeReaderProfile(l) { old -> old.copy(mode = it) }
+    if (p.mode in 1..4) Option("横屏自动双页", p.mode in 3..4, "竖屏单页，横屏自动并排两页") {
+        changeReaderProfile(l) { old ->
+            old.copy(mode = readerModeFromChoice(readerModeChoice(old.mode), it))
+        }
     }
     if (p.mode in 3..6) Option("封面独立显示", p.coverSingle, "双页阅读时首张封面占一屏") {
         changeReaderProfile(l) { old -> old.copy(coverSingle = it) }
@@ -270,9 +268,11 @@ fun ReaderOptions(l: Library, perBook: Boolean = false) {
     Option("智能裁白边", p.crop, "仅裁切连续纯色边缘，保留画面内容") {
         changeReaderProfile(l) { old -> old.copy(crop = it) }
     }
-    Small("触控翻页")
-    Filters(listOf("左右边缘", "上下边缘", "仅滑动"), p.tapZones) {
-        changeReaderProfile(l) { old -> old.copy(tapZones = it) }
+    if (p.mode != 0) {
+        Small("点击翻页区域")
+        Filters(listOf("左右边缘", "上下边缘", "仅滑动"), p.tapZones) {
+            changeReaderProfile(l) { old -> old.copy(tapZones = it) }
+        }
     }
     Option("双击缩放", p.doubleTap, "再次双击恢复原大小") {
         changeReaderProfile(l) { old -> old.copy(doubleTap = it) }
@@ -281,9 +281,8 @@ fun ReaderOptions(l: Library, perBook: Boolean = false) {
     Filters(listOf("跟随系统", "固定竖屏", "固定横屏"), p.orientation) {
         changeReaderProfile(l) { old -> old.copy(orientation = it) }
     }
-    Small("翻页动画")
-    Filters(listOf("平滑滑动", "立即跳转"), p.animation) {
-        changeReaderProfile(l) { old -> old.copy(animation = it) }
+    if (p.mode != 0) Option("平滑翻页", p.animation == 0, "关闭后立即跳转到目标页") {
+        changeReaderProfile(l) { old -> old.copy(animation = if (it) 0 else 1) }
     }
     Small("阅读背景")
     Filters(listOf("纯黑", "纯白", "跟随画面", "暖灰"), p.background) {
@@ -308,17 +307,19 @@ fun ReaderOptions(l: Library, perBook: Boolean = false) {
     Option("隐藏工具栏时显示页码", p.showPage) {
         changeReaderProfile(l) { old -> old.copy(showPage = it) }
     }
-    Option("条漫页间留白", p.gap) {
+    if (p.mode == 0) Option("条漫页间留白", p.gap) {
         changeReaderProfile(l) { old -> old.copy(gap = it) }
     }
     Option("翻到末页后衔接下一话", p.flip) {
         changeReaderProfile(l) { old -> old.copy(flip = it) }
     }
-    Small("预加载画页")
-    Filters(listOf("关闭", "1 页", "2 页", "3 页"), p.preload) {
-        changeReaderProfile(l) { old -> old.copy(preload = it) }
+    Option("提前加载画页", p.preload > 0, "预加载当前话后续画页") {
+        changeReaderProfile(l) { old -> old.copy(preload = if (it) 2 else 0) }
     }
-    Option("仅 Wi-Fi 预加载", p.wifiPreload, "移动数据下只加载当前阅读内容") {
+    Option("自动缓存后两话", p.chapterPreload, "阅读时提前缓存之后两话，加速翻章；临时缓存不是正式下载") {
+        changeReaderProfile(l) { old -> old.copy(chapterPreload = it) }
+    }
+    if (p.preload > 0 || p.chapterPreload) Option("仅 Wi-Fi 提前加载", p.wifiPreload, "移动数据下只加载当前阅读内容") {
         changeReaderProfile(l) { old -> old.copy(wifiPreload = it) }
     }
 }
@@ -638,7 +639,7 @@ fun Reader(l: Library) {
         else if (l.error.isNotEmpty()) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(l.error, color = if (profile.background == 1) Color.Black else Color.White)
-                Link("重试") { l.read(l.part) }
+                Link("重试") { l.read(l.part, refresh = true) }
                 Link("章节列表") { l.sheet = "chapters" }
                 Link("返回详情") { l.back() }
             }
@@ -819,6 +820,7 @@ private fun Reading(l: Library, landscape: Boolean) {
                 l.scrollOffset = offset
                 storeReaderScrollFor(l, bookId, chapter, i, offset)
                 l.saveHistory(displayedLast(i))
+                l.flushHistory()
                 flushReaderProgress(l)
             }
         }
@@ -848,8 +850,8 @@ private fun Reading(l: Library, landscape: Boolean) {
         }
     }
     // Small, cancellable look-ahead. Do not request pages from a mobile network when Wi-Fi only is set.
-    LaunchedEffect(l.pos, profile.preload, profile.wifiPreload, profile.crop, profile.wide, single, foreground, wifi) {
-        if (foreground && profile.preload > 0 && (!profile.wifiPreload || wifi)) {
+    LaunchedEffect(l.pos, profile.preload, profile.wifiPreload, profile.crop, profile.wide, single, foreground, wifi, l.incognito) {
+        if (foreground && !l.incognito && profile.preload > 0 && (!profile.wifiPreload || wifi)) {
             delay(220)
             val last = if (single) spreads.getOrNull(pager.settledPage)?.last() ?: l.pos else l.pos
             for (i in last + 1..minOf(images.lastIndex, last + profile.preload)) {
@@ -859,13 +861,35 @@ private fun Reading(l: Library, landscape: Boolean) {
             }
         }
     }
+    // Chapter-level warming is keyed to chapter/request, not each page. Reading chapter N warms
+    // N+1 and N+2; moving to N+1 cancels the old job and reuses existing files while warming N+3.
+    val fingerprint = remember(l.current.sid, l.providers) { l.chapterCacheSourceFingerprint(l.current) }
+    val nextChapters = remember(l.chapters, l.part, l.saved, bookId) {
+        upcomingChapters(l.chapters.size, l.part).map { l.chapters[it] }.filter { next ->
+            l.saved.none { it.book.id == bookId && chapterKey(it.chapter) == chapterKey(next) }
+        }
+    }
+    LaunchedEffect(readRequest, fingerprint, nextChapters, profile.chapterPreload, profile.wifiPreload,
+        foreground, wifi, l.incognito, l.cacheLimitMb) {
+        if (foreground && !l.incognito && !l.offlineOnly && profile.chapterPreload &&
+            fingerprint != null && nextChapters.isNotEmpty() && (!profile.wifiPreload || wifi)) {
+            val currentBook = l.current
+            delay(700) // let the visible reader image request get a head start
+            if (!profile.wifiPreload || readerWifiConnected(l)) {
+                rollingChapterCache(l).prefetch(
+                    currentBook, nextChapters, fingerprint, images,
+                    rollingChapterBudgetMb(l.cacheLimitMb),
+                ) { next -> l.fetchChapterForCache(currentBook, next) }
+            }
+        }
+    }
     @Composable fun Spread(index: Int) {
         val pages = spreads[index].let { if (rtl && it.size > 1) it.asReversed() else it }
         Row(Modifier.fillMaxSize()) {
             pages.forEachIndexed { pane, i ->
                 ReaderPage(
                     l, images[i], profile, true,
-                    Modifier.weight(1f).fillMaxHeight(),
+                    Modifier.weight(1f).fillMaxHeight(), foreground = foreground,
                     onTap = { x,y -> tapPage((pane + x) / pages.size, y) },
                     onPalette = { if (i == l.pos) palette = it }
                 )
@@ -887,7 +911,7 @@ private fun Reading(l: Library, landscape: Boolean) {
                     state = list, verticalArrangement = Arrangement.spacedBy(if (profile.gap) 8.dp else 0.dp)
                 ) {
                     items(images.size) { i ->
-                        ReaderPage(l, images[i], profile, false,
+                        ReaderPage(l, images[i], profile, false, foreground = foreground,
                             onTap = { _,_ -> toggleTools() },
                             onPalette = { if (i == l.pos) palette = it })
                     }

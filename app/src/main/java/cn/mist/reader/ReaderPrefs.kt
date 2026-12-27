@@ -26,6 +26,7 @@ data class ReaderProfile(
     val coverSingle: Boolean = true,
     val preload: Int = 2,
     val wifiPreload: Boolean = true,
+    val chapterPreload: Boolean = true,
     val animation: Int = 0,
     val orientation: Int = 0,
 ) {
@@ -296,4 +297,22 @@ fun storeReaderImageRatio(l: Library, path: String, trim: Boolean, ratio: Float)
     if (cache.ratios.size > 750) cache.ratios.remove(cache.ratios.keys.first())
     cache.ratioDirty = true
     queueProgressFlush(l, cache)
+}
+
+/** The UI combines adaptive horizontal modes with their single-page counterpart; stored IDs stay compatible. */
+internal fun readerModeChoice(mode: Int): Int = when (mode) {
+    1, 3 -> 1
+    2, 4 -> 2
+    7 -> 3
+    5 -> 4
+    6 -> 5
+    else -> 0
+}
+internal fun readerModeFromChoice(choice: Int, adaptive: Boolean): Int = when (choice) {
+    1 -> if (adaptive) 3 else 1
+    2 -> if (adaptive) 4 else 2
+    3 -> 7
+    4 -> 5
+    5 -> 6
+    else -> 0
 }

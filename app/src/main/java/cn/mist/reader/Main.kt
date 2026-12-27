@@ -1,4 +1,4 @@
-@file:OptIn(coil.annotation.ExperimentalCoilApi::class)
+@file:OptIn(coil.annotation.ExperimentalCoilApi::class, ExperimentalFoundationApi::class)
 
 package cn.mist.reader
 
@@ -10,9 +10,12 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.*
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.LocalOverscrollConfiguration
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.core.view.*
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -32,24 +35,27 @@ class Appearance(context:Context) {
     // 0 = optical + blur, 1 = blur only, 2 = static tint.
     var quality by mutableIntStateOf(prefs.getInt("appearance_quality",0).coerceIn(0,2))
         private set
-    var palette by mutableIntStateOf(prefs.getInt("appearance_palette",0).coerceIn(0,3))
+    var palette by mutableIntStateOf(prefs.getInt("appearance_palette",0).coerceIn(0,6))
         private set
     var compactDock by mutableStateOf(prefs.getBoolean("appearance_compact",true))
         private set
     fun selectTheme(v:Int) { theme=v.coerceIn(0,2);prefs.edit().putInt("appearance_theme",theme).apply() }
     fun selectQuality(v:Int) {quality=v.coerceIn(0,2);prefs.edit().putInt("appearance_quality",quality).apply()}
-    fun selectPalette(v:Int) {palette=v.coerceIn(0,3);prefs.edit().putInt("appearance_palette",palette).apply()}
+    fun selectPalette(v:Int) {palette=v.coerceIn(0,6);prefs.edit().putInt("appearance_palette",palette).apply()}
     fun selectCompact(v:Boolean){compactDock=v;prefs.edit().putBoolean("appearance_compact",v).apply()}
     fun reload(){
         theme=prefs.getInt("appearance_theme",0).coerceIn(0,2)
         quality=prefs.getInt("appearance_quality",0).coerceIn(0,2)
-        palette=prefs.getInt("appearance_palette",0).coerceIn(0,3)
+        palette=prefs.getInt("appearance_palette",0).coerceIn(0,6)
         compactDock=prefs.getBoolean("appearance_compact",true)
     }
     fun primary(dark:Boolean):Color = when(palette){
         1 -> if(dark) Color(0xff9fc5ff) else Color(0xff3a63b7)
         2 -> if(dark) Color(0xffb5cda5) else Color(0xff477d65)
         3 -> if(dark) Color(0xffcbb5ff) else Color(0xff7154b4)
+        4 -> if(dark) Color(0xffffce9a) else Color(0xff925621)
+        5 -> if(dark) Color(0xff91d1d6) else Color(0xff216f77)
+        6 -> if(dark) Color(0xfff1b4cf) else Color(0xff9b476b)
         else -> if(dark) Color(0xffffa6a3) else Color(0xffa33b4d)
     }
 }
@@ -89,7 +95,8 @@ class Main : ComponentActivity() {
                 .okHttpClient(Network.client)
                 .diskCache {
                     val mb=getSharedPreferences("display",Context.MODE_PRIVATE).getInt("cacheLimitMb",256).coerceIn(64,2048)
-                    DiskCache.Builder().directory(cacheDir.resolve("image_cache")).maxSizeBytes(mb.toLong()*1024L*1024L).build()
+                    DiskCache.Builder().directory(cacheDir.resolve("image_cache"))
+                        .maxSizeBytes((mb-rollingChapterBudgetMb(mb)).toLong()*1024L*1024L).build()
                 }
                 .components {
                     if (Build.VERSION.SDK_INT >= 28) add(ImageDecoderDecoder.Factory())
@@ -100,36 +107,49 @@ class Main : ComponentActivity() {
         setContent {
             val d=when(appearance.theme){1->isSystemInDarkTheme();2->true;else->lib.dark}
             val pure=appearance.theme==2
+            val primary = appearance.primary(d)
+            val softWhite = Color(0xfffafafa)
+            val darkBase = if(pure) Color.Black else Color(0xff141414)
             val colors =
                 if (d)
                     darkColorScheme(
-                        primary = appearance.primary(true),
-                        onPrimary = Color(0xff1d131b),
-                        background = if(pure) Color.Black else Color(0xff111014),
-                        surface = if(pure) Color(0xff131214) else Color(0xff222026),
-                        surfaceVariant = if(pure) Color(0xff242126) else Color(0xff343038),
-                        onSurface = Color(0xfff4eef2),
-                        onBackground = Color(0xfff4eef2),
-                        onSurfaceVariant = Color(0xffc3bbc4),
-                        outline=Color(0xff726970),
+                        primary = primary, onPrimary = Color(0xff1b1b1b),
+                        primaryContainer = lerp(darkBase,primary,.23f), onPrimaryContainer = primary,
+                        secondary = primary, onSecondary = Color(0xff1b1b1b),
+                        secondaryContainer = lerp(darkBase,primary,.17f), onSecondaryContainer = primary,
+                        tertiary = lerp(primary,Color.White,.2f), tertiaryContainer = lerp(darkBase,primary,.15f),
+                        background = darkBase,
+                        surface = if(pure) Color(0xff131313) else Color(0xff212121),
+                        surfaceVariant = Color(0xff303030),
+                        onSurface = Color(0xfff0f0f0),
+                        onBackground = Color(0xfff0f0f0),
+                        onSurfaceVariant = Color(0xffbdbdbd),
+                        outline=Color(0xff757575), outlineVariant=Color(0xff404040),
                     )
                 else
                     lightColorScheme(
-                        primary = appearance.primary(false),
-                        onPrimary = Color.White,
-                        background = Color(0xfff8f6f4),
-                        surface = Color(0xfffffdfb),
-                        surfaceVariant = Color(0xffeee9e7),
-                        onSurface = Color(0xff211d22),
-                        onBackground=Color(0xff211d22),
-                        onSurfaceVariant = Color(0xff6c626a),
-                        outline=Color(0xffa3969b),
+                        primary = primary, onPrimary = Color.White,
+                        primaryContainer=lerp(softWhite,primary,.14f), onPrimaryContainer=primary,
+                        secondary=primary, onSecondary=Color.White,
+                        secondaryContainer=lerp(softWhite,primary,.1f), onSecondaryContainer=primary,
+                        tertiary=lerp(primary,Color(0xff515151),.2f), tertiaryContainer=lerp(softWhite,primary,.08f),
+                        background = softWhite,
+                        surface = Color.White,
+                        surfaceVariant = Color(0xffeeeeef),
+                        onSurface = Color(0xff212121),
+                        onBackground=Color(0xff212121),
+                        onSurfaceVariant = Color(0xff646464),
+                        outline=Color(0xff929292), outlineVariant=Color(0xffdddddd),
                     )
             SideEffect {
                 if(displayDark!=d) {displayDark=d;bars()}
                 if(appearance.theme!=0 && lib.dark!=d) lib.dark=d
             }
-            CompositionLocalProvider(ReduceMotion provides lib.reduce) { MaterialTheme(colorScheme = colors) { Root(lib) } }
+            // Android's default stretch effect can redraw captured glass layers on every
+            // edge frame. Keep ordinary page/navigation motion, but remove edge stretch.
+            CompositionLocalProvider(ReduceMotion provides lib.reduce, LocalOverscrollConfiguration provides null) {
+                MaterialTheme(colorScheme = colors) { Root(lib) }
+            }
         }
     }
 

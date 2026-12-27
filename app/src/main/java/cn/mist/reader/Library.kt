@@ -49,6 +49,7 @@ fun natural(s: String) = Regex("[0-9]+").replace(s.lowercase()) { it.value.padSt
 enum class Screen {
     Home,
     Shelf,
+    Discover,
     History,
     Settings,
     Search,
@@ -64,6 +65,25 @@ class Library(val host: Main, val scope: CoroutineScope) {
     val providerFile = AtomicFile(File(files, "providers.json"))
     val writes = Dispatchers.IO.limitedParallelism(1)
     private val sourceLock = Mutex()
+    private val discovery = DiscoveryController(scope, fetch = { task ->
+        // Only actual enabled sources; search-only fallback is explicitly labelled in the UI.
+        network {
+            if(task.rule!=null) Network.discover(task.provider,task.rule)
+            else Network.search(task.provider,"漫画",1).take(24)
+        }
+    })
+    val discoverySections:List<DiscoverySection> get()=discovery.sections
+    val discoveryLoading:Boolean get()=discovery.loading
+    val discoveryCapableSources:Int get()=discovery.capableSources
+    val discoveryStatus:String get()=discovery.status
+    val discoveryHasMore:Boolean get()=discovery.hasMore
+    fun refreshDiscovery()=discovery.refresh()
+    fun loadMoreDiscovery()=discovery.loadMore()
+    private fun onDiscoverySourcesChanged() {
+        if(ready) discovery.sourcesChanged(providers.filter { it.active &&
+            sourceReasons.containsKey(it.id) && sourceReasons[it.id]==null })
+    }
+    private val chapterFingerprints=LinkedHashMap<String,Pair<Map<String,String>,String>>()
     private var sourceTestJob: Job? = null
     private var sourceTestGeneration = 0
     private var sourceTestPendingIds = mutableSetOf<String>()
@@ -237,6 +257,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
             val seenUpdates = decode<String>(prefs.getString("newUpdates", "[]")!!).toSet()
             newUpdates = shelf.filter { it.id in seenUpdates }
             ready = true
+            onDiscoverySourcesChanged()
             if (autoBackup) scheduleBackup()
             if (updateFrequency > 0 && wifiConnected(host)) maybeUpdateShelf()
             while (isActive) {
@@ -275,6 +296,10 @@ class Library(val host: Main, val scope: CoroutineScope) {
         providers = next
         sourceReasons = reasons
         if (changed) resetSourceSearch()
+        onDiscoverySourcesChanged()
+        synchronized(chapterFingerprints) {
+            chapterFingerprints.entries.removeAll { (id,entry)->nextRules[id]!=entry.first }
+        }
     }
 
     // Validate only changed rule records, not every enable/disable tap.
@@ -608,6 +633,18 @@ class Library(val host: Main, val scope: CoroutineScope) {
         scheduleBackup()
     }
 
+    fun clearImageCache() {
+        scope.launch {
+            try {
+                host.images.memoryCache?.clear()
+                withContext(Dispatchers.IO) { host.images.diskCache?.clear() }
+                rollingChapterCache(this@Library).clear()
+                notify("已清理临时图片与章节缓存")
+            } catch(e:CancellationException) { throw e }
+            catch(_:Exception) { notify("暂时无法清理部分缓存，请重试") }
+        }
+    }
+
     private fun backupSnapshot(): ReaderBackup {
         val settingKeys = prefs.all.filterKeys {
             it !in setOf("shelf","recent","marks","saved","bookMeta","categories","native3","downloadQueue","newUpdates") &&
@@ -695,7 +732,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
                             "mode" -> if(v.isNumber) editor.putInt(key, v.asInt.coerceIn(0, 7))
                             "light" -> if(v.isNumber) editor.putInt(key,if(v.asInt==2)2 else 1)
                             "appearance_theme","appearance_quality" -> if(v.isNumber) editor.putInt(key,v.asInt.coerceIn(0,2))
-                            "appearance_palette" -> if(v.isNumber) editor.putInt(key,v.asInt.coerceIn(0,3))
+                            "appearance_palette" -> if(v.isNumber) editor.putInt(key,v.asInt.coerceIn(0,6))
                             "reader.profile","reader.bookProfiles","reader.scrolls","reader.ratios" ->
                                 if(v.isString) safeReaderSetting(key,v.asString)?.let { editor.putString(key,it) }
                             "searchConcurrency" -> if(v.isNumber) editor.putInt(key,v.asInt.coerceIn(2,8))
@@ -870,6 +907,24 @@ class Library(val host: Main, val scope: CoroutineScope) {
     fun source(b: Book) =
         providers.firstOrNull { it.id == b.sid && it.active } ?: error("请先导入并启用对应图源")
 
+    /** Bind temporary chapter metadata to exact enabled rules, not only editable source names. */
+    fun chapterCacheSourceFingerprint(b:Book):String? {
+        val provider=providers.firstOrNull { it.id==b.sid && it.active } ?: return null
+        return synchronized(chapterFingerprints) {
+            val cached=chapterFingerprints[provider.id]
+            if(cached!=null && cached.first==provider.rules) cached.second
+            else stableRulesFingerprint(provider.rules).also { fingerprint->
+                chapterFingerprints[provider.id]=provider.rules to fingerprint
+                if(chapterFingerprints.size>64)chapterFingerprints.remove(chapterFingerprints.keys.first())
+            }
+        }
+    }
+
+    suspend fun fetchChapterForCache(b:Book,c:Chapter):List<String> {
+        val provider=source(b)
+        return network { Network.pages(provider,b,c) }
+    }
+
     fun open(b: Book, resume: Boolean = false, offline: Boolean = false, target: Spot? = null) {
         if (screen != Screen.Detail && screen != Screen.Reader) previous = screen
         current = b
@@ -920,7 +975,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
         read(maxOf(i, 0), page, if (target == null && i >= 0) readerScrollFor(this, chapters[i], page) else 0)
     }
 
-    fun read(i: Int, p: Int = 0, offset: Int = 0) {
+    fun read(i: Int, p: Int = 0, offset: Int = 0, refresh:Boolean=false) {
         if (i !in chapters.indices) {
             notify("已到章节边界")
             return
@@ -943,9 +998,15 @@ class Library(val host: Main, val scope: CoroutineScope) {
                             ?: if (download != null)
                                 List(download.count) { "/local/" + download.folder + "/" + it }
                             else {
-                                require(!offlineOnly) { "离线文件已删除" }
-                                val provider = source(b)
-                                network { Network.pages(provider, b, c) }
+                                val fingerprint=if(!incognito)chapterCacheSourceFingerprint(b) else null
+                                val temporary=rollingChapterCache(this@Library)
+                                if(refresh && fingerprint!=null)temporary.invalidateMetadata(b,c,fingerprint)
+                                val cached=if(!refresh && fingerprint!=null)
+                                    temporary.pages(b,c,fingerprint,allowPartial=!offlineOnly) else null
+                                cached ?: run {
+                                    require(!offlineOnly) { "离线文件已删除" }
+                                    fetchChapterForCache(b,c)
+                                }
                             }
                     require(items.isNotEmpty()) { "没有画页" }
                     pos = p.coerceIn(items.indices)
@@ -973,7 +1034,9 @@ class Library(val host: Main, val scope: CoroutineScope) {
         val page = if (append) searchPage + 1 else 1
         if (!append) {
             exhaustedSources.clear()
-            results = (shelf + stories).distinctBy { it.id }.filter { it.title.contains(word, true) }
+            val sampleIds=stories.map { it.id }.toSet()
+            results = (shelf+history.map { it.book }).distinctBy { it.id }
+                .filter { it.id !in sampleIds && (it.local || it in shelf) && it.title.contains(word,true) }
         }
         reports = emptyList()
         val selected = providers.filter { it.active && it.id !in exhaustedSources }

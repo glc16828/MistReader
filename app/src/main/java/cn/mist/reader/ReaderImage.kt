@@ -33,6 +33,7 @@ import coil.transform.Transformation
 import kotlin.math.abs
 import kotlin.math.min
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -98,7 +99,7 @@ internal class ReaderImageTransform(
 internal fun readerImageRequest(
     l: Library, path: String, profile: ReaderProfile, paged: Boolean,
     half: Int = 0, retry: Int = 0, prefetch: Boolean = false,
-): ImageRequest = request(l, path).newBuilder().apply {
+): ImageRequest = request(l, path, allowRollingCache = retry == 0 || l.offlineOnly).newBuilder().apply {
     // Look-ahead warms the disk cache without keeping large decoded manga pages in memory.
     // On-screen requests retain a higher-resolution but bounded decode.
     when {
@@ -115,7 +116,19 @@ internal fun readerImageRequest(
         diskCachePolicy(CachePolicy.WRITE_ONLY)
         addHeader("Cache-Control", "no-cache")
     }
+    if (l.incognito) {
+        memoryCachePolicy(CachePolicy.DISABLED)
+        diskCachePolicy(CachePolicy.DISABLED)
+    }
+    if (l.offlineOnly) networkCachePolicy(CachePolicy.DISABLED)
 }.build()
+
+/** Two bounded automatic attempts; after that the reader exposes an explicit manual retry. */
+internal fun readerRetryDelay(attempt: Int): Long? = when (attempt) {
+    0 -> 650L
+    1 -> 1500L
+    else -> null
+}
 
 internal fun readerWifiConnected(l: Library): Boolean =
     runCatching {
@@ -151,7 +164,7 @@ private fun averageEdge(drawable: android.graphics.drawable.Drawable): Color? {
 @Composable
 internal fun ReaderPage(
     l: Library, path: String, profile: ReaderProfile, paged: Boolean,
-    modifier: Modifier = Modifier, onTap: (Float, Float) -> Unit,
+    modifier: Modifier = Modifier, foreground: Boolean = true, onTap: (Float, Float) -> Unit,
     onPalette: (Color) -> Unit = {},
 ) {
     var ratio by remember(path, profile.crop, profile.wide) {
@@ -161,14 +174,28 @@ internal fun ReaderPage(
     var half by remember(path, profile.wide) { mutableIntStateOf(0) }
     var zoom by remember(path, profile.fit, profile.wide) { mutableFloatStateOf(1f) }
     var offset by remember(path, profile.fit, profile.wide) { mutableStateOf(Offset.Zero) }
-    var retry by remember(path, profile.crop, profile.wide) { mutableIntStateOf(0) }
+    var retry by remember(path, profile.crop, profile.wide, half) { mutableIntStateOf(0) }
+    var autoAttempt by remember(path, profile.crop, profile.wide, half) { mutableIntStateOf(0) }
     var failed by remember(path, profile.crop, profile.wide, half) { mutableStateOf(false) }
     var loading by remember(path, profile.crop, profile.wide, half, retry) { mutableStateOf(true) }
     val effect = remember(profile.filter) { pageFilter(profile.filter) }
-    val model = remember(path, profile.crop, profile.wide, profile.background, paged, half, retry) {
+    val model = remember(path, profile.crop, profile.wide, profile.background, paged, half, retry, l.incognito, l.offlineOnly) {
         readerImageRequest(l, path, profile, paged, half, retry)
     }
     val scope = rememberCoroutineScope()
+    val onlinePage = path.startsWith("/img?") && !l.offlineOnly
+    val pendingRetry = failed && onlinePage && readerRetryDelay(autoAttempt) != null
+    LaunchedEffect(failed, autoAttempt, onlinePage, foreground, path, half) {
+        if (failed && onlinePage && foreground) {
+            val pause = readerRetryDelay(autoAttempt) ?: return@LaunchedEffect
+            delay(pause)
+            // A cached local file that failed decoding must never be served again on a retry.
+            if (retry == 0 && !l.incognito) rollingChapterCache(l).invalidateImage(path)
+            autoAttempt++
+            retry++
+            failed = false
+        }
+    }
     val zoomMotion = remember(path) { arrayOfNulls<Job>(1) }
     val tap by rememberUpdatedState(onTap)
     val color by rememberUpdatedState(onPalette)
@@ -237,7 +264,23 @@ internal fun ReaderPage(
             contentAlignment = Alignment.Center,
         ) {
             if (failed) {
-                Button(onClick = { retry++; failed = false }) { Text("此页加载失败 · 重试") }
+                if (pendingRetry) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CircularProgressIndicator(Modifier.size(25.dp))
+                        Text(if (foreground) "画页加载失败，自动重试中…" else "返回阅读后继续重试",
+                            color = MaterialTheme.colorScheme.onSurface, fontSize = 12.sp,
+                            modifier = Modifier.padding(top = 8.dp))
+                    }
+                } else {
+                    Button(onClick = {
+                        scope.launch {
+                            if (onlinePage && !l.incognito) rollingChapterCache(l).invalidateImage(path)
+                            autoAttempt = 0
+                            retry++
+                            failed = false
+                        }
+                    }) { Text("此页加载失败 · 重试") }
+                }
             } else {
                 AsyncImage(
                     model, "漫画画页", imageLoader = l.host.images,

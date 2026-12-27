@@ -134,9 +134,10 @@ fun parseSources(text: String): List<Provider> {
                 obj.asJsonObject
                     .entrySet()
                     .filter {
-                        it.value.isJsonPrimitive && it.key !in setOf("id", "active", "enable")
+                        it.key !in setOf("id", "active", "enable") && (it.value.isJsonPrimitive ||
+                            (it.key in discoveryUrlKeys && (it.value.isJsonArray || it.value.isJsonObject)))
                     }
-                    .associate { it.key to it.value.asString }
+                    .associate { it.key to if (it.value.isJsonPrimitive) it.value.asString else it.value.toString().take(65536) }
             Provider(fields).takeIf { it.name.isNotBlank() }
         }
         .distinctBy { it.id }
@@ -440,6 +441,176 @@ private fun searchTemplate(raw: String, word: String, page: Int): String {
     }
     require(!result.contains("{{") && !result.contains("}}")) { "未知的动态模板" }
     return result
+}
+
+/** Discovery sections reflect names and order supplied by a source, never inferred popularity. */
+enum class DiscoveryKind { Recommendation, Category, Ranking, Updates, Other }
+
+data class DiscoverySection(
+    val id: String,
+    val providerId: String,
+    val providerName: String,
+    val title: String,
+    val kind: DiscoveryKind,
+    val books: List<Book> = emptyList(),
+    val loading: Boolean = false,
+    val error: String? = null,
+    val updatedAt: Long = 0L,
+    val searchFallback: Boolean = false,
+)
+
+internal data class DiscoveryFeedRule(
+    val id: String,
+    val title: String,
+    val kind: DiscoveryKind,
+    val address: String,
+    val addressRule: String,
+    val list: String,
+    val titleRule: String,
+    val detail: String,
+    val cover: String,
+    val author: String,
+)
+
+private data class DiscoveryFamily(
+    val keys: List<String>, val prefixes: List<String>, val kind: DiscoveryKind, val title: String,
+)
+private val discoveryFamilies = listOf(
+    DiscoveryFamily(listOf("ruleRecommendUrl","ruleRecommendationUrl","recommendUrl"),
+        listOf("ruleRecommend","ruleRecommendation","ruleFind","ruleDiscover","ruleExplore"), DiscoveryKind.Recommendation,"推荐"),
+    DiscoveryFamily(listOf("ruleRankUrl","ruleRankingUrl","rankUrl"),
+        listOf("ruleRank","ruleRanking","ruleFind","ruleDiscover","ruleExplore"), DiscoveryKind.Ranking,"排行"),
+    DiscoveryFamily(listOf("ruleCategoryUrl","categoryUrl","ruleClassificationUrl"),
+        listOf("ruleCategory","ruleClassification","ruleFind","ruleDiscover","ruleExplore"), DiscoveryKind.Category,"分类"),
+    DiscoveryFamily(listOf("ruleUpdateUrl","ruleLatestUrl","updateUrl"),
+        listOf("ruleUpdate","ruleLatest","ruleFind","ruleDiscover","ruleExplore"), DiscoveryKind.Updates,"更新"),
+    DiscoveryFamily(listOf("ruleFindUrl","ruleDiscoverUrl","ruleDiscoveryUrl","ruleExploreUrl","exploreUrl","findUrl","discoverUrl","discoveryUrl"),
+        listOf("ruleFind","ruleDiscover","ruleDiscovery","ruleExplore"), DiscoveryKind.Other,"发现"),
+)
+private val discoveryUrlKeys = discoveryFamilies.flatMap { it.keys }.toSet()
+private data class NamedDiscovery(val title: String, val rule: String, val kind: DiscoveryKind? = null)
+
+private fun discoveryLabel(raw: String): String = raw.trim().takeIf { label ->
+    label.length in 1..64 && label.none { it.code < 32 } && !label.contains("://") && !label.startsWith('/') &&
+        !label.contains("{{") && !Provider.unsafe.containsMatchIn(label)
+}.orEmpty()
+
+private fun explicitDiscoveryKind(raw: String): DiscoveryKind? = when(raw.trim().lowercase()) {
+    "recommend", "recommendation", "recommended", "featured", "推荐", "精选" -> DiscoveryKind.Recommendation
+    "rank", "ranking", "排行榜", "排行", "榜单" -> DiscoveryKind.Ranking
+    "category", "categories", "genre", "分类", "题材" -> DiscoveryKind.Category
+    "update", "updates", "latest", "更新", "最新" -> DiscoveryKind.Updates
+    "other", "discover", "explore", "发现" -> DiscoveryKind.Other
+    else -> null
+}
+
+private fun discoveryKind(label: String, family: DiscoveryFamily, explicit: DiscoveryKind?): DiscoveryKind {
+    explicit?.let { return it }
+    if (family.kind != DiscoveryKind.Other) return family.kind
+    val title=label.lowercase()
+    return when {
+        title.endsWith("榜") || title=="rank" || title.matches(Regex("top\\d+")) ||
+            listOf("排行","榜单","热榜","排名","ranking","rank ","top ").any { it in title } -> DiscoveryKind.Ranking
+        listOf("推荐","精选","recommend","featured").any { it in title } -> DiscoveryKind.Recommendation
+        listOf("更新","最新","latest","update").any { it in title } -> DiscoveryKind.Updates
+        title in listOf("发现","explore","discover","首页","全部","all") || title.isBlank() -> DiscoveryKind.Other
+        // A named source browse entry can be shown as a category, not a fabricated rank.
+        else -> DiscoveryKind.Category
+    }
+}
+
+private fun namedDiscoveryRules(raw: String): List<NamedDiscovery> {
+    val text=raw.trim()
+    if(text.isEmpty() || text.length>65536) return emptyList()
+    if(text.startsWith('{') || text.startsWith('[')) {
+        val json=runCatching { JsonParser.parseString(text) }.getOrNull() ?: return emptyList()
+        val nodes=if(json.isJsonArray) json.asJsonArray.take(32) else listOf(json)
+        return nodes.flatMap { node ->
+            if(!node.isJsonObject) emptyList() else {
+                val obj=node.asJsonObject
+                fun string(key:String):String? = obj.get(key)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString
+                val url=string("url") ?: string("address")
+                val title=string("title") ?: string("name") ?: string("label") ?: ""
+                val kind=(string("kind") ?: string("type"))?.let(::explicitDiscoveryKind)
+                if(url!=null) listOf(NamedDiscovery(discoveryLabel(title),url,kind))
+                else obj.entrySet().take(16).mapNotNull { (name,value)->
+                    val label=discoveryLabel(name)
+                    if(label.isNotBlank() && value.isJsonPrimitive && value.asJsonPrimitive.isString)
+                        NamedDiscovery(label,value.asString) else null
+                }
+            }
+        }.take(16)
+    }
+    // Common declarative discovery lists use newline or name::URL && name::URL.
+    // Single ampersands and all ordinary query parameters remain intact.
+    val rows=text.split(Regex("\\r?\\n|&&(?=\\s*[^/:?&=]{1,64}::)"),limit=32)
+    return rows.mapNotNull { line ->
+        val entry=line.trim(); if(entry.isBlank()) return@mapNotNull null
+        val pos=entry.indexOf("::")
+        val title=if(pos>0) discoveryLabel(entry.substring(0,pos)) else ""
+        if(title.isNotBlank()) NamedDiscovery(title,entry.substring(pos+2).trim())
+        else NamedDiscovery("",entry)
+    }.take(16)
+}
+
+private fun selectionForDiscovery(raw:String):Boolean = runCatching {
+    val spec=parseRule(raw)
+    require(spec.expression.isNotBlank())
+    validateSelection(spec.expression)
+}.isSuccess
+
+/** No discovery is synthesized from a search template. Every endpoint is explicit and
+ * separately validated; unsupported optional discovery rules cannot disable ordinary search. */
+internal fun discoveryFeeds(s: Provider): List<DiscoveryFeedRule> {
+    if(!s.active) return emptyList()
+    val result=mutableListOf<DiscoveryFeedRule>()
+    for(family in discoveryFamilies) {
+        val keys=family.keys.filter { s[it].isNotBlank() }
+        for(key in keys) {
+            val prefixes=(listOf(key.removeSuffix("Url"))+family.prefixes).distinct()
+            fun field(suffixes:List<String>, fallback:String=""):String {
+                val candidates=prefixes.flatMap { prefix->suffixes.map { s[prefix+it] } }.filter { it.isNotBlank() }
+                // An explicitly configured invalid selector is not silently substituted for a required rule.
+                if(candidates.isNotEmpty()) return candidates.first().takeIf(::selectionForDiscovery).orEmpty()
+                if(fallback.isNotBlank() && selectionForDiscovery(fallback)) return fallback
+                return ""
+            }
+            val list=field(listOf("List","BookList"),s["ruleSearchList"])
+            val titleRule=field(listOf("Name","BookName","BookTitle"),s["ruleSearchName"])
+            val detail=field(listOf("NoteUrl","BookUrl","DetailUrl","InfoUrl","BookNoteUrl","BookDetailUrl"),s["ruleSearchNoteUrl"])
+            if(list.isBlank() || titleRule.isBlank() || detail.isBlank()) continue
+            val cover=field(listOf("CoverUrl","Cover","BookCoverUrl"),s["ruleSearchCoverUrl"])
+            val author=field(listOf("Author","BookAuthor"),s["ruleSearchAuthor"])
+            for(entry in namedDiscoveryRules(s[key])) {
+                if(result.size>=16) return result
+                val address=runCatching {
+                    val spec=parseRule(entry.rule)
+                    require(!Regex("(?i)searchKey|\\{\\{\\s*key\\s*}}") .containsMatchIn(spec.expression))
+                    val resolved=searchTemplate(spec.expression,"",1)
+                    require(!hasStaticCredential(resolved))
+                    absolute(s.host,resolved).also { require(it.isNotBlank()) }
+                }.getOrNull() ?: continue
+                val title=entry.title.ifBlank { family.title }
+                val kind=discoveryKind(title,family,entry.kind)
+                val identity=stableRulesFingerprint(mapOf("provider" to s.id,"key" to key,"title" to title,"address" to address))
+                if(result.none { it.address==address && it.title==title })
+                    result+=DiscoveryFeedRule(identity,title,kind,address,entry.rule,list,titleRule,detail,cover,author)
+            }
+        }
+    }
+    return result
+}
+
+/** Canonical and length-framed to prevent collisions when values contain separators. */
+internal fun stableRulesFingerprint(rules: Map<String,String>):String {
+    val digest=java.security.MessageDigest.getInstance("SHA-256")
+    fun field(text:String) {
+        val bytes=text.toByteArray(Charsets.UTF_8)
+        digest.update(java.nio.ByteBuffer.allocate(4).putInt(bytes.size).array());digest.update(bytes)
+    }
+    for((key,value) in rules.toSortedMap()) { field(key);field(value) }
+    val hex="0123456789abcdef"
+    return buildString(64) { for(byte in digest.digest()) { val v=byte.toInt() and 255;append(hex[v ushr 4]);append(hex[v and 15]) } }
 }
 
 private data class Replacement(val selector: String, val from: String? = null, val to: String = "", val regex: Boolean = false)
@@ -1004,6 +1175,30 @@ object Network {
                 variables=vars,
             )
         }
+    }
+
+    /** Used by both network discovery and local fixture tests; preserve source order. */
+    internal fun discoveryBooks(s:Provider,feed:DiscoveryFeedRule,node:Any,base:String):List<Book> {
+        val seen=mutableSetOf<String>()
+        return Rules.values(node,feed.list,true).asSequence().mapNotNull { n->
+            val vars=Rules.variables(n,listOf(feed.titleRule,feed.detail,feed.cover,feed.author))
+                .let { m->if("comic_id" in m)m else m+("comic_id" to Rules.value(n,"$.comic_id")) }
+            val title=Rules.value(n,feed.titleRule,vars).take(200)
+            val link=absolute(base,Rules.value(n,feed.detail,vars))
+            if(title.isBlank() || link.isBlank() || !seen.add(link)) null else Book(
+                s.name+"|"+link,title,s.name,
+                picture(s,base,Rules.value(n,feed.cover,vars),feed.cover),
+                sid=s.id,url=link,author=Rules.value(n,feed.author,vars).take(200),
+                comicId=vars["comic_id"].orEmpty(),
+                requestHeaders=sourceHeaders(s,feed.detail,base),variables=vars,
+            )
+        }.take(24).toList()
+    }
+
+    internal fun discover(s:Provider,feed:DiscoveryFeedRule):List<Book> {
+        require(s.active && s.usable) { "请先启用兼容图源" }
+        val (node,base)=fetch(feed.address,s.host,s,feed.addressRule)
+        return discoveryBooks(s,feed,node,base)
     }
 
     fun catalog(s:Provider,b:Book):Pair<Book,List<Chapter>> {
