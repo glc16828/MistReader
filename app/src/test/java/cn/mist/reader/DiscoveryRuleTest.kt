@@ -79,4 +79,25 @@ class DiscoveryRuleTest {
         assertNotEquals(stableRulesFingerprint(first),stableRulesFingerprint(first+ ("a" to "b|c2")))
         assertEquals(64,stableRulesFingerprint(first).length)
     }
+
+    @Test fun plannerBalancesKindsAndBoundsLargeProviderPacks() = runBlocking {
+        val enabled=(0..100).map { i -> provider("bookSourceName" to "测试$i",
+            "ruleFindUrl" to "推荐::/rec\n分类::/category\n周排行::/rank\n最新::/latest") }
+        val plan=buildDiscoveryPlan(enabled)
+        assertEquals(101,plan.capableSources)
+        assertEquals(404,plan.totalSections)
+        assertEquals(72,plan.tasks.size)
+        assertEquals(72,plan.tasks.map { it.id }.distinct().size)
+        val first=plan.tasks.take(12).map{it.section().kind}
+        assertEquals(DiscoveryKind.Recommendation,first.first())
+        assertTrue(first.containsAll(listOf(DiscoveryKind.Recommendation,DiscoveryKind.Category,
+            DiscoveryKind.Ranking,DiscoveryKind.Updates)))
+        assertFalse(plan.tasks.any { it.section().searchFallback })
+        val searchOnly=(0..100).map { i->provider("bookSourceName" to "仅搜索$i") }
+        assertEquals(3,buildDiscoveryPlan(searchOnly).tasks.size)
+        assertTrue(buildDiscoveryPlan(searchOnly).tasks.all { it.section().searchFallback && it.section().kind==DiscoveryKind.Other })
+        assertTrue(buildDiscoveryPlan(searchOnly.map { it.copy(active=false) }).tasks.isEmpty())
+        assertTrue(buildDiscoveryPlan(emptyList()).tasks.isEmpty())
+    }
+
 }

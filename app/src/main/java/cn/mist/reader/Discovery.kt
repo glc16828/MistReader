@@ -34,19 +34,40 @@ internal suspend fun buildDiscoveryPlan(enabled: List<Provider>): DiscoveryPlan 
     val fallback=if(!explicitRec) enabled.filter { it.active }.take(3).map { DiscoveryTask(it,null) } else emptyList()
     val total=sourceGroups.sumOf { it.size } + fallback.size
     val plan=mutableListOf<DiscoveryTask>()
-    // Make recommendations immediately accessible even when many other sections precede them.
-    for(group in sourceGroups) {
-        if(plan.size>=DISCOVERY_VISIBLE_LIMIT) break
-        group.firstOrNull { it.rule?.kind==DiscoveryKind.Recommendation }?.let { plan+=it }
+    val plannedIds=mutableSetOf<String>()
+    fun add(task:DiscoveryTask):Boolean {
+        if(plan.size>=DISCOVERY_VISIBLE_LIMIT || !plannedIds.add(task.id))return false
+        plan+=task;return true
     }
-    if(plan.size<DISCOVERY_VISIBLE_LIMIT) plan+=fallback.take(DISCOVERY_VISIBLE_LIMIT-plan.size)
+    // Keep recommendations at the start, but reserve first-batch slots for real rank,
+    // category, update and other entries. Hundreds of recommendation sources must not
+    // crowd out every other type before the global cap is reached.
+    fun reserve(kind:DiscoveryKind,limit:Int) {
+        var count=0
+        for(group in sourceGroups) {
+            if(count>=limit)break
+            val task=group.firstOrNull { it.rule?.kind==kind && it.id !in plannedIds } ?: continue
+            if(add(task))count++
+        }
+        // If only one source exposes this type, its additional named sections can fill
+        // the unused reserved slots without preventing other types from appearing.
+        if(count<limit)for(group in sourceGroups)for(task in group) {
+            if(count>=limit) break
+            if(task.rule?.kind==kind && add(task))count++
+        }
+    }
+    reserve(DiscoveryKind.Recommendation,4)
+    for(task in fallback)add(task)
+    reserve(DiscoveryKind.Ranking,3)
+    reserve(DiscoveryKind.Category,3)
+    reserve(DiscoveryKind.Updates,1)
+    reserve(DiscoveryKind.Other,1)
     for(i in 0 until (sourceGroups.maxOfOrNull { it.size } ?: 0)) {
         for(group in sourceGroups) {
-            if(plan.size>=DISCOVERY_VISIBLE_LIMIT) break
-            val task=group.getOrNull(i) ?: continue
-            if(plan.none { it.id==task.id }) plan+=task
+            if(plan.size>=DISCOVERY_VISIBLE_LIMIT)break
+            group.getOrNull(i)?.let(::add)
         }
-        if(plan.size>=DISCOVERY_VISIBLE_LIMIT) break
+        if(plan.size>=DISCOVERY_VISIBLE_LIMIT)break
     }
     return DiscoveryPlan(plan,sourceGroups.size,total)
 }
