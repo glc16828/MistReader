@@ -10,10 +10,10 @@ private const val DISCOVERY_WORKERS = 3
 private const val DISCOVERY_TTL = 20 * 60 * 1000L
 private const val DISCOVERY_ERROR_TTL = 2 * 60 * 1000L
 
-internal data class DiscoveryTask(val provider: Provider, val rule: DiscoveryFeedRule?) {
-    val id: String = rule?.id ?: stableRulesFingerprint(mapOf("fallback" to provider.id))
+internal data class DiscoveryTask(val provider: Provider, val rule: DiscoveryFeedRule?, val query:String?=null) {
+    val id: String = rule?.id ?: stableRulesFingerprint(mapOf("fallback" to provider.id,"query" to query.orEmpty()))
     fun section() = DiscoverySection(id, provider.id, provider.name,
-        rule?.title ?: "搜索发现 · 漫画", rule?.kind ?: DiscoveryKind.Other, searchFallback = rule == null)
+        rule?.title ?: "搜索发现 · ${query ?: "漫画"}", rule?.kind ?: DiscoveryKind.Other, searchFallback = rule == null)
 }
 
 internal data class DiscoveryPlan(val tasks: List<DiscoveryTask>, val capableSources: Int, val totalSections: Int)
@@ -123,7 +123,33 @@ private fun homeSafeBook(book:Book):Boolean =
     book.title.isNotBlank() && book.url.isNotBlank() && book.sid.isNotBlank() && book.id !in setOf("s0","s1","s2") &&
         !adultLabel.containsMatchIn(normalizedMetadata(listOf(book.title,book.source,book.intro).joinToString(" ")))
 
-internal data class HomeFeedBook(val key:String, val book:Book, val alternatives:List<Book>, val kind:DiscoveryKind)
+internal data class HomeFeedBook(val key:String, val book:Book, val alternatives:List<Book>, val kind:DiscoveryKind, val searchFallback:Boolean=false, val localCatalog:Boolean=false)
+
+/** Normalize visible labels, not request URLs or rule values. Do not guess missing
+ * author, title or cover; preserve punctuation and meaningful title suffixes. */
+internal fun displayComicText(raw:String):String {
+    val decoded=if(raw.contains('&') || Regex("<[A-Za-z/][^>]*>").containsMatchIn(raw))
+        org.jsoup.Jsoup.parseBodyFragment(raw).text() else raw
+    return decoded.replace(Regex("[\\p{Cc}\\p{Cf}]+")," ").replace(Regex("[\\s\\u00A0]+")," ").trim()
+}
+private val navigationTitle=Regex("(?i)^(首页|上一页|下一页|上一话|下一话|更多|加载更多|查看更多|点击阅读|立即阅读|开始阅读|返回|最新章节|章节列表|目录|漫画列表|登录|注册|next|previous|home|more|第[0-9一二三四五六七八九十百零]+[话章回集])$")
+internal fun normalizedComicBook(book:Book):Book? {
+    val title=displayComicText(book.title)
+    if(title.isBlank() || navigationTitle.matches(title) || title.startsWith("http://",true) || title.startsWith("https://",true)) return null
+    return book.copy(title=title,author=displayComicText(book.author),intro=displayComicText(book.intro))
+}
+internal fun searchGroups(input:List<Book>):List<List<Book>> {
+    val groups=linkedMapOf<String,MutableList<Book>>()
+    val seen=mutableSetOf<Pair<String,String>>()
+    for(raw in input) {
+        val b=normalizedComicBook(raw) ?: continue
+        val identity=b.sid to b.url.ifBlank{b.id}
+        if(!seen.add(identity))continue
+        val key=searchGroupKey(b)
+        groups.getOrPut(key){mutableListOf()}.add(b)
+    }
+    return groups.values.map { books->books.sortedByDescending{it.cover.isNotBlank()} }
+}
 private fun canonicalWorkField(s:String)=normalizedMetadata(s).trim().replace(Regex("""\s+""")," ").lowercase(java.util.Locale.ROOT)
 private fun exactWorkKey(book:Book):String? {
     val title=canonicalWorkField(book.title)
@@ -131,6 +157,8 @@ private fun exactWorkKey(book:Book):String? {
     return if(title.isNotBlank() && author.isNotBlank() && author !in setOf("未知","佚名","unknown","匿名","-","无","n/a"))
         stableRulesFingerprint(mapOf("title" to title,"author" to author)) else null
 }
+internal fun searchGroupKey(b:Book):String =
+    exactWorkKey(b) ?: stableRulesFingerprint(mapOf("sid" to b.sid,"url" to b.url.ifBlank{b.id}))
 private fun kindPriority(kind:DiscoveryKind)=when(kind){
     DiscoveryKind.Recommendation->0
     DiscoveryKind.Ranking->1
@@ -141,31 +169,38 @@ private fun kindPriority(kind:DiscoveryKind)=when(kind){
 /** Stable, conservative identity. Same URL is a duplicate; cross-source works merge
  * only when nonempty normalized title AND author agree. No fuzzy same-title matching. */
 internal fun aggregateHomeBooks(sections:List<DiscoverySection>):List<HomeFeedBook>{
-    data class Cluster(val key:String,val books:MutableList<Book>,var kind:DiscoveryKind)
+    data class Cluster(val key:String,val books:MutableList<Book>,var kind:DiscoveryKind,var searchFallback:Boolean,var localCatalog:Boolean)
     val byWork=mutableMapOf<String,Cluster>()
     val byUrl=mutableMapOf<Pair<String,String>,Cluster>()
     val ordered=mutableListOf<Cluster>()
     for(section in sections) {
-        if(section.loading || section.error!=null || section.searchFallback || adultLabel.containsMatchIn(normalizedMetadata(section.title)))continue
-        for(book in section.books) {
+        if(section.loading || section.error!=null || (section.searchFallback && !section.title.startsWith("搜索发现 · ")) || adultLabel.containsMatchIn(normalizedMetadata(section.title)))continue
+        for(raw in section.books) {
+            val book=normalizedComicBook(raw) ?: continue
             if(book.sid!=section.providerId || !homeSafeBook(book))continue
             val urlKey=book.sid to book.url
             val workKey=exactWorkKey(book)
             val existing=byUrl[urlKey] ?: workKey?.let{byWork[it]}
             val group=existing ?: Cluster(workKey ?: stableRulesFingerprint(mapOf("sid" to book.sid,"url" to book.url)),
-                mutableListOf(),section.kind).also{ordered+=it}
+                mutableListOf(),section.kind,section.searchFallback,section.title=="最近浏览").also{ordered+=it}
             // Preserve the first real representative, prefer an actual cover if it was absent.
             val previous=group.books.indexOfFirst{it.sid==book.sid && it.url==book.url}
             if(previous<0)group.books+=book
             else if(group.books[previous].cover.isBlank()&&book.cover.isNotBlank())group.books[previous]=book
             byUrl[urlKey]=group
             workKey?.let{byWork.putIfAbsent(it,group)}
-            if(kindPriority(section.kind)<kindPriority(group.kind))group.kind=section.kind
+            val origin=if(section.title=="最近浏览")3 else if(section.searchFallback)2 else 0
+            val previousOrigin=if(group.localCatalog)3 else if(group.searchFallback)2 else 0
+            if(origin<previousOrigin || origin==previousOrigin && kindPriority(section.kind)<kindPriority(group.kind)){
+                group.kind=section.kind
+                group.searchFallback=section.searchFallback
+                group.localCatalog=section.title=="最近浏览"
+            }
         }
     }
     return ordered.mapNotNull{group->
         val primary=group.books.firstOrNull{it.cover.isNotBlank()} ?: group.books.firstOrNull() ?: return@mapNotNull null
-        HomeFeedBook(group.key,primary,group.books.filter{it.sid!=primary.sid||it.url!=primary.url},group.kind)
+        HomeFeedBook(group.key,primary,group.books.filter{it.sid!=primary.sid||it.url!=primary.url},group.kind,group.searchFallback,group.localCatalog)
     }
 }
 
@@ -183,13 +218,13 @@ internal fun decodeRecommendationCache(raw: String): List<RecommendationCacheEnt
         parsed.filter { row ->
             runCatching { row.fingerprint.length == 64 && row.section.books.isNotEmpty() &&
                 row.section.books.size <= HOME_BOOK_LIMIT && row.section.books.all(::homeSafeBook) && row.section.providerId.isNotBlank() &&
-                !row.section.searchFallback && row.section.title.isNotBlank() && row.section.kind in DiscoveryKind.entries }.getOrDefault(false)
+                (!row.section.searchFallback || row.section.title.startsWith("搜索发现 · ")) && row.section.title.isNotBlank() && row.section.kind in DiscoveryKind.entries }.getOrDefault(false)
         }.take(HOME_CACHE_ENTRIES)
     }.getOrDefault(emptyList())
 }
 
 internal fun encodeRecommendationCache(entries: List<RecommendationCacheEntry>): String {
-    val accepted=entries.filter{!it.section.searchFallback}.take(HOME_CACHE_ENTRIES).map { row ->
+    val accepted=entries.filter{!it.section.searchFallback || it.section.title.startsWith("搜索发现 · ")}.take(HOME_CACHE_ENTRIES).map { row ->
         row.copy(section=row.section.copy(books=row.section.books.filter(::homeSafeBook).take(HOME_BOOK_LIMIT),loading=false,error=null))
     }.filter{it.section.books.isNotEmpty()}.toMutableList()
     val gson=com.google.gson.Gson()
@@ -201,14 +236,14 @@ internal fun encodeRecommendationCache(entries: List<RecommendationCacheEntry>):
     return "[]"
 }
 
-internal data class HomeRecommendationPlan(val explicit: List<DiscoveryTask>, val fallback: List<DiscoveryTask>)
+internal data class HomeRecommendationPlan(val explicit: List<DiscoveryTask>, val fallback: List<DiscoveryTask>, val search:List<DiscoveryTask> = emptyList())
 
 /** Candidate tasks correspond to actual declared feed endpoints. The fallback is
  * explicitly provided browse/category data; never a fixed keyword or fake ranking. */
 internal suspend fun buildHomeRecommendationPlan(
     enabled: List<Provider>, priority: Map<String,Int> = emptyMap(),
 ): HomeRecommendationPlan {
-    val sorted = enabled.filter { it.active && homeSafeSource(it) }.distinctBy { it.id }
+    val sorted = enabled.filter { it.active && it.readUsable && homeSafeSource(it) }.distinctBy { it.id }
         .sortedByDescending { priority[it.id] ?: 0 }
     val explicit=mutableListOf<DiscoveryTask>()
     val fallback=mutableListOf<DiscoveryTask>()
@@ -223,7 +258,10 @@ internal suspend fun buildHomeRecommendationPlan(
         // Rotate through independently configured feeds when the first of a kind fails.
         rules.filter{it !in primary && it!=browse}.forEach{secondary+=DiscoveryTask(provider,it)}
     }
-    return HomeRecommendationPlan(explicit,fallback+secondary)
+    // A bounded, real search supplements a feed only if site sections yield too few works.
+    // This is explicitly labeled 搜索发现, never a site's editorial or popularity data.
+    val searches=sorted.filter{it.searchUsable}.map{DiscoveryTask(it,null,"漫画")}
+    return HomeRecommendationPlan(explicit,fallback+secondary,searches)
 }
 
 internal data class HomeFeedDiagnostic(val title:String,val result:String,val updatedAt:Long)
@@ -277,7 +315,7 @@ internal class DiscoveryController(
     private fun valid(row:RecommendationCacheEntry, clock:Long):Boolean =
         fingerprints[row.section.providerId]==row.fingerprint &&
             clock>=row.section.updatedAt && clock-row.section.updatedAt<=HOME_CACHE_MAX_AGE &&
-            !row.section.searchFallback && row.section.books.any(::homeSafeBook) &&
+            (!row.section.searchFallback || row.section.title.startsWith("搜索发现 · ")) && row.section.books.any(::homeSafeBook) &&
             !adultLabel.containsMatchIn(normalizedMetadata(row.section.title))
 
     private fun persist() {
@@ -299,7 +337,7 @@ internal class DiscoveryController(
     }
 
     fun sourcesChanged(providers:List<Provider>) {
-        val enabled=providers.filter { it.active && homeSafeSource(it) }.distinctBy { it.id }
+        val enabled=providers.filter { it.active && it.readUsable && homeSafeSource(it) }.distinctBy { it.id }
         if(enabled==sourceSnapshot && cacheLoaded)return
         if(!homeVisible && loading){generation++;job?.cancel();retryTarget=null;loading=false}
         val previous=sourceSnapshot.associateBy { it.id }
@@ -379,7 +417,7 @@ internal class DiscoveryController(
                 val plan=withContext(Dispatchers.Default){buildHomeRecommendationPlan(input,priority)}
                 ensureActive()
                 if(gen!=generation)return@launch
-                if(providerId==null) capableSources=(plan.explicit+plan.fallback).map{it.provider.id}.distinct().size
+                if(providerId==null) capableSources=(plan.explicit+plan.fallback+plan.search).map{it.provider.id}.distinct().size
                 val plannedIds=(plan.explicit+plan.fallback).map{it.provider.id}.toSet()
                 input.filter { it.id !in plannedIds }.forEach { p->
                     diagnosticsByFeed["none:${p.id}"]=p.id to HomeFeedDiagnostic("推荐栏目","该图源未提供可用独立推荐或浏览规则",now())
@@ -400,7 +438,7 @@ internal class DiscoveryController(
 
     private suspend fun load(plan:HomeRecommendationPlan,force:Boolean,gen:Int,targeted:Boolean) {
         var budget=HOME_REQUEST_LIMIT
-        val all=plan.explicit+plan.fallback
+        val all=plan.explicit+plan.fallback+plan.search
         val ids=all.map{it.id}.toSet()
         if(!targeted){ cooldown.keys.retainAll(ids);lastAttempt.keys.retainAll(ids) }
         val cold=cache.isEmpty()
@@ -443,13 +481,15 @@ internal class DiscoveryController(
                                 ?: throw java.io.IOException("Read timed out")
                             ensureActive()
                             if(gen!=generation)return@async
-                            val books=response.filter{it.sid==task.provider.id&&homeSafeBook(it)}
-                                .distinctBy{it.sid to it.url}.take(HOME_BOOK_LIMIT)
+                            val already=if(task.query!=null)cache.values.filter{!it.section.searchFallback}
+                                .flatMap{it.section.books}.map{it.sid to it.url}.toSet() else emptySet()
+                            val books=response.mapNotNull(::normalizedComicBook).filter{it.sid==task.provider.id&&homeSafeBook(it)}
+                                .filter{(it.sid to it.url) !in already}.distinctBy{it.sid to it.url}.take(HOME_BOOK_LIMIT)
                             if(books.isNotEmpty()){
                                 store(task,books)
                                 diagnostic(task,"成功 · ${books.size} 部漫画")
                             }else{
-                                diagnostic(task,if(response.isEmpty())"网站返回空栏目；请检查解析规则" else "没有符合展示条件的漫画")
+                                diagnostic(task,if(response.isEmpty())"网站返回空栏目；请检查解析规则" else if(task.query!=null && already.isNotEmpty())"未找到新增的可展示漫画" else "没有符合展示条件的漫画")
                                 cooldown[task.id]=now()+HOME_FAILURE_COOLDOWN
                             }
                         }catch(e:CancellationException){throw e}
@@ -466,8 +506,12 @@ internal class DiscoveryController(
                 if(cold && !targeted && aggregateHomeBooks(cache.values.map{it.section}).size>=12)return
             }
         }
-        phase(plan.explicit,if(plan.fallback.isEmpty())budget else HOME_EXPLICIT_LIMIT)
-        if(!cold || targeted || aggregateHomeBooks(cache.values.map{it.section}).size<12)
-            phase(plan.fallback,budget)
+        val nativeFeedBudget=if(plan.search.isNotEmpty()) (budget-4).coerceAtLeast(1) else budget
+        phase(plan.explicit,if(plan.fallback.isEmpty())nativeFeedBudget else minOf(HOME_EXPLICIT_LIMIT,nativeFeedBudget))
+        if(targeted || aggregateHomeBooks(cache.values.map{it.section}).count{!it.searchFallback}<12)
+            phase(plan.fallback,(budget-if(plan.search.isNotEmpty())4 else 0).coerceAtLeast(0))
+        if(targeted || aggregateHomeBooks(cache.values.map{it.section}).count{!it.searchFallback}<12)
+            phase(plan.search,minOf(budget,4))
     }
 }
+

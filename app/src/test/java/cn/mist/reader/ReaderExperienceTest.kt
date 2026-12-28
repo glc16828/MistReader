@@ -45,11 +45,55 @@ class ReaderProfileTest {
         assertEquals(3 to 0, readerStripPosition(4, 4, 75))
         assertEquals(0 to 0, readerStripPosition(0, 3, 100))
     }
-    @Test fun simplifiedModeChoicesKeepStoredModes() {
+    @Test fun simplifiedModeChoicesMigrateLegacyModes() {
+        val expected=listOf(0,1,2,1,2,1,2,0)
         for (mode in 0..7) {
-            assertEquals(mode, readerModeFromChoice(readerModeChoice(mode), mode in 3..4))
+            assertEquals(expected[mode],readerModeChoice(mode))
+            assertEquals(expected[mode],ReaderProfile(mode=mode).normalized().mode)
         }
-        assertTrue(gson.fromJson("{\"mode\":1}", ReaderProfile::class.java).chapterPreload)
+        val p=gson.fromJson("{\"mode\":1}",ReaderProfile::class.java).normalized()
+        assertTrue(p.chapterPreload)
+        assertTrue(p.crop)
+        assertFalse(p.wifiPreload)
+        assertFalse(p.doubleTap)
+        assertFalse(p.showPage)
+        assertTrue(p.flip)
+        assertFalse(p.gap)
+        assertEquals(2,p.background)
+        assertEquals(0,p.filter)
+        assertEquals(0,p.stayAwake)
+        assertEquals(2,p.preload)
+    }
+    @Test fun legacyRemovedTogglesCannotSurviveRestore() {
+        val p=ReaderProfile(showPage=true,gap=true,flip=false,fit=3,wide=2,filter=3,
+            tapZones=2,doubleTap=true,preload=0,wifiPreload=true,chapterPreload=false,
+            animation=1).normalized()
+        assertFalse(p.showPage);assertFalse(p.gap);assertTrue(p.flip)
+        assertEquals(0,p.fit);assertEquals(0,p.wide);assertEquals(0,p.filter)
+        assertEquals(0,p.tapZones);assertFalse(p.doubleTap)
+        assertEquals(2,p.preload);assertFalse(p.wifiPreload);assertTrue(p.chapterPreload)
+        assertEquals(0,p.animation)
+    }
+    @Test fun screenAwakeAndPrefetchRespectForegroundAndNetworkPolicy() {
+        assertTrue(readerShouldStayAwake(0,true,true,false))
+        assertFalse(readerShouldStayAwake(0,true,true,true))
+        assertTrue(readerShouldStayAwake(1,true,false,true))
+        assertFalse(readerShouldStayAwake(1,false,true,false))
+        assertFalse(readerShouldStayAwake(2,true,true,false))
+        assertTrue(readerPrefetchPolicy(false,false,true,true,false))
+        assertFalse(readerPrefetchPolicy(false,false,true,true,true))
+        assertTrue(readerPrefetchPolicy(false,true,true,false,true))
+        assertFalse(readerPrefetchPolicy(true,false,true,false,false))
+        assertFalse(readerPrefetchPolicy(false,true,false,false,false))
+    }
+    @Test fun endSwipeMustBeDeliberateAndInReadingDirection() {
+        assertTrue(readerEndSwipe(-80f,4f,true,false,40f))
+        assertTrue(readerEndSwipe(80f,4f,true,true,40f))
+        assertTrue(readerEndSwipe(3f,-80f,false,false,40f))
+        assertFalse(readerEndSwipe(80f,4f,true,false,40f))
+        assertFalse(readerEndSwipe(-30f,0f,true,false,40f))
+        assertFalse(readerEndSwipe(-80f,70f,true,false,40f))
+        assertFalse(readerEndSwipe(Float.NaN,-80f,false,false,40f))
     }
     @Test fun imageRetryIsBoundedAndBacksOff() {
         assertEquals(650L, readerRetryDelay(0))
@@ -73,11 +117,11 @@ class ReaderProfileTest {
     }
     @Test fun sanitizeProfile() {
         val p = ReaderProfile(mode=100,manual=Float.NaN,wide=9,preload=-1,fit=9).normalized()
-        assertEquals(7,p.mode)
+        assertEquals(0,p.mode)
         assertEquals(.65f,p.manual,0.001f)
-        assertEquals(2,p.wide)
-        assertEquals(0,p.preload)
-        assertEquals(3,p.fit)
+        assertEquals(0,p.wide)
+        assertEquals(2,p.preload)
+        assertEquals(0,p.fit)
     }
 }
 
@@ -169,6 +213,22 @@ class RollingChapterCacheTest {
             assertFalse(root.walkTopDown().any { it.name.endsWith(".part") })
             now += 16L * 60L * 1000L
             assertNull(cache.pages(book, chapters[1], "rules", true))
+        } finally { root.deleteRecursively() }
+    }
+
+    @Test fun changedNetworkPolicyStopsBeforeImageFetch() = runBlocking {
+        val root=Files.createTempDirectory("mist-cache-policy").toFile()
+        try {
+            var allowed=true
+            var downloads=0
+            val cache=RollingChapterCache(root,fetchImage={_,_,_-> downloads++;true})
+            cache.prefetch(book,listOf(chapters[1]),"rules",emptyList(),1,
+                allowNetwork={allowed}) {
+                allowed=false
+                listOf(path(it))
+            }
+            assertEquals(0,downloads)
+            assertNull(cache.imageFile(path(chapters[1])))
         } finally { root.deleteRecursively() }
     }
 

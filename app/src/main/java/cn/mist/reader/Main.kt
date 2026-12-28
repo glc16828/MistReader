@@ -2,6 +2,9 @@
 
 package cn.mist.reader
 
+import android.animation.ValueAnimator
+import android.database.ContentObserver
+import android.provider.Settings
 import android.content.Context
 import android.net.ConnectivityManager
 import android.os.*
@@ -30,7 +33,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 class Appearance(context:Context) {
     private val prefs=context.getSharedPreferences("display",Context.MODE_PRIVATE)
     // 0 uses the existing dark flag, 1 follows system, 2 pure black.
-    var theme by mutableIntStateOf(prefs.getInt("appearance_theme",0).coerceIn(0,2))
+    var theme by mutableIntStateOf(prefs.getInt("appearance_theme",1).coerceIn(0,2))
         private set
     // 0 = optical + blur, 1 = blur only, 2 = static tint.
     var quality by mutableIntStateOf(prefs.getInt("appearance_quality",0).coerceIn(0,2))
@@ -49,7 +52,7 @@ class Appearance(context:Context) {
     fun selectPalette(v:Int) {palette=v.coerceIn(0,7);prefs.edit().putInt("appearance_palette",palette).apply()}
     fun selectCompact(v:Boolean){compactDock=v;prefs.edit().putBoolean("appearance_compact",v).apply()}
     fun reload(){
-        theme=prefs.getInt("appearance_theme",0).coerceIn(0,2)
+        theme=prefs.getInt("appearance_theme",1).coerceIn(0,2)
         quality=prefs.getInt("appearance_quality",0).coerceIn(0,2)
         palette=prefs.getInt("appearance_palette",0).coerceIn(0,7)
         compactDock=prefs.getBoolean("appearance_compact",true)
@@ -78,6 +81,12 @@ class Main : ComponentActivity() {
     private var lastBarVisibility: Boolean? = null
     private var lastBarLight: Boolean? = null
     private var lastKeepAwake: Boolean? = null
+    private var systemReducedMotion by mutableStateOf(!ValueAnimator.areAnimatorsEnabled())
+    private val motionObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) {
+            systemReducedMotion = !ValueAnimator.areAnimatorsEnabled()
+        }
+    }
     private val capturedVolumeKeys = mutableSetOf<Int>()
 
     // Local crash receipt deliberately excludes messages, URLs, provider data and
@@ -115,11 +124,15 @@ class Main : ComponentActivity() {
                 }
                 .build()
         lib = Library(this, lifecycleScope)
+        contentResolver.registerContentObserver(Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE), false, motionObserver)
+        systemReducedMotion = !ValueAnimator.areAnimatorsEnabled()
+        lib.reduce=systemReducedMotion
+        lib.touch=true
         setContent {
             val d=when(appearance.theme){1->isSystemInDarkTheme();2->true;else->lib.dark}
             val pure=appearance.theme==2
             val primary = appearance.primary(d)
-            val softWhite = Color(0xfffafafa)
+            val softWhite = Color(0xfff8f8f8)
             val darkBase = if(pure) Color.Black else Color(0xff141414)
             val colors =
                 if (d)
@@ -160,12 +173,14 @@ class Main : ComponentActivity() {
                         outline=Color(0xff929292), outlineVariant=Color(0xffdddddd),
                     )
             SideEffect {
+                if(lib.reduce!=systemReducedMotion) lib.reduce=systemReducedMotion
+                if(!lib.touch) lib.touch=true // View.performHapticFeedback still respects the system setting.
                 if(displayDark!=d) {displayDark=d;bars()}
                 if(appearance.theme!=0 && lib.dark!=d) lib.dark=d
             }
             // Android's default stretch effect can redraw captured glass layers on every
             // edge frame. Keep ordinary page/navigation motion, but remove edge stretch.
-            CompositionLocalProvider(ReduceMotion provides lib.reduce, LocalOverscrollConfiguration provides null) {
+            CompositionLocalProvider(ReduceMotion provides systemReducedMotion, LocalOverscrollConfiguration provides null) {
                 MaterialTheme(colorScheme = colors) { Root(lib) }
             }
         }
@@ -214,11 +229,13 @@ class Main : ComponentActivity() {
             controller.isAppearanceLightNavigationBars = lightIconsBackground
             lastBarLight = lightIconsBackground
         }
-        val hide = read && lib.immersive
+        val hide = read
         if (force || lastBarVisibility != hide) {
             controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            if (hide) controller.hide(WindowInsetsCompat.Type.systemBars())
-            else controller.show(WindowInsetsCompat.Type.systemBars())
+            // Reader stays edge-to-edge but keeps the real status bar (time, signal, battery).
+            controller.show(WindowInsetsCompat.Type.statusBars())
+            if (hide) controller.hide(WindowInsetsCompat.Type.navigationBars())
+            else controller.show(WindowInsetsCompat.Type.navigationBars())
             lastBarVisibility = hide
         }
         if (Build.VERSION.SDK_INT >= 28) {
@@ -239,7 +256,10 @@ class Main : ComponentActivity() {
 
     override fun onWindowFocusChanged(focused: Boolean) {
         super.onWindowFocusChanged(focused)
-        if (focused && ::lib.isInitialized) bars(force=true)
+        if (focused && ::lib.isInitialized) {
+            systemReducedMotion = !ValueAnimator.areAnimatorsEnabled()
+            bars(force=true)
+        }
     }
 
     override fun onStop() {
@@ -251,6 +271,7 @@ class Main : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        runCatching { contentResolver.unregisterContentObserver(motionObserver) }
         if (::images.isInitialized) images.shutdown()
         super.onDestroy()
     }

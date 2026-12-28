@@ -92,7 +92,7 @@ class NativeTest {
         }
         ui.waitUntil(12000){ui.activity.lib.sourceReasons.size==2 && !ui.activity.lib.sourcesSaving}
         ui.onNodeWithText("已选 1 个图源").assertDoesNotExist()
-        ui.onNodeWithText("原生规则待适配",substring=true).assertExists()
+        ui.onNodeWithContentDescription("原生规则待适配",useUnmergedTree=true).assertExists()
         ui.onNodeWithTag("source-search").assertDoesNotExist()
         ui.onNodeWithContentDescription("搜索图源").performClick()
         ui.onNodeWithTag("source-search").assertExists()
@@ -104,15 +104,15 @@ class NativeTest {
         ui.onNodeWithText("已选 1 个图源").assertExists()
         ui.onNodeWithText("全选").performClick()
         ui.onNodeWithText("已选 2 个图源").assertExists()
-        ui.onNodeWithText("启停").performClick()
-        ui.onNodeWithText("停用所选").performClick()
+        ui.onNodeWithText("停用",substring=false).performClick()
         ui.runOnIdle { assertFalse(ui.activity.lib.providers.first{it.id==valid.id}.active) }
-        ui.onNodeWithText("启停").performClick()
-        ui.onNodeWithText("启用所选").performClick()
+        ui.waitUntil(12000){!ui.activity.lib.sourcesSaving}
+        ui.onNodeWithText("启用",substring=false).performClick()
         ui.runOnIdle {
             assertTrue(ui.activity.lib.providers.first{it.id==valid.id}.active)
             assertFalse(ui.activity.lib.providers.first{it.id==invalid.id}.active)
         }
+        ui.waitUntil(12000){!ui.activity.lib.sourcesSaving}
         ui.onNodeWithText("删除").performClick()
         ui.onNodeWithText("删除 2 个图源？").assertExists()
         ui.onNodeWithText("取消").performClick()
@@ -120,12 +120,8 @@ class NativeTest {
         ui.onNodeWithContentDescription("退出选择").performClick()
         shot("sources")
         ui.onNodeWithText("失败图源测试").performClick()
-        ui.onNodeWithText("打开原网站").assertExists().performClick()
-        ui.runOnIdle {
-            val intent=org.robolectric.Shadows.shadowOf(ui.activity).nextStartedActivity
-            assertEquals(android.content.Intent.ACTION_VIEW,intent.action)
-            assertEquals("https://test.invalid/",intent.data.toString().let{if(it.endsWith("/"))it else "$it/"})
-        }
+        ui.onNodeWithText("打开原网站").assertDoesNotExist()
+        ui.runOnIdle { assertNull(org.robolectric.Shadows.shadowOf(ui.activity).nextStartedActivity) }
         ui.onNodeWithText("规则与诊断").performClick()
         ui.onNodeWithText("制源调试器").assertExists().performClick()
         ui.onNodeWithText("开始分步调试").assertExists()
@@ -136,6 +132,35 @@ class NativeTest {
         ui.onNodeWithContentDescription("关闭").performClick()
         ui.runOnIdle { ui.activity.lib.persistSources(emptyList()) }
         ui.waitUntil(12000){!ui.activity.lib.sourcesSaving}
+    }
+
+    @Test
+    fun failedSourceQuickDeleteKeepsUncertainSources() {
+        ui.waitUntil(12000){ui.activity.lib.ready}
+        val invalid=Provider(mapOf(
+            "bookSourceName" to "确认失败样本","bookSourceUrl" to "https://failed.invalid",
+            "ruleSearchName" to "@js:foo"),true)
+        val pending=Provider(mapOf(
+            "bookSourceName" to "未校验样本","bookSourceUrl" to "https://pending.invalid",
+            "ruleSearchUrl" to "/search?q={{searchKey}}",
+            "ruleSearchList" to "li","ruleSearchName" to "a@text","ruleSearchNoteUrl" to "a@href"),true)
+        ui.runOnIdle {
+            val lib=ui.activity.lib
+            lib.persistSources(listOf(invalid,pending))
+            lib.go(Screen.Sources)
+        }
+        ui.waitUntil(12000){!ui.activity.lib.sourcesSaving && ui.activity.lib.sourceReasons.size==2}
+        ui.runOnIdle {
+            val lib=ui.activity.lib
+            lib.testSources(listOf(invalid),"测试漫画")
+        }
+        ui.waitUntil(12000){!ui.activity.lib.testingSources && invalid.id in ui.activity.lib.failedSourceIds}
+        ui.onNodeWithText("1 个确认失败").assertExists()
+        ui.onNodeWithText("一键删除").performClick()
+        ui.onNodeWithText("删除 1 个图源？").assertExists()
+        ui.onNodeWithText("确认删除").performClick()
+        ui.waitUntil(12000){!ui.activity.lib.sourcesSaving}
+        ui.runOnIdle { assertEquals(listOf(pending.id),ui.activity.lib.providers.map{it.id}) }
     }
 
     @Test
@@ -159,7 +184,12 @@ class NativeTest {
             lib.prepareSourceImport(android.net.Uri.fromFile(file))
         }
         ui.waitUntil(12000){ui.activity.lib.previewImportReport!=null}
+        ui.onNodeWithText("已过滤 2 项").assertExists()
+        ui.onNodeWithText("保存",substring=false).assertIsNotEnabled()
+        ui.onNodeWithText("高级：保留 1 个仅资料图源").performClick()
         ui.onNodeWithText("已过滤 1 项").assertExists()
+        ui.onNodeWithText("过滤样本",substring=true).assertDoesNotExist()
+        ui.onNodeWithText("查看过滤原因").performClick()
         ui.onNodeWithText("过滤样本",substring=true).assertExists()
         ui.onNodeWithText("保存",substring=false).assertIsEnabled().performClick()
         ui.waitUntil(12000){!ui.activity.lib.sourcesSaving && ui.activity.lib.providers.any{it.name=="插件界面测试"}}
@@ -229,24 +259,33 @@ class NativeTest {
         ui.onNodeWithText("设置").performClick()
         ui.onNodeWithText("属于你的雾漫").assertDoesNotExist()
         ui.onNodeWithText("阅读设置").performClick()
-        ui.onNodeWithText("沉浸全屏").assertExists()
+        ui.onNodeWithText("沉浸全屏").assertDoesNotExist()
+        ui.onNodeWithText("阅读方式").assertExists()
         ui.onNodeWithText("自动感光").assertDoesNotExist()
         ui.onNodeWithText("阅读预设").assertDoesNotExist()
         ui.onNodeWithContentDescription("返回设置").performClick()
         shot("settings")
-        ui.onNodeWithText("外观与动效").performClick()
+        ui.onNodeWithText("外观与导航").performClick()
+        ui.runOnIdle { assertEquals(1,ui.activity.appearance.theme) }
+        ui.onNodeWithText("轻触反馈").assertDoesNotExist()
+        ui.onNodeWithText("减少动态效果").assertDoesNotExist()
+        ui.onNodeWithText("外观模式").performClick()
         ui.onNodeWithText("深色",substring=false).performClick()
         ui.runOnIdle { assertTrue(ui.activity.lib.dark) }
         shot("appearance-dark")
+        ui.onNodeWithText("外观模式").performClick()
         ui.onNodeWithText("浅色",substring=false).performClick()
+        ui.onNodeWithText("主题色").performClick()
         ui.onNodeWithText("杏茶").performClick()
         ui.runOnIdle { assertEquals(4, ui.activity.appearance.palette) }
+        ui.onNodeWithText("主题色").performClick()
         ui.onNodeWithText("墨黑").performClick()
         ui.runOnIdle {
             assertEquals(7, ui.activity.appearance.palette)
             assertFalse(ui.activity.lib.dark)
             assertEquals(androidx.compose.ui.graphics.Color(0xff242424), ui.activity.appearance.primary(false))
         }
+        ui.onNodeWithText("主题色").performClick()
         ui.onNodeWithText("暖雾").performClick()
         ui.onNodeWithContentDescription("返回设置").performClick()
         // Sources is now a root tab, not a duplicated Settings subpage.
@@ -258,10 +297,10 @@ class NativeTest {
             ui.onNodeWithText("设置").performClick()
             ui.onNodeWithText("阅读设置").assertExists()
         }
-        ui.onNodeWithText("关于雾漫").performClick()
+        ui.onNodeWithText("雾漫").assertExists()
         ui.onNodeWithText("检查更新").assertExists()
         ui.onNodeWithText("项目地址").assertExists()
-        ui.onNodeWithContentDescription("返回设置").performClick()
+        ui.onNodeWithText("导出诊断报告").assertExists()
         ui.runOnIdle { ui.activity.lib.back() }
         shot("home")
         // Built-in artwork is a local test fixture, no longer presented on recommendation home.
@@ -281,7 +320,8 @@ class NativeTest {
         ui.onNodeWithText("章节列表 ·",substring=true).assertExists()
         ui.onNodeWithContentDescription("关闭").performClick()
         ui.runOnIdle{assertEquals(Screen.Reader,ui.activity.lib.screen)}
-        ui.onNodeWithText("单页").performClick()
+        ui.onNodeWithText("阅读方式").performClick()
+        ui.onNodeWithText("左→右翻页").performClick()
         ui.onNodeWithText("下一页").performClick()
         ui.waitForIdle()
         ui.runOnIdle { assertEquals(1, ui.activity.lib.pos) }

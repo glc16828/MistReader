@@ -10,6 +10,7 @@ data class SourceImportBatch(
     val duplicateCount: Int,
     val catalogOnly: Int,
     val searchOnly: Int,
+    val itemIndices:Map<String,Int> = emptyMap(),
 ) {
     val total get() = accepted.size + rejected.size + duplicateCount
     val fullNative get() = accepted.size - catalogOnly - searchOnly
@@ -19,6 +20,53 @@ data class SourceImportBatch(
         return "读取 $total 条 · 新增 ${accepted.size-existingDuplicates} · 重复 ${existingDuplicates+duplicateCount} · 完整 $fullNative · 仅目录 $catalogOnly · 仅搜索 $searchOnly · 跳过 ${rejected.size}"
     }
 }
+
+/** Default new imports are native-read only. A separate explicit UI opt-in
+ * retains metadata-capable sources; existing records are not implicitly removed. */
+internal fun SourceImportBatch.nativeOnly(allowedMetadataIds:Set<String> = emptySet()):SourceImportBatch {
+    val removed=accepted.filter { !it.usable && it.remoteIdentity !in allowedMetadataIds }
+    if(removed.isEmpty())return this
+    val skipIds=removed.map { it.id }.toSet()
+    val kept=accepted.filterNot { it.id in skipIds }
+    val extra=removed.map { p->
+        SourceImportIssue(itemIndices[p.id] ?: 1,p.name.filterNot(Char::isISOControl).take(100),p["sourceImportFormat"].ifBlank{"雾漫插件"},
+            "未提供原生阅读能力：" + (p.readUnsupportedReason ?: "仅资料来源").take(190))
+    }
+    return copy(accepted=kept,rejected=(rejected+extra).sortedBy { it.index },
+        catalogOnly=kept.count { !it.usable && !it.searchUsable },
+        searchOnly=kept.count { !it.usable && it.searchUsable })
+}
+
+/** Last import report is local and bounded. Never persist raw source payloads,
+ * unknown scripts, URLs, or credentials merely for diagnostic history. */
+data class SourceImportDiagnostics(val summary:String,val rejectedCount:Int,val issues:List<SourceImportIssue>)
+
+private fun redactedImportText(text:String,max:Int):String =
+    Regex("(?i)https?://[^\\s；，]+|Bearer[ \\t]+[^\\s；，]+")
+        .replace(text.filterNot(Char::isISOControl),"[已隐藏]").take(max)
+
+internal fun SourceImportBatch.diagnostics(existing:List<Provider>)=SourceImportDiagnostics(
+    summary(existing),rejected.size,rejected.take(500).map {
+        it.copy(name=redactedImportText(it.name,100),reason=redactedImportText(it.reason,220))
+    })
+
+internal fun validatedImportDiagnostics(raw:String?):SourceImportDiagnostics? = runCatching {
+    if(raw.isNullOrBlank())return null
+    val obj=JsonParser.parseString(raw).asJsonObject
+    val summary=obj.get("summary").asString.take(300)
+    val rejected=obj.get("rejectedCount").asInt.coerceIn(0,12_000)
+    val issues=obj.getAsJsonArray("issues").take(500).map { n->
+        val o=n.asJsonObject
+        SourceImportIssue(o.get("index").asInt.coerceIn(1,12_000),o.get("name").asString.take(100),
+            o.get("format").asString.take(50),o.get("reason").asString.take(220))
+    }
+    SourceImportDiagnostics(summary,rejected,issues)
+}.getOrNull()
+
+private fun importRank(p:Provider):Int =
+    (if(p.usable) 8 else 0) + (if(p.catalogUsable)4 else 0) +
+    (if(p.searchUsable&&p.discoveryUsable)2 else 0) +
+    (if(p["sourceImportFormat"] in setOf("雾漫/异次元明文","雾漫插件",""))1 else 0)
 
 private fun JsonObject.text(key: String): String? =
     get(key)?.takeIf { it.isJsonPrimitive }?.asString
@@ -133,10 +181,9 @@ internal fun importSourceBatch(text: String): SourceImportBatch {
     val nodes=if(root.isJsonArray)root.asJsonArray.toList() else listOf(root)
     require(nodes.size <= 12_000) { "图源条目超过限制" }
     val accepted=linkedMapOf<String,Provider>()
+    val itemIndices=mutableMapOf<String,Int>()
     val issues=mutableListOf<SourceImportIssue>()
     var duplicates=0
-    var catalog=0
-    var search=0
     nodes.forEachIndexed { i, node ->
         if(!node.isJsonObject) {
             issues+=SourceImportIssue(i+1,"","未知格式","条目必须是 JSON 对象")
@@ -173,17 +220,19 @@ internal fun importSourceBatch(text: String): SourceImportBatch {
                 val readReason=p.readUnsupportedReason
                 listOfNotNull(searchReason,discoverReason,readReason?.takeUnless { it==searchReason }).distinct().joinToString("；").ifBlank { "未提供可用的目录或搜索规则" }
             }
-            if (p.id in accepted) {
+            val old=accepted[p.id]
+            if(old!=null) {
                 duplicates++
-            } else {
-                accepted[p.id]=p
-                if (!p.usable) {
-                    if (!p.searchUsable) catalog++ else search++
-                }
-            }
+                // Prefer the fully usable, more capable declaration over an incomplete
+                // duplicate; among equivalent capabilities prefer native/flat rules.
+                if(importRank(p)>importRank(old)){ accepted[p.id]=p;itemIndices[p.id]=i+1 }
+            } else { accepted[p.id]=p;itemIndices[p.id]=i+1 }
         }catch(e:Exception) {
             issues+=SourceImportIssue(i+1,displayName,fmt,e.message?.filterNot(Char::isISOControl)?.take(220) ?: "无法转换该图源")
         }
     }
-    return SourceImportBatch(accepted.values.toList(), issues,duplicates,catalog,search)
+    val retained=accepted.values.toList()
+    val catalog=retained.count { !it.usable && !it.searchUsable }
+    val search=retained.count { !it.usable && it.searchUsable }
+    return SourceImportBatch(retained, issues,duplicates,catalog,search,itemIndices)
 }

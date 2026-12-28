@@ -1,0 +1,119 @@
+package cn.mist.reader
+
+import com.google.gson.Gson
+import java.io.IOException
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.*
+import org.junit.Test
+
+class SourceHealthProbe41Test {
+    private val full=Provider(mapOf(
+        "bookSourceName" to "样例","bookSourceUrl" to "https://fixture.invalid",
+        "ruleSearchUrl" to "/q?q={{key}}","ruleSearchList" to "$.books",
+        "ruleSearchName" to "$.title","ruleSearchNoteUrl" to "$.url",
+        "ruleChapterList" to "$.chapters","ruleChapterName" to "$.name",
+        "ruleContentUrl" to "$.url","ruleBookContent" to "$.pages[*]",
+        "ruleRecommendUrl" to "/featured","ruleRecommendList" to "$.books",
+        "ruleRecommendName" to "$.title","ruleRecommendNoteUrl" to "$.url",
+        "sourceTestKeyword" to "样例词",
+    ))
+    private class Backend:SourceHealthBackend {
+        val calls=mutableListOf<String>()
+        var searchRows=true
+        var discoverRows=true
+        var failSearchOnce=false
+        var decoded: (Int)->Unit = {}
+        var pageError:Exception?=null
+        var decodedCount=0
+        override suspend fun search(source:Provider,query:String):List<Book> {
+            calls+="search:$query"
+            if(failSearchOnce){failSearchOnce=false;throw IOException("timeout")}
+            return if(searchRows)listOf(book(source)) else emptyList()
+        }
+        override suspend fun discover(source:Provider,feed:DiscoveryFeedRule):List<Book> {
+            calls+="discover"
+            return if(discoverRows)listOf(book(source)) else emptyList()
+        }
+        override suspend fun catalog(source:Provider,book:Book):Pair<Book,List<Chapter>> {
+            calls+="catalog"
+            return book to listOf(Chapter("一","/a"),Chapter("二","/b"))
+        }
+        override suspend fun pages(source:Provider,book:Book,chapter:Chapter):List<String> {
+            calls+="pages"
+            pageError?.let { throw it }
+            return listOf("/img?url=https://fixture.invalid/1.png","/img?url=https://fixture.invalid/2.png")
+        }
+        override suspend fun decode(path:String) { calls+="decode";decodedCount++;decoded(decodedCount) }
+        private fun book(source:Provider)=Book("fixture","本地合成漫画",sid=source.id,url="https://fixture.invalid/book")
+    }
+    @Test fun declaredKeywordAndRealDecodeControlGreen()=runBlocking {
+        val backend=Backend()
+        val result=probeSourceHealth(full,"",backend,{})
+        assertEquals(SourceHealthTone.Green,result.tone)
+        assertEquals(listOf("search:样例词","catalog","pages","decode"),backend.calls)
+        val manual=Backend()
+        probeSourceHealth(full,"自选",manual,{})
+        assertEquals("search:自选",manual.calls.first())
+    }
+    @Test fun discoveryOnlyCanActuallyRead()=runBlocking {
+        val source=full.copy(rules=full.rules-Provider.searchKeys.toSet())
+        val backend=Backend()
+        assertFalse(source.searchUsable)
+        assertTrue(source.discoveryUsable)
+        assertEquals(SourceHealthTone.Green,probeSourceHealth(source,"",backend,{}).tone)
+        assertEquals("discover",backend.calls.first())
+        assertTrue("decode" in backend.calls)
+    }
+    @Test fun retriesTransientOnceAndNoMatchIsYellow()=runBlocking {
+        val backend=Backend().apply{failSearchOnce=true}
+        var pauses=0
+        assertEquals(SourceHealthTone.Green,probeSourceHealth(full,"",backend,{pauses++}).tone)
+        assertEquals(1,pauses)
+        assertEquals(2,backend.calls.count { it.startsWith("search:") })
+        val empty=Backend().apply{searchRows=false;discoverRows=false}
+        assertEquals(SourceHealthTone.Yellow,probeSourceHealth(full,"",empty,{}).tone)
+        assertFalse("decode" in empty.calls)
+    }
+    @Test fun partialAndLockedSourcesAreYellowRepeatedDecodeFailuresRed()=runBlocking {
+        val partial=full.copy(rules=full.rules+("ruleBookContentDecoder" to "专用"))
+        assertEquals(SourceHealthTone.Yellow,probeSourceHealth(partial,"",Backend(),{}).tone)
+        val locked=Backend().apply{pageError=SourceAccessException(SourcePageResult.Locked)}
+        assertEquals(SourceHealthTone.Yellow,probeSourceHealth(full,"",locked,{}).tone)
+        val broken=Backend().apply{decoded={throw IllegalArgumentException("响应不是图片")}}
+        assertEquals(SourceHealthTone.Red,probeSourceHealth(full,"",broken,{}).tone)
+        val mixed=Backend().apply{decoded={if(it==1)throw IOException("HTTP 429") else throw IllegalArgumentException("响应不是图片")}}
+        assertEquals(SourceHealthTone.Yellow,probeSourceHealth(full,"",mixed,{}).tone)
+        val invalid=full.copy(rules=full.rules+("bookSourceUrl" to "http://127.0.0.1"))
+        assertEquals(SourceHealthTone.Red,probeSourceHealth(invalid,"",Backend(),{}).tone)
+    }
+    @Test fun exactFingerprintSurvivesTogglesNotRuleChanges() {
+        val health=SourceHealth("正常","本地合成",123,stableRulesFingerprint(full.rules),500)
+        val raw=Gson().toJson(mapOf(full.id to health))
+        assertEquals(health,validatedSourceHealth(raw,listOf(full.copy(active=true)))[full.id])
+        val changed=full.copy(rules=full.rules+("ruleBookContent" to "$.different"))
+        assertTrue(validatedSourceHealth(raw,listOf(changed)).isEmpty())
+        assertTrue(matchingSourceHealth(mapOf(full.id to health),listOf(changed)).isEmpty())
+    }
+    @Test fun mixedImportChoosesCompleteNativeDuplicateAndKeepsDiagnostics() {
+        val partial=full.rules+("ruleBookContentDecoder" to "专用")
+        val report=importSourceBatch(Gson().toJson(listOf(partial,full.rules,
+            full.rules+("bookSourceUrl" to "http://127.0.0.1"))))
+        assertEquals(1,report.accepted.size)
+        assertEquals(1,report.duplicateCount)
+        assertEquals(1,report.fullNative)
+        assertEquals(1,report.rejected.size)
+        val diagnostic=report.diagnostics(emptyList())
+        assertEquals(diagnostic,validatedImportDiagnostics(Gson().toJson(diagnostic)))
+    }
+    @Test fun newImportDefaultsToNativeOnlyButExistingPartialCanRefresh() {
+        val partial=full.rules + mapOf("bookSourceName" to "部分","ruleBookContentDecoder" to "专用")
+        val report=importSourceBatch(Gson().toJson(listOf(partial,full.rules)))
+        assertEquals(2,report.accepted.size)
+        val nativeOnly=report.nativeOnly()
+        assertEquals(1,nativeOnly.accepted.size)
+        assertEquals(1,nativeOnly.rejected.single().index)
+        assertTrue(nativeOnly.rejected.single().reason.contains("原生阅读"))
+        val allowed=report.accepted.filterNot { it.usable }.map { it.remoteIdentity }.toSet()
+        assertEquals(2,report.nativeOnly(allowed).accepted.size)
+    }
+}

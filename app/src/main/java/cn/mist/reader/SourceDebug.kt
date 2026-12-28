@@ -4,6 +4,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.coroutineContext
+
+private class SourceDebugTrace(val record: (String)->Unit): AbstractCoroutineContextElement(Key) {
+    companion object Key: CoroutineContext.Key<SourceDebugTrace>
+}
 
 /** Each stage reports the rule fields involved, not guesses about a website's availability. */
 internal enum class DebugOutcome(val label: String) { Pass("通过"), Warning("待确认"), Fail("失败"), Skipped("未执行") }
@@ -25,14 +32,17 @@ internal class SourceDebugBackend(
 
 /** The existing restricted Network layer is the only HTTP path. Cancel outstanding calls on dismissal. */
 internal suspend fun <T> sourceToolNetwork(operation: () -> T): T = withContext(Dispatchers.IO) {
+    val trace=coroutineContext[SourceDebugTrace]?.record
     suspendCancellableCoroutine { cont ->
         val lock = Any()
         val calls = mutableListOf<okhttp3.Call>()
         cont.invokeOnCancellation { synchronized(lock) { calls.forEach { it.cancel() } } }
         try {
-            val result = Network.trackCalls({ call ->
-                synchronized(lock) { if(cont.isActive) calls += call else call.cancel() }
-            }, operation)
+            val result = SourceNetworkTrace.track(trace) {
+                Network.trackCalls({ call ->
+                    synchronized(lock) { if(cont.isActive) calls += call else call.cancel() }
+                }, operation)
+            }
             if(cont.isActive) cont.resumeWith(Result.success(result))
         } catch(t: Throwable) {
             if(cont.isActive) cont.resumeWith(Result.failure(t))
@@ -64,16 +74,21 @@ internal suspend fun debugSource(
     backend: SourceDebugBackend = nativeSourceDebug,
     emit: (SourceDebugStage) -> Unit
 ) {
+    val traces=mutableMapOf<Int,MutableList<String>>()
     fun report(index:Int,outcome:DebugOutcome,detail:String) {
         val (stage,fields) = sourceDebugStageFields[index]
-        emit(SourceDebugStage(stage, fields, outcome, detail))
+        val trace=traces[index].orEmpty().take(12).joinToString("；")
+        emit(SourceDebugStage(stage, fields, outcome, if(trace.isBlank())detail else "$detail\n$trace"))
     }
     fun skipAfter(index:Int) {
         for(i in index+1..3)
             report(i,DebugOutcome.Skipped,"上一步未获得可继续测试的内容")
     }
     suspend fun <T> attempt(index:Int, operation:suspend ()->T):T? =
-        try { operation() } catch(e:CancellationException) { throw e }
+        try {
+            val trace=traces.getOrPut(index){mutableListOf()}
+            withContext(SourceDebugTrace { if(trace.size<12)trace+=it }) { operation() }
+        } catch(e:CancellationException) { throw e }
         catch (e:Exception) {
             val status=sourceFailureStatus(e.message)
             report(index,if(status=="失败")DebugOutcome.Fail else DebugOutcome.Warning,sourceDiagnostic(e.message))
@@ -103,7 +118,9 @@ internal suspend fun debugSource(
     val books=if(searchIssue==null){
         val result=attempt(0){backend.search(provider,keyword.trim().ifBlank{"漫画"})}
         if(result!=null){
-            if(result.isEmpty())report(0,DebugOutcome.Warning,"未找到结果；请尝试该网站确实存在的作品名，或检查本阶段规则")
+            if(result.isEmpty())report(0,DebugOutcome.Warning,
+                if(provider["ruleSearchQueryMode"]=="publicIndex")"当前公开列表中未找到匹配作品（不是全站搜索）"
+                else "未找到结果；请尝试该网站确实存在的作品名，或检查本阶段规则")
             else report(0,DebugOutcome.Pass,"匹配 ${result.size} 部 · 样本：${result.first().title.take(80)}")
         }
         result
@@ -125,7 +142,7 @@ internal suspend fun debugSource(
         report(1,DebugOutcome.Pass,"封面图片响应正常")
     if(SourceCapability.CATALOG !in caps){
         report(2,DebugOutcome.Skipped,"未提供受支持的原生目录")
-        report(3,DebugOutcome.Skipped,"未提供受支持的原生画页，可访问原网站")
+        report(3,DebugOutcome.Skipped,"未提供受支持的原生画页")
         finishRecommendation();return
     }
     val catalog=attempt(2){backend.catalog(provider,book)}
@@ -137,7 +154,7 @@ internal suspend fun debugSource(
     }
     report(2,DebugOutcome.Pass,"${catalog.second.size} 话 · 样本：${chapter.name.take(80)}")
     if(SourceCapability.PAGES !in caps){
-        report(3,DebugOutcome.Skipped,"未提供受支持的原生画页，可访问原网站")
+        report(3,DebugOutcome.Skipped,"未提供受支持的原生画页")
         finishRecommendation();return
     }
     val pages=attempt(3){backend.pages(provider,catalog.first,chapter)}

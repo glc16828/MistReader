@@ -21,6 +21,7 @@ import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -38,7 +39,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
-import android.content.Intent
 import android.net.Uri
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -75,11 +75,22 @@ private fun sourceCondition(reason:String?,compatible:Boolean,health:SourceHealt
 }
 
 @Composable
-private fun conditionColor(condition:SourceCondition):Color = when(condition) {
-    SourceCondition.Available -> accent
-    SourceCondition.ContentFailure -> MaterialTheme.colorScheme.error
-    SourceCondition.Network,SourceCondition.AccessRestricted -> MaterialTheme.colorScheme.tertiary
-    else -> mute
+private fun sourceTone(condition:SourceCondition,health:SourceHealth?):SourceHealthTone =
+    when {
+        condition==SourceCondition.NativePending -> SourceHealthTone.Red
+        health!=null -> health.tone
+        else -> SourceHealthTone.Yellow
+    }
+
+/** Stable semantic colors, independent of the selected app accent. Use contrast-safe tones in both themes. */
+@Composable
+private fun conditionColor(condition:SourceCondition,health:SourceHealth?=null):Color {
+    val dark=LocalContentColor.current.luminance()>.5f
+    return when(sourceTone(condition,health)){
+        SourceHealthTone.Green -> if(dark)Color(0xff79D9A1) else Color(0xff27874D)
+        SourceHealthTone.Yellow -> if(dark)Color(0xffF6D27A) else Color(0xffB27B13)
+        SourceHealthTone.Red -> MaterialTheme.colorScheme.error
+    }
 }
 
 /** Tap to browse. Management only appears after a deliberate long press.
@@ -99,8 +110,8 @@ fun Sources(l: Library, onSelectionModeChanged: (Boolean)->Unit = {}) {
     val allIds=remember(providers){providers.map{it.id}.toSet()}
     // Only verified content/rule failures; never select transient DNS/TLS/timeout,
     // missing matches or unsupported rules as failures to be deleted.
-    val confirmedFailures=remember(health,compatibleIds) {
-        health.filterValues{it.status in setOf("失败","检测失败")}.keys.intersect(compatibleIds)
+    val confirmedFailures=remember(health,allIds,l.failedSourceIds) {
+        l.failedSourceIds.intersect(allIds).filter{health[it]?.tone==SourceHealthTone.Red}.toSet()
     }
     var searchExpanded by rememberSaveable{mutableStateOf(false)}
     var filter by rememberSaveable{mutableStateOf("")}
@@ -112,7 +123,7 @@ fun Sources(l: Library, onSelectionModeChanged: (Boolean)->Unit = {}) {
     var showImport by remember{mutableStateOf(false)}
     var showSubscriptions by remember{mutableStateOf(false)}
     var showTools by remember{mutableStateOf(false)}
-    var showEnable by remember{mutableStateOf(false)}
+    var deleteFailuresOnly by remember{mutableStateOf(false)}
     var showCheck by remember{mutableStateOf(false)}
     var exportIds by remember{mutableStateOf<Set<String>?>(null)}
 
@@ -122,10 +133,10 @@ fun Sources(l: Library, onSelectionModeChanged: (Boolean)->Unit = {}) {
         providers.filter{"${it.name} ${it.host} ${it["bookSourceGroup"]} ${if(it["mistPluginId"].isNotBlank())"插件" else "图源"}".contains(filter.trim(),true)}
     }
     val visibleIds=remember(view){view.map{it.id}.toSet()}
-    val mutableSources=!l.importing&&l.ready
+    val mutableSources=!l.importing&&l.ready&&!l.sourcesSaving&&!l.testingSources
     val detail=providers.firstOrNull{it.id==detailId}
     val anyModal=detail!=null||deleteConfirm!=null||showImport||showSubscriptions||
-        showTools||showEnable||showCheck||l.previewImportReport!=null
+        showTools||showCheck||l.previewImportReport!=null
     val updateDock=rememberUpdatedState(onSelectionModeChanged)
     SideEffect{updateDock.value(selecting||anyModal)}
     DisposableEffect(Unit){onDispose{updateDock.value(false)}}
@@ -135,8 +146,8 @@ fun Sources(l: Library, onSelectionModeChanged: (Boolean)->Unit = {}) {
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         selection=if(id in selected)selected-id else selected+id
     }
-    fun detect(items:List<Provider>){
-        if(items.isNotEmpty()&&!l.testingSources)l.testSources(items,keyword)
+    fun detect(items:List<Provider>,word:String=""){
+        if(items.isNotEmpty()&&!l.testingSources)l.testSources(items,word)
     }
     val pick=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){uri->
         uri?.let{l.prepareSourceImport(it)}
@@ -180,17 +191,31 @@ fun Sources(l: Library, onSelectionModeChanged: (Boolean)->Unit = {}) {
                     LinearProgressIndicator(progress={(l.sourceTestDone.toFloat()/l.sourceTestTotal.coerceAtLeast(1)).coerceIn(0f,1f)},
                         modifier=Modifier.fillMaxWidth().height(2.dp))
                     Row(Modifier.heightIn(min=30.dp),verticalAlignment=Alignment.CenterVertically){
-                        Text("校验 ${l.sourceTestDone} / ${l.sourceTestTotal}",color=mute,fontSize=11.sp,modifier=Modifier.weight(1f))
+                        Text("校验 ${l.sourceTestDone} / ${l.sourceTestTotal}",color=mute,fontSize=12.sp,modifier=Modifier.weight(1f))
                         TextButton(onClick=l::cancelSourceTests,contentPadding=PaddingValues(horizontal=6.dp)){Text("停止",fontSize=12.sp)}
                     }
-                } else LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
+                } else {
+                    LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
+                    Text(if(l.importing)"正在读取并过滤图源…" else "正在保存…",color=mute,fontSize=12.sp)
+                }
             }
         }else if(confirmedFailures.isNotEmpty()){
             Row(Modifier.fillMaxWidth().padding(horizontal=17.dp),verticalAlignment=Alignment.CenterVertically){
-                Text("${confirmedFailures.size} 个源校验失败",color=mute,fontSize=11.sp,modifier=Modifier.weight(1f))
-                TextButton(onClick={filter="";selection=confirmedFailures},contentPadding=PaddingValues(horizontal=7.dp)){
+                Text("${confirmedFailures.size} 个确认失败",color=mute,fontSize=12.sp,modifier=Modifier.weight(1f))
+                TextButton(onClick={filter="";selection=confirmedFailures},contentPadding=PaddingValues(horizontal=4.dp)){
                     Text("选择失败源",fontSize=12.sp)
                 }
+                TextButton(onClick={deleteFailuresOnly=true;deleteConfirm=confirmedFailures},enabled=mutableSources,
+                    contentPadding=PaddingValues(horizontal=4.dp)){
+                    Text("一键删除",fontSize=12.sp,color=if(mutableSources)MaterialTheme.colorScheme.error else mute)
+                }
+            }
+        }
+        if(providers.isNotEmpty()&&!selecting&&!searchExpanded){
+            Row(Modifier.fillMaxWidth().padding(horizontal=17.dp,vertical=2.dp),horizontalArrangement=Arrangement.spacedBy(12.dp)){
+                SourceLegend(SourceHealthTone.Green,"可读")
+                SourceLegend(SourceHealthTone.Yellow,"未校验 / 待确认")
+                SourceLegend(SourceHealthTone.Red,"失败")
             }
         }
         if(providers.isEmpty()){
@@ -235,9 +260,16 @@ fun Sources(l: Library, onSelectionModeChanged: (Boolean)->Unit = {}) {
                         }
                         SourceAction(Icons.Rounded.FactCheck,"校验",Modifier.weight(1f),
                             enabled=!l.testingSources&&l.ready){showCheck=true}
-                        SourceAction(Icons.Rounded.PowerSettingsNew,"启停",Modifier.weight(1f),enabled=mutableSources){showEnable=true}
+                        SourceAction(Icons.Rounded.CheckCircleOutline,"启用",Modifier.weight(1f),
+                            enabled=mutableSources&&providers.any{it.id in selected&&it.id in compatibleIds&&!it.active}){
+                            l.setSourceEnabled(selected,true)
+                        }
+                        SourceAction(Icons.Rounded.RemoveCircleOutline,"停用",Modifier.weight(1f),
+                            enabled=mutableSources&&providers.any{it.id in selected&&it.active}){
+                            l.setSourceEnabled(selected,false)
+                        }
                         SourceAction(Icons.Rounded.DeleteOutline,"删除",Modifier.weight(1f),enabled=mutableSources,
-                            tint=MaterialTheme.colorScheme.error){deleteConfirm=selected}
+                            tint=MaterialTheme.colorScheme.error){deleteFailuresOnly=false;deleteConfirm=selected}
                     }
                 }
             }
@@ -268,35 +300,27 @@ fun Sources(l: Library, onSelectionModeChanged: (Boolean)->Unit = {}) {
             ListMenuRow("图源订阅"){showTools=false;showSubscriptions=true}
             ListMenuRow("导出所有图源"){exportIds=null;showTools=false;export.launch("雾漫画源.json")}
             ListMenuRow("导出所选"){exportIds=selected;showTools=false;export.launch("雾漫所选图源.json")}
-            ListMenuRow("清空图源",destructive=true){if(mutableSources){showTools=false;deleteConfirm=allIds}}
-        }
-    }
-    if(showEnable)Panel("启停所选图源",{showEnable=false}){
-        Text("已选 ${selected.size} 个；仅启用具有受支持功能的图源或插件。",color=mute,fontSize=12.sp)
-        Row(Modifier.fillMaxWidth().padding(top=8.dp),horizontalArrangement=Arrangement.spacedBy(8.dp)){
-            Button(onClick={l.setSourceEnabled(selected,true);showEnable=false},modifier=Modifier.weight(1f),
-                enabled=mutableSources&&selected.any{it in compatibleIds}){Text("启用所选")}
-            OutlinedButton(onClick={l.setSourceEnabled(selected,false);showEnable=false},modifier=Modifier.weight(1f),
-                enabled=mutableSources){Text("停用所选")}
+            ListMenuRow("清空图源",destructive=true){if(mutableSources){showTools=false;deleteFailuresOnly=false;deleteConfirm=allIds}}
         }
     }
     if(showCheck)Panel("校验所选图源",{showCheck=false}){
         Text("手动检查 ${selected.size} 个图源。超时、访问限制和无搜索结果不会被视为确认失效。",color=mute,fontSize=12.sp)
         Spacer(Modifier.height(8.dp))
-        Field(keyword,"检测关键词（留空自动尝试）"){keyword=it}
-        Button(onClick={showCheck=false;detect(providers.filter{it.id in selected})},
+        Field(keyword,"检测关键词（留空使用图源默认词）"){keyword=it}
+        Button(onClick={showCheck=false;detect(providers.filter{it.id in selected},keyword)},
             modifier=Modifier.fillMaxWidth().padding(top=8.dp),enabled=!l.testingSources&&selected.isNotEmpty()){
             Text("开始校验")
         }
     }
     deleteConfirm?.let{ids->
-        val removing=ids.intersect(allIds)
-        Panel("删除 ${removing.size} 个图源？",{deleteConfirm=null}){
-            Text("仅移除图源规则，已缓存或下载的章节及阅读记录将保留。",color=mute,fontSize=13.sp)
+        val removing=ids.intersect(allIds).let{if(deleteFailuresOnly)it.intersect(confirmedFailures) else it}
+        Panel("删除 ${removing.size} 个图源？",{deleteConfirm=null;deleteFailuresOnly=false}){
+            Text(if(deleteFailuresOnly)"只移除本次校验中确认失败的图源。未校验、超时及访问受限的源将保留。"
+                else "仅移除图源规则，已缓存或下载的章节及阅读记录将保留。",color=mute,fontSize=13.sp)
             Row(Modifier.fillMaxWidth().padding(top=8.dp),horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                OutlinedButton(onClick={deleteConfirm=null},modifier=Modifier.weight(1f)){Text("取消")}
+                OutlinedButton(onClick={deleteConfirm=null;deleteFailuresOnly=false},modifier=Modifier.weight(1f)){Text("取消")}
                 Button(onClick={
-                    l.deleteSources(removing);selection=selection-removing;deleteConfirm=null;detailId=null
+                    l.deleteSources(removing);selection=selection-removing;deleteConfirm=null;deleteFailuresOnly=false;detailId=null
                 },modifier=Modifier.weight(1f),enabled=removing.isNotEmpty()&&mutableSources,
                     colors=ButtonDefaults.buttonColors(containerColor=MaterialTheme.colorScheme.error)){Text("确认删除")}
             }
@@ -307,16 +331,23 @@ fun Sources(l: Library, onSelectionModeChanged: (Boolean)->Unit = {}) {
             Column(Modifier.heightIn(max=400.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(6.dp)){
                 Hint(l.importSummary)
                 val plugins=l.previewSources.count{it["mistPluginId"].isNotBlank()}
-                Text("可保存 ${report.accepted.size} 项 · 插件 $plugins 项 · 重复 ${report.duplicateCount} 项",fontSize=13.sp)
+                Text("可保存 ${report.accepted.size} 项 · 其中插件 $plugins 项",fontSize=13.sp)
+                if(l.importMetadataOnlyCount>0) {
+                    ListMenuRow(if(l.importKeepMetadataOnly)"仅保留原生可读图源" else "高级：保留 ${l.importMetadataOnlyCount} 个仅资料图源"){
+                        l.setImportKeepMetadataOnly(!l.importKeepMetadataOnly)
+                    }
+                }
                 if(report.catalogOnly>0 || report.searchOnly>0)
-                    Hint("部分功能：目录 ${report.catalogOnly} 项、搜索/推荐 ${report.searchOnly} 项；无可用画页规则时可打开原网站。")
+                    Hint("仅资料图源不能在雾漫原生阅读，不参与推荐或搜索结果。")
                 if(report.rejected.isNotEmpty()){
+                    var showReasons by remember(report){mutableStateOf(false)}
                     Text("已过滤 ${report.rejected.size} 项",fontSize=14.sp,fontWeight=FontWeight.SemiBold,color=MaterialTheme.colorScheme.error)
-                    report.rejected.take(6).forEach{issue->
+                    ListMenuRow(if(showReasons)"收起过滤原因" else "查看过滤原因"){showReasons=!showReasons}
+                    if(showReasons)report.rejected.take(6).forEach{issue->
                         Text("#${issue.index} ${issue.name.ifBlank{"未知图源"}} · ${issue.format}",fontSize=12.sp,fontWeight=FontWeight.Medium)
                         Text(issue.reason,color=mute,fontSize=12.sp,modifier=Modifier.padding(bottom=3.dp))
                     }
-                    if(report.rejected.size>6)Text("另有 ${report.rejected.size-6} 项未显示",color=mute,fontSize=11.sp)
+                    if(showReasons&&report.rejected.size>6)Text("另有 ${report.rejected.size-6} 项未显示",color=mute,fontSize=11.sp)
                 }
                 Text("兼容性判断仅检查格式，不等于站点在线或具备全部功能。保存后可自行校验。",color=mute,fontSize=12.sp)
             }
@@ -326,7 +357,7 @@ fun Sources(l: Library, onSelectionModeChanged: (Boolean)->Unit = {}) {
         }
     }
     detail?.let{p->
-        if(detailRules)SourceDetail(l,p,{detailRules=false},onTest={detect(listOf(p))},onDelete={detailId=null;deleteConfirm=setOf(p.id)})
+        if(detailRules)SourceDetail(l,p,{detailRules=false},onTest={detect(listOf(p))},onDelete={detailId=null;deleteFailuresOnly=false;deleteConfirm=setOf(p.id)})
         else SourceBrowse(l,p,{detailId=null},{detailRules=true},{detailId=null;l.open(it)})
     }
 }
@@ -373,7 +404,7 @@ private fun SourceListRow(
     selecting:Boolean,checked:Boolean,onTap:()->Unit,onLongPress:()->Unit,interactive:Boolean=true
 ){
     val condition=sourceCondition(reason,compatible,health)
-    val color=conditionColor(condition)
+    val color=conditionColor(condition,health)
     val plugin=remember(p.rules){MistPluginManifest.ofProvider(p)}
     val shape=RoundedCornerShape(17.dp)
     Row(Modifier.fillMaxWidth().clip(shape)
@@ -382,24 +413,40 @@ private fun SourceListRow(
         .combinedClickable(enabled=interactive,role=Role.Button,
             onClickLabel=if(selecting)"切换选择" else "浏览图源",
             onLongClickLabel="选择图源",onClick=onTap,onLongClick=onLongPress)
-        .semantics{if(selecting)selected=checked}
-        .heightIn(min=61.dp).padding(horizontal=12.dp,vertical=7.dp),
+         .semantics{
+            if(selecting)selected=checked
+            stateDescription=condition.title+(if(p.active)"，已启用" else "，已停用")
+        }
+        .heightIn(min=54.dp).padding(horizontal=12.dp,vertical=7.dp),
         verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(11.dp)){
-        Box(Modifier.size(38.dp).clip(RoundedCornerShape(13.dp)).background(accent.copy(.09f)),contentAlignment=Alignment.Center){
-            if(selecting)Checkbox(checked=checked,onCheckedChange=null,modifier=Modifier.size(24.dp))
-            else Icon(if(plugin!=null)Icons.Rounded.Extension else Icons.Rounded.Language,null,tint=if(p.active)accent else mute,modifier=Modifier.size(21.dp))
+        if(selecting)Checkbox(checked=checked,onCheckedChange=null,modifier=Modifier.size(24.dp))
+        else Icon(if(plugin!=null)Icons.Rounded.Extension else Icons.Rounded.Language,
+            if(plugin!=null)"插件" else null,tint=if(p.active)accent else mute,modifier=Modifier.size(21.dp))
+        Text(p.name,fontSize=15.sp,fontWeight=FontWeight.Medium,
+            color=if(p.active)MaterialTheme.colorScheme.onSurface else mute,
+            modifier=Modifier.weight(1f),maxLines=1,overflow=TextOverflow.Ellipsis)
+        Box(Modifier.size(width=32.dp,height=24.dp),contentAlignment=Alignment.Center){
+            Box(Modifier.size(9.dp).clip(RoundedCornerShape(50)).background(color)
+                .semantics{contentDescription=condition.title})
         }
-        Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(3.dp)){
-            Text(p.name,fontSize=15.sp,fontWeight=FontWeight.Medium,maxLines=1,overflow=TextOverflow.Ellipsis)
-            Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(5.dp)){
-                Box(Modifier.size(6.dp).clip(RoundedCornerShape(4.dp)).background(color.copy(.8f)))
-                val status=if(plugin==null)condition.title else "插件 · ${condition.title}"
-                Text(status,color=color,fontSize=11.sp,maxLines=1)
-                if(!p.active)Text("· 停用",color=mute,fontSize=11.sp,maxLines=1)
-                else if(plugin!=null)Text("· 已启用",color=mute,fontSize=11.sp,maxLines=1)
-            }
-        }
+        if(!p.active)Icon(Icons.Rounded.PauseCircleOutline,"已停用",tint=mute,modifier=Modifier.size(18.dp))
         if(!selecting)Icon(Icons.Rounded.ChevronRight,null,tint=mute,modifier=Modifier.size(20.dp))
+    }
+}
+
+@Composable
+private fun SourceLegend(tone:SourceHealthTone,label:String){
+    val condition=when(tone){
+        SourceHealthTone.Green->SourceCondition.Available
+        SourceHealthTone.Yellow->SourceCondition.Unchecked
+        SourceHealthTone.Red->SourceCondition.NativePending
+    }
+    val color=if(tone==SourceHealthTone.Green){
+        if(LocalContentColor.current.luminance()>.5f)Color(0xff79D9A1) else Color(0xff27874D)
+    }else conditionColor(condition)
+    Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(4.dp)){
+        Box(Modifier.size(7.dp).clip(RoundedCornerShape(50)).background(color))
+        Text(label,color=mute,fontSize=10.sp,maxLines=1)
     }
 }
 
@@ -437,12 +484,12 @@ private fun SourceCapabilities(p:Provider) {
     if(manifest!=null&&SourceCapability.ACCOUNT in manifest.capabilities)
         Hint("此插件声明账号功能，但当前版本没有可用的授权登录接口。")
     if(SourceCapability.PAGES !in capabilities)
-        Hint("不支持原生画页阅读；可通过原网站访问内容。")
+        Hint("不支持原生画页阅读；仅提供资料。")
 }
 
 @Composable
 private fun SourceBrowse(l:Library,p:Provider,close:()->Unit,details:()->Unit,open:(Book)->Unit){
-    val feeds by produceState<List<DiscoveryFeedRule>>(emptyList(),p.rules){
+    val feeds by produceState<List<DiscoveryFeedRule>>(emptyList(),p.rules,p.active){
         value=withContext(Dispatchers.Default){runCatching{discoveryFeeds(p)}.getOrDefault(emptyList())}
     }
     val website=remember(p.rules){publicSourceWebsite(p)}
@@ -467,10 +514,6 @@ private fun SourceBrowse(l:Library,p:Provider,close:()->Unit,details:()->Unit,op
     Panel(p.name,close){
         Column(Modifier.heightIn(max=540.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(7.dp)){
             if(website!=null)Text(Uri.parse(website).host.orEmpty(),color=mute,fontSize=12.sp,maxLines=1)
-            if(website!=null)ListMenuRow("打开原网站"){
-                runCatching{l.host.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(website)).addCategory(Intent.CATEGORY_BROWSABLE))}
-                    .onFailure{l.notify("没有可打开网站的浏览器")}
-            }
             SourceCapabilities(p)
             if(!p.active)Hint("已停用，启用后才可使用受支持的功能。")
             else if(!compatible)Hint("未提供兼容的推荐栏目，仍可使用受支持的功能。")
@@ -528,7 +571,7 @@ private fun SourceDetail(l:Library,p:Provider,close:()->Unit,onTest:()->Unit,onD
     val draftProvider=p.copy(rules=p.rules+drafts+("bookSourceGroup" to group))
     Panel("规则与诊断",close){
         Column(Modifier.heightIn(max=570.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(6.dp)){
-            Text(condition.title,color=conditionColor(condition),fontSize=14.sp,fontWeight=FontWeight.SemiBold)
+            Text(condition.title,color=conditionColor(condition,health),fontSize=14.sp,fontWeight=FontWeight.SemiBold)
             Text(p.host,color=mute,fontSize=12.sp,maxLines=2,overflow=TextOverflow.Ellipsis)
             if(condition==SourceCondition.NativePending)Text("当前原生解析器不支持此规则，不代表网站已失效。",color=mute,fontSize=12.sp)
             SourceCapabilities(p)

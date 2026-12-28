@@ -13,31 +13,35 @@ data class ReaderProfile(
     val light: Int = 1,
     val manual: Float = .65f,
     val volume: Boolean = false,
-    val showPage: Boolean = true,
+    val showPage: Boolean = false,
     val gap: Boolean = false,
-    val flip: Boolean = false,
+    val flip: Boolean = true,
     val fit: Int = 0,
     val wide: Int = 0,
-    val crop: Boolean = false,
+    val crop: Boolean = true,
     val filter: Int = 0,
-    val background: Int = 0,
+    val background: Int = 2,
     val tapZones: Int = 0,
-    val doubleTap: Boolean = true,
+    val doubleTap: Boolean = false,
     val coverSingle: Boolean = true,
     val preload: Int = 2,
-    val wifiPreload: Boolean = true,
+    val wifiPreload: Boolean = false,
     val chapterPreload: Boolean = true,
     val animation: Int = 0,
     val orientation: Int = 0,
+    val stayAwake: Int = 0, // auto, always, off
 ) {
     fun normalized() =
         copy(
-            mode = mode.coerceIn(0, 7), light = if (light == 2) 2 else 1,
+            mode = readerModeChoice(mode), light = if (light == 2) 2 else 1,
             manual = manual.takeIf { it.isFinite() }?.coerceIn(.025f, 1f) ?: .65f,
-            fit = fit.coerceIn(0, 3), wide = wide.coerceIn(0, 2),
-            filter = filter.coerceIn(0, 3), background = background.coerceIn(0, 3),
-            tapZones = tapZones.coerceIn(0, 2), preload = preload.coerceIn(0, 3),
-            animation = animation.coerceIn(0, 1), orientation = orientation.coerceIn(0, 2),
+            // Removed settings are fixed policy, even when restored from a legacy backup.
+            // Existing serialized field names remain for compatibility, never as hidden toggles.
+            showPage = false, gap = false, flip = true, fit = 0, wide = 0,
+            filter = 0, background = if (background in 0..2) background else 2,
+            tapZones = 0, doubleTap = false, coverSingle = true,
+            preload = 2, wifiPreload = false, chapterPreload = true,
+            animation = 0, orientation = orientation.coerceIn(0, 2), stayAwake = stayAwake.coerceIn(0, 2),
         )
 }
 
@@ -50,20 +54,28 @@ private fun legacyProfile(l: Library) = ReaderProfile(
     light = l.prefs.getInt("light", 1),
     manual = l.prefs.getFloat("manual", .65f),
     volume = l.prefs.getBoolean("volume", false),
-    showPage = l.prefs.getBoolean("showPage", true),
+    showPage = l.prefs.getBoolean("showPage", false),
     gap = l.prefs.getBoolean("gap", false),
-    flip = l.prefs.getBoolean("flip", false),
+    flip = l.prefs.getBoolean("flip", true),
+    stayAwake = if (l.prefs.getBoolean("awake", false)) 1 else 0,
 ).normalized()
 
 private fun defaults(l: Library): ReaderProfile {
     val stored = runCatching {
-        l.prefs.getString(GlobalProfileKey, null)?.let { gson.fromJson(it, ReaderProfile::class.java) }
+        l.prefs.getString(GlobalProfileKey, null)?.let { raw ->
+            val value = gson.fromJson(raw, ReaderProfile::class.java)
+            if (!com.google.gson.JsonParser.parseString(raw).asJsonObject.has("stayAwake") && l.prefs.getBoolean("awake",false))
+                value.copy(stayAwake=1) else value
+        }
     }.getOrNull()
     // Keep legacy keys authoritative for compatibility with old backups and other existing toggles.
     val old = legacyProfile(l)
     return (stored ?: old).copy(
-        mode = old.mode, light = old.light, manual = old.manual, volume = old.volume,
-        showPage = old.showPage, gap = old.gap, flip = old.flip,
+        mode = if(l.prefs.contains("mode")) old.mode else stored?.mode ?: old.mode,
+        light = if(l.prefs.contains("light")) old.light else stored?.light ?: old.light,
+        manual = if(l.prefs.contains("manual")) old.manual else stored?.manual ?: old.manual,
+        volume = if(l.prefs.contains("volume")) old.volume else stored?.volume ?: old.volume,
+        orientation = 0, // always follow the system when entering a new reading session
     ).normalized()
 }
 
@@ -71,7 +83,7 @@ private data class BookProfile(val bookId: String = "", val profile: ReaderProfi
 private fun bookProfiles(l: Library) =
     decode<BookProfile>(l.prefs.getString(BookProfilesKey, "[]") ?: "[]")
         .filter { it.bookId.isNotBlank() }
-        .associate { it.bookId to it.profile.normalized() }
+        .associate { it.bookId to it.profile.normalized().copy(orientation=0) }
 
 class ReaderProfileState(initial: ReaderProfile) {
     var profile by mutableStateOf(initial)
@@ -100,9 +112,12 @@ private fun applyOrientation(l: Library, p: ReaderProfile) {
 fun applyReaderOverrides(l: Library, bookId: String) {
     val state = readerState(l)
     val override = bookProfiles(l)[bookId]
+    // Keep a manual screen orientation only through the active reader session, including
+    // chapter changes and source switches. Leaving the reader clears it.
+    val orientation=if(state.bookId!=null && l.screen==Screen.Reader)state.profile.orientation else 0
     state.bookId = bookId
     state.independent = override != null
-    state.profile = override ?: defaults(l)
+    state.profile = (override ?: defaults(l)).copy(orientation=orientation)
     applyProfile(l, state.profile)
     applyOrientation(l, state.profile)
 }
@@ -128,12 +143,12 @@ fun changeReaderProfile(l: Library, edit: (ReaderProfile) -> ReaderProfile) {
     if (book != null) applyOrientation(l, result)
     if (state.independent && book != null) {
         val all = bookProfiles(l).toMutableMap()
-        all[book] = result
+        all[book] = result.copy(orientation=0)
         l.prefs.edit().putString(BookProfilesKey, gson.toJson(all.entries.map {
             BookProfile(it.key, it.value)
         })).apply()
     } else {
-        l.prefs.edit().putString(GlobalProfileKey, gson.toJson(result))
+        l.prefs.edit().putString(GlobalProfileKey, gson.toJson(result.copy(orientation=0)))
             .putInt("mode", result.mode).putInt("light", result.light).putFloat("manual", result.manual)
             .putBoolean("volume", result.volume).putBoolean("showPage", result.showPage)
             .putBoolean("gap", result.gap).putBoolean("flip", result.flip).apply()
@@ -152,7 +167,7 @@ fun enableIndependentReaderProfile(l: Library, enabled: Boolean) {
         l.prefs.edit().putString(BookProfilesKey, gson.toJson(all.entries.map {
             BookProfile(it.key, it.value)
         })).apply()
-        state.profile = defaults(l)
+        state.profile = defaults(l).copy(orientation=state.profile.orientation)
         applyProfile(l, state.profile)
         applyOrientation(l, state.profile)
         l.autoScroll = 0
@@ -299,20 +314,17 @@ fun storeReaderImageRatio(l: Library, path: String, trim: Boolean, ratio: Float)
     queueProgressFlush(l, cache)
 }
 
-/** The UI combines adaptive horizontal modes with their single-page counterpart; stored IDs stay compatible. */
+/** Map legacy adaptive, double-spread and vertical pager variants to three stable modes. */
 internal fun readerModeChoice(mode: Int): Int = when (mode) {
-    1, 3 -> 1
-    2, 4 -> 2
-    7 -> 3
-    5 -> 4
-    6 -> 5
+    1, 3, 5 -> 1
+    2, 4, 6 -> 2
     else -> 0
 }
-internal fun readerModeFromChoice(choice: Int, adaptive: Boolean): Int = when (choice) {
-    1 -> if (adaptive) 3 else 1
-    2 -> if (adaptive) 4 else 2
-    3 -> 7
-    4 -> 5
-    5 -> 6
-    else -> 0
-}
+@Suppress("UNUSED_PARAMETER")
+internal fun readerModeFromChoice(choice: Int, adaptive: Boolean = false): Int =
+    choice.takeIf { it in 0..2 } ?: 0
+
+/** Automatic keeps active content awake, Always also keeps loading and control panels awake.
+ * Both relinquish the flag when the reader is not in the foreground. */
+internal fun readerShouldStayAwake(mode:Int, foreground:Boolean, hasPages:Boolean, panelOpen:Boolean):Boolean =
+    foreground && when(mode) { 1 -> true; 2 -> false; else -> hasPages && !panelOpen }

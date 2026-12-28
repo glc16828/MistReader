@@ -3,7 +3,10 @@
 package cn.mist.reader
 
 import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.os.Handler
 import android.os.Looper
 import androidx.lifecycle.Lifecycle
@@ -241,16 +244,15 @@ fun Detail(l: Library) {
 fun ReaderOptions(l: Library, perBook: Boolean = false) {
     val state = readerState(l)
     val p = state.profile
-    if (perBook) {
-        Option("此作品独立设置", state.independent, "阅读方式、亮度及手势独立保存") {
-            enableIndependentReaderProfile(l, it)
-        }
+    // The quick controls in the reader and the global preferences use exactly the same
+    // values. Keep the system/default action first throughout.
+    if (perBook) Option("此作品独立设置", state.independent, "仅当前作品使用独立的阅读设置") {
+        enableIndependentReaderProfile(l, it)
     }
-    Small("阅读方式")
-    Filters(listOf("条漫滚动", "左→右翻页", "右→左翻页", "上下翻页", "双页 左→右", "双页 右→左"),
-        readerModeChoice(p.mode)) { choice ->
-        changeReaderProfile(l) { old ->
-            old.copy(mode = readerModeFromChoice(choice, old.mode in 3..4))
+    if (perBook) {
+        Small("屏幕方向")
+        Filters(listOf("跟随系统", "固定竖屏", "固定横屏"), p.orientation) {
+            changeReaderProfile(l) { old -> old.copy(orientation = it) }
         }
     }
     Small("阅读亮度")
@@ -259,82 +261,43 @@ fun ReaderOptions(l: Library, perBook: Boolean = false) {
     }
     if (p.light == 2) {
         var manual by remember(p.manual) { mutableFloatStateOf(p.manual) }
-        LiquidSlider(manual, { manual = it; l.manual = it }, valueRange = .025f..1f,
-            onValueChangeFinished = { changeReaderProfile(l) { old -> old.copy(manual = manual) } })
+        Row(verticalAlignment=Alignment.CenterVertically) {
+            Box(Modifier.weight(1f)) {
+                LiquidSlider(manual, { manual = it; l.manual = it }, valueRange = .025f..1f,
+                    onValueChangeFinished = { changeReaderProfile(l) { old -> old.copy(manual = manual) } })
+            }
+            Text("${(manual*100).roundToInt()}%",fontSize=12.sp,modifier=Modifier.padding(start=8.dp))
+        }
     }
-    Option("提前加载画页", p.preload > 0, "预加载当前话后续画页") {
-        changeReaderProfile(l) { old -> old.copy(preload = if (it) 2 else 0) }
+    Small("屏幕常亮")
+    Filters(listOf("自动", "始终", "关闭"), p.stayAwake) {
+        changeReaderProfile(l) { old -> old.copy(stayAwake = it) }
     }
-    Option("自动缓存后两话", p.chapterPreload, "阅读时提前缓存之后两话，加速翻章；临时缓存不是正式下载") {
-        changeReaderProfile(l) { old -> old.copy(chapterPreload = it) }
+    Small("阅读方式")
+    Filters(listOf("条漫滚动", "左→右翻页", "右→左翻页"), readerModeChoice(p.mode)) {
+        changeReaderProfile(l) { old -> old.copy(mode = readerModeFromChoice(it)) }
     }
-    if (p.preload > 0 || p.chapterPreload) Option("仅 Wi-Fi 提前加载", p.wifiPreload, "移动数据下只加载当前阅读内容") {
-        changeReaderProfile(l) { old -> old.copy(wifiPreload = it) }
+    Option("智能裁白边", p.crop, "仅裁切连续纯色边缘，保留画面内容") {
+        changeReaderProfile(l) { old -> old.copy(crop = it) }
     }
+    Small("阅读背景")
+    Filters(listOf("自动", "纯黑", "纯白"), when(p.background){0->1;1->2;else->0}) {
+        changeReaderProfile(l) { old -> old.copy(background = when(it){1->0;2->1;else->2}) }
+    }
+    Small("自动衔接下一话 · 缓存后两话 · 遵守系统流量节省")
     var advanced by rememberSaveable { mutableStateOf(false) }
-    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).clickable { advanced = !advanced }
+    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).clickable { advanced = !advanced }
         .padding(horizontal=10.dp, vertical=14.dp), verticalAlignment=Alignment.CenterVertically) {
-        Text("更多阅读设置",fontWeight=FontWeight.Medium,modifier=Modifier.weight(1f))
+        Text("按键操作",fontWeight=FontWeight.Medium,modifier=Modifier.weight(1f))
         Icon(if(advanced) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-            if(advanced) "收起更多阅读设置" else "展开更多阅读设置",tint=mute)
+            if(advanced) "收起按键设置" else "展开按键设置",tint=mute)
     }
-    if(advanced){
-        if (p.mode in 1..4) Option("横屏自动双页", p.mode in 3..4, "竖屏单页，横屏自动并排两页") {
-            changeReaderProfile(l) { old ->
-                old.copy(mode = readerModeFromChoice(readerModeChoice(old.mode), it))
+    AnimatedVisibility(advanced) {
+        Column(verticalArrangement=Arrangement.spacedBy(6.dp)) {
+            Option("音量键翻页", p.volume, "音量减前进，音量加后退") {
+                changeReaderProfile(l) { old -> old.copy(volume = it) }
             }
-        }
-        if (p.mode in 3..6) Option("封面独立显示", p.coverSingle, "双页阅读时首张封面占一屏") {
-            changeReaderProfile(l) { old -> old.copy(coverSingle = it) }
-        }
-        if (p.mode != 0) {
-            Small("页面缩放")
-            Filters(listOf("适应屏幕", "适应宽度", "适应高度", "填充屏幕"), p.fit) {
-                changeReaderProfile(l) { old -> old.copy(fit = it) }
-            }
-            Small("横向宽图")
-            Filters(listOf("原样显示", "自动旋转", "分左右半页"), p.wide) {
-                changeReaderProfile(l) { old -> old.copy(wide = it) }
-            }
-        }
-        Option("智能裁白边", p.crop, "仅裁切连续纯色边缘，保留画面内容") {
-            changeReaderProfile(l) { old -> old.copy(crop = it) }
-        }
-        if (p.mode != 0) {
-            Small("点击翻页区域")
-            Filters(listOf("左右边缘", "上下边缘", "仅滑动"), p.tapZones) {
-                changeReaderProfile(l) { old -> old.copy(tapZones = it) }
-            }
-        }
-        Option("双击缩放", p.doubleTap, "再次双击恢复原大小") {
-            changeReaderProfile(l) { old -> old.copy(doubleTap = it) }
-        }
-        Small("屏幕方向")
-        Filters(listOf("跟随系统", "固定竖屏", "固定横屏"), p.orientation) {
-            changeReaderProfile(l) { old -> old.copy(orientation = it) }
-        }
-        if (p.mode != 0) Option("平滑翻页", p.animation == 0, "关闭后立即跳转到目标页") {
-            changeReaderProfile(l) { old -> old.copy(animation = if (it) 0 else 1) }
-        }
-        Small("阅读背景")
-        Filters(listOf("纯黑", "纯白", "跟随画面", "暖灰"), p.background) {
-            changeReaderProfile(l) { old -> old.copy(background = it) }
-        }
-        Small("画面滤镜")
-        Filters(listOf("原色", "暖色护眼", "灰阶", "黑白增强"), p.filter) {
-            changeReaderProfile(l) { old -> old.copy(filter = it) }
-        }
-        Option("音量键翻页", p.volume, "音量减前进，音量加后退") {
-            changeReaderProfile(l) { old -> old.copy(volume = it) }
-        }
-        Option("隐藏工具栏时显示页码", p.showPage) {
-            changeReaderProfile(l) { old -> old.copy(showPage = it) }
-        }
-        if (p.mode == 0) Option("条漫页间留白", p.gap) {
-            changeReaderProfile(l) { old -> old.copy(gap = it) }
-        }
-        Option("翻到末页后衔接下一话", p.flip) {
-            changeReaderProfile(l) { old -> old.copy(flip = it) }
+
         }
     }
 }
@@ -370,6 +333,13 @@ fun ReaderDialogs(l: Library) {
                     if (b.sid.isNotBlank() && !l.offlineOnly) Link("下载章节") { l.sheet = "download" }
                 }
             }
+        "reader-mode" -> Panel("阅读方式", dismiss) {
+            val profile=readerState(l).profile
+            Filters(listOf("条漫滚动","左→右翻页","右→左翻页"),readerModeChoice(profile.mode)){
+                changeReaderProfile(l){ old -> old.copy(mode=readerModeFromChoice(it)) }
+                dismiss()
+            }
+        }
         "chapters" -> ReaderChapterSheet(l, dismiss)
         "seek" -> Panel("画页导航", dismiss) {
             var text by remember { mutableStateOf((l.pos + 1).toString()) }
@@ -659,7 +629,15 @@ private fun ReaderChapterSheet(l: Library, dismiss: () -> Unit) {
 @Composable
 fun Reader(l: Library) {
     val profile = readerState(l).profile
-    val background = when (profile.background) { 1 -> Color.White; 3 -> Color(0xff39322d); else -> Color.Black }
+    val foreground = rememberReaderForeground(l)
+    val awake = readerShouldStayAwake(profile.stayAwake, foreground, l.pages.isNotEmpty(), l.sheet.isNotBlank())
+    SideEffect {
+        if (l.awake != awake) { l.awake = awake; l.host.bars() }
+    }
+    DisposableEffect(l.host) {
+        onDispose { l.awake = false; l.host.bars() }
+    }
+    val background = when (profile.background) { 1 -> Color.White; else -> Color.Black }
     if (l.pages.isEmpty())
         SideEffect { l.host.setReaderBarsLight(background.luminance() > .5f) }
     Box(Modifier.fillMaxSize().background(background), contentAlignment = Alignment.Center) {
@@ -678,7 +656,7 @@ fun Reader(l: Library) {
         } else if (l.pages.isNotEmpty()) {
             val landscape = LocalConfiguration.current.screenWidthDp > LocalConfiguration.current.screenHeightDp
             key(l.requestId, profile.mode, readerUsesDouble(profile.mode, landscape), profile.coverSingle) {
-                Reading(l, landscape)
+                Reading(l, landscape, foreground)
             }
             if(l.busy) LinearProgressIndicator(
                 Modifier.align(Alignment.TopCenter).fillMaxWidth(),
@@ -689,7 +667,7 @@ fun Reader(l: Library) {
 
 @OptIn(kotlinx.coroutines.FlowPreview::class)
 @Composable
-private fun Reading(l: Library, landscape: Boolean) {
+private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
     var tools by remember { mutableStateOf(true) }
     val images = l.pages
     val chapter = l.chapters[l.part]
@@ -709,7 +687,8 @@ private fun Reading(l: Library, landscape: Boolean) {
     val spreadStart = remember { spreads.indexOfFirst { start in it }.coerceAtLeast(0) }
     val pager = rememberPagerState(spreadStart) { spreads.size }
     val scope = rememberCoroutineScope()
-    var palette by remember { mutableStateOf(Color(0xff17171c)) }
+    val palettes=remember(readRequest){mutableStateMapOf<Int,Color>()}
+    val palette=palettes[l.pos] ?: Color(0xff17171c)
     val backColor by animateColorAsState(
         targetValue = when (profile.background) {
             1 -> Color.White
@@ -722,8 +701,7 @@ private fun Reading(l: Library, landscape: Boolean) {
     )
     val fadeText = if (backColor.luminance() > .5f) Color.Black else Color.White
     SideEffect { l.host.setReaderBarsLight(backColor.luminance() > .5f) }
-    val foreground = rememberReaderForeground(l)
-    val wifi = rememberReaderWifi(l, profile.wifiPreload && foreground)
+    val canPrefetch = rememberReaderPrefetchAllowed(l, profile.wifiPreload, foreground)
     var moving by remember { mutableStateOf<Job?>(null) }
     var sliding by remember { mutableStateOf<Float?>(null) }
     var seekGeneration by remember { mutableIntStateOf(0) }
@@ -765,9 +743,20 @@ private fun Reading(l: Library, landscape: Boolean) {
         l.findAlternatives(l.current)
     }
 
+    var advancing by remember(readRequest) { mutableStateOf(false) }
+    LaunchedEffect(l.busy) { if(!l.busy)advancing=false }
+    fun advanceChapter():Boolean {
+        if (advancing || l.busy || l.sheet.isNotBlank() || l.part >= l.chapters.lastIndex ||
+            l.requestId != readRequest) return false
+        advancing = true
+        l.autoScroll = 0
+        l.read(l.part + 1)
+        return true
+    }
+
     fun move(i: Int, onDone: () -> Unit = {}) {
         if (i !in images.indices) {
-            if (profile.flip && i >= images.size && l.part < l.chapters.lastIndex) l.read(l.part + 1)
+            if (profile.flip && i >= images.size && l.part < l.chapters.lastIndex) advanceChapter()
             else l.notify(if (i < 0) "已是第一页" else "已是最后一页")
             onDone()
             return
@@ -909,19 +898,40 @@ private fun Reading(l: Library, landscape: Boolean) {
                 t = now
                 if (!list.canScrollForward) {
                     l.autoScroll = 0
+                    if(profile.flip)advanceChapter()
                     break
                 }
             }
         }
     }
+    // Only a real scrolling session at the trailing boundary can open the next chapter.
+    // A short chapter fitting on screen, metadata refresh, or seek-to-last-page does not.
+    val latestAdvance by rememberUpdatedState<()->Boolean> { advanceChapter() }
+    LaunchedEffect(readRequest, single, foreground, profile.flip, l.sheet) {
+        if (!single && foreground && profile.flip && l.sheet.isEmpty()) {
+            var userMoved = false
+            snapshotFlow {
+                Triple(list.isScrollInProgress, list.canScrollForward,
+                    list.firstVisibleItemIndex to list.firstVisibleItemScrollOffset)
+            }.distinctUntilChanged().collect { (scrolling, forward, position) ->
+                if (scrolling && moving?.isActive != true && sliding == null &&
+                    position != (start to startOffset)) userMoved = true
+                if (!scrolling) {
+                    if (userMoved && !forward && moving?.isActive != true && sliding == null)
+                        latestAdvance()
+                    userMoved = false
+                }
+            }
+        }
+    }
     // Small, cancellable look-ahead. Do not request pages from a mobile network when Wi-Fi only is set.
-    LaunchedEffect(l.pos, profile.preload, profile.wifiPreload, profile.crop, profile.wide, single, foreground, wifi, l.incognito) {
+    LaunchedEffect(l.pos, profile.preload, profile.wifiPreload, profile.crop, profile.wide, single, foreground, canPrefetch, l.incognito) {
         if (foreground && !l.incognito && l.readerRefreshRequestId != readRequest &&
-            profile.preload > 0 && (!profile.wifiPreload || wifi)) {
+            profile.preload > 0 && canPrefetch) {
             delay(220)
             val last = if (single) spreads.getOrNull(pager.settledPage)?.last() ?: l.pos else l.pos
             for (i in last + 1..minOf(images.lastIndex, last + profile.preload)) {
-                if (!isActive || (profile.wifiPreload && !readerWifiConnected(l))) break
+                if (!isActive || !readerPrefetchAllowed(l,profile.wifiPreload)) break
                 if (!l.offlineOnly && images[i].startsWith("/img?"))
                     l.host.images.execute(readerImageRequest(l, images[i], profile, single, prefetch = true))
             }
@@ -936,15 +946,16 @@ private fun Reading(l: Library, landscape: Boolean) {
         }
     }
     LaunchedEffect(readRequest, fingerprint, nextChapters, profile.chapterPreload, profile.wifiPreload,
-        foreground, wifi, l.incognito, l.cacheLimitMb) {
+        foreground, canPrefetch, l.incognito, l.cacheLimitMb) {
         if (foreground && !l.incognito && !l.offlineOnly && profile.chapterPreload &&
-            fingerprint != null && nextChapters.isNotEmpty() && (!profile.wifiPreload || wifi)) {
+            fingerprint != null && nextChapters.isNotEmpty() && canPrefetch) {
             val currentBook = l.current
             delay(700) // let the visible reader image request get a head start
-            if (!profile.wifiPreload || readerWifiConnected(l)) {
+            if (readerPrefetchAllowed(l,profile.wifiPreload)) {
                 rollingChapterCache(l).prefetch(
                     currentBook, nextChapters, fingerprint, images,
                     rollingChapterBudgetMb(l.cacheLimitMb),
+                    allowNetwork = { readerPrefetchAllowed(l,profile.wifiPreload) },
                 ) { next -> l.fetchChapterForCache(currentBook, next) }
             }
         }
@@ -959,7 +970,9 @@ private fun Reading(l: Library, landscape: Boolean) {
                     forceRefresh = l.readerRefreshRequestId == readRequest && images[i] !in refreshedPages,
                     onFresh = { refreshedPages += images[i] },
                     onTap = { x,y -> tapPage((pane + x) / pages.size, y) },
-                    onPalette = { if (i == l.pos) palette = it }
+                    onSwitchSource = { switchSource() },
+                    onEndSwipe = if (profile.flip && i == images.lastIndex) ({ advanceChapter(); Unit }) else null,
+                    onPalette = { palettes[i]=it }
                 )
             }
         }
@@ -983,14 +996,16 @@ private fun Reading(l: Library, landscape: Boolean) {
                             forceRefresh = l.readerRefreshRequestId == readRequest && images[i] !in refreshedPages,
                             onFresh = { refreshedPages += images[i] },
                             onTap = { _,_ -> toggleTools() },
-                            onPalette = { if (i == l.pos) palette = it })
+                            onSwitchSource = { switchSource() },
+                            onEndSwipe = if (profile.flip && i==images.lastIndex) ({ if(!list.canScrollForward)advanceChapter(); Unit }) else null,
+                            onPalette = { palettes[i]=it })
                     }
                     item {
                         Box(
                             Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 164.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            if (l.part < l.chapters.lastIndex) Link("下一话") { l.read(l.part + 1) }
+                            if (l.part < l.chapters.lastIndex) Link("下一话") { advanceChapter() }
                             else Link("已读完 · 返回目录") { l.back() }
                         }
                     }
@@ -1103,7 +1118,7 @@ private fun Reading(l: Library, landscape: Boolean) {
                                         listOf(
                                             Icons.Rounded.List to "章节",
                                             Icons.Rounded.ChevronLeft to "上一页",
-                                            Icons.Rounded.AutoStories to if (single) "条漫" else "单页",
+                                            Icons.Rounded.AutoStories to "阅读方式",
                                             Icons.Rounded.ChevronRight to "下一页",
                                             Icons.Rounded.Tune to "设置",
                                         )
@@ -1116,7 +1131,7 @@ private fun Reading(l: Library, landscape: Boolean) {
                                                     when (i) {
                                                         0 -> { l.autoScroll = 0; l.sheet = "chapters" }
                                                         1 -> { sliding = null; step(-1) }
-                                                        2 -> changeReaderProfile(l) { it.copy(mode = if (single) 0 else 1) }
+                                                        2 -> { captureVisiblePosition(); l.sheet = "reader-mode" }
                                                         3 -> { sliding = null; step(1) }
                                                         4 -> l.sheet = "reader"
                                                     }
@@ -1306,30 +1321,36 @@ private fun rememberReaderForeground(l: Library): Boolean {
     return foreground
 }
 
-/** Cancel ongoing Wi-Fi-only prefetch as soon as the active network changes. */
+/** Cancel background cache warming when network policy changes, including system Data Saver. */
 @Composable
-private fun rememberReaderWifi(l: Library, enabled: Boolean): Boolean {
-    var wifi by remember(l.host) { mutableStateOf(readerWifiConnected(l)) }
-    DisposableEffect(l.host, enabled) {
-        wifi = enabled && readerWifiConnected(l)
+private fun rememberReaderPrefetchAllowed(l: Library, wifiOnly: Boolean, enabled: Boolean): Boolean {
+    var allowed by remember(l.host,wifiOnly,enabled) { mutableStateOf(enabled && readerPrefetchAllowed(l,wifiOnly)) }
+    DisposableEffect(l.host, wifiOnly, enabled) {
+        allowed = enabled && readerPrefetchAllowed(l,wifiOnly)
         val manager = l.host.getSystemService(ConnectivityManager::class.java)
         val handler = Handler(Looper.getMainLooper())
         var alive = true
-        fun refresh() {
-            handler.post { if (alive) wifi = enabled && readerWifiConnected(l) }
-        }
+        fun refresh() { handler.post { if (alive) allowed = enabled && readerPrefetchAllowed(l,wifiOnly) } }
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: android.net.Network) = refresh()
             override fun onLost(network: android.net.Network) = refresh()
-            override fun onCapabilitiesChanged(network: android.net.Network, capabilities: NetworkCapabilities) = refresh()
+            override fun onCapabilitiesChanged(network: android.net.Network, capabilities: android.net.NetworkCapabilities) = refresh()
+        }
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context:Context, intent:Intent) = refresh()
         }
         val registered = if (enabled && manager != null)
             runCatching { manager.registerDefaultNetworkCallback(callback); true }.getOrDefault(false)
         else false
+        val receiverRegistered = enabled && runCatching {
+            l.host.registerReceiver(receiver,IntentFilter(ConnectivityManager.ACTION_RESTRICT_BACKGROUND_CHANGED),Context.RECEIVER_NOT_EXPORTED)
+            true
+        }.getOrDefault(false)
         onDispose {
             alive = false
             if (registered) runCatching { manager?.unregisterNetworkCallback(callback) }
+            if(receiverRegistered) runCatching { l.host.unregisterReceiver(receiver) }
         }
     }
-    return wifi
+    return allowed
 }

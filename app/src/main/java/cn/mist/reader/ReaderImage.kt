@@ -12,6 +12,8 @@ import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.*
@@ -22,6 +24,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.*
@@ -139,6 +142,27 @@ internal fun readerWifiConnected(l: Library): Boolean =
         service.getNetworkCapabilities(service.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
     }.getOrDefault(false)
 
+/** Data Saver blocks speculative work on a metered connection, not explicitly opened pages. */
+internal fun readerPrefetchPolicy(wifiOnly:Boolean, wifi:Boolean, online:Boolean,
+    metered:Boolean, dataSaver:Boolean):Boolean =
+    online && (!wifiOnly || wifi) && !(metered && dataSaver)
+
+internal fun readerPrefetchAllowed(l: Library, wifiOnly:Boolean):Boolean = runCatching {
+    val manager = l.host.getSystemService(ConnectivityManager::class.java) ?: return@runCatching false
+    val capabilities = manager.getNetworkCapabilities(manager.activeNetwork) ?: return@runCatching false
+    readerPrefetchPolicy(wifiOnly,capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+        capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+        manager.isActiveNetworkMetered,
+        manager.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED)
+}.getOrDefault(false)
+
+/** A deliberate forward swipe at the boundary, not a diagonal, tap, or reverse swipe. */
+internal fun readerEndSwipe(dx:Float,dy:Float,paged:Boolean,rtl:Boolean,threshold:Float):Boolean {
+    if (!dx.isFinite() || !dy.isFinite() || !threshold.isFinite() || threshold<=0f)return false
+    return if(paged) abs(dx)>abs(dy)*1.35f && (if(rtl)dx else -dx)>=threshold
+    else abs(dy)>abs(dx)*1.35f && -dy>=threshold
+}
+
 private fun pageFilter(mode: Int): ColorFilter? = when (mode) {
     1 -> ColorFilter.colorMatrix(ColorMatrix(floatArrayOf(
         1f,0f,0f,0f,0f, 0f,.91f,0f,0f,4f, 0f,0f,.74f,0f,7f, 0f,0f,0f,1f,0f
@@ -169,6 +193,7 @@ internal fun ReaderPage(
     l: Library, path: String, profile: ReaderProfile, paged: Boolean,
     modifier: Modifier = Modifier, foreground: Boolean = true, forceRefresh: Boolean = false,
     onTap: (Float, Float) -> Unit, onPalette: (Color) -> Unit = {}, onFresh: () -> Unit = {},
+    onSwitchSource: (() -> Unit)? = null, onEndSwipe: (() -> Unit)? = null,
 ) {
     var ratio by remember(path, profile.crop, profile.wide) {
         mutableFloatStateOf(if (paged) .73f else readerImageRatio(l, path, profile.crop))
@@ -185,6 +210,7 @@ internal fun ReaderPage(
     // A successful forced mount writes fresh cache data. Keep that mount's policy stable and let
     // a later mount use the newly warmed cache rather than repeatedly refetching the same page.
     val freshMount = remember(path, l.requestId) { forceRefresh }
+    val checkProof = remember(path,l.requestId) { l.readerSourceProofFor(path) }
     val model = remember(path, profile.crop, profile.wide, profile.background, paged, half, retry, l.incognito, l.offlineOnly, freshMount) {
         readerImageRequest(l, path, profile, paged, half, retry, forceRefresh = freshMount)
     }
@@ -205,6 +231,7 @@ internal fun ReaderPage(
     val zoomMotion = remember(path) { arrayOfNulls<Job>(1) }
     val tap by rememberUpdatedState(onTap)
     val color by rememberUpdatedState(onPalette)
+    val latestEndSwipe by rememberUpdatedState(onEndSwipe)
     val density = LocalDensity.current
 
     BoxWithConstraints(
@@ -243,6 +270,26 @@ internal fun ReaderPage(
                         (h > vh + 1 && abs(pan.y) >= abs(pan.x))
                     ))
                 })
+                // Observe, never consume, a one-finger forward swipe at the final page.
+                // Let the actual pager/strip process motion and never turn a zoom/pan into a chapter change.
+                .pointerInput(path,paged,profile.mode,onEndSwipe!=null,w,h,vw,vh) {
+                    if(onEndSwipe==null)return@pointerInput
+                    awaitEachGesture {
+                        val down=awaitFirstDown(requireUnconsumed=false,pass=PointerEventPass.Initial)
+                        var point=down.position
+                        var multiple=false
+                        do {
+                            val event=awaitPointerEvent(PointerEventPass.Final)
+                            if(event.changes.count{it.pressed || it.previousPressed}>1)multiple=true
+                            event.changes.firstOrNull{it.id==down.id}?.let{point=it.position}
+                        } while(event.changes.any{it.pressed})
+                        val delta=point-down.position
+                        val threshold=((if(paged)size.width else size.height)*.16f).coerceAtMost(88.dp.toPx())
+                        if(!multiple && zoom<=1.01f && (!paged || w<=vw+1f) &&
+                            readerEndSwipe(delta.x,delta.y,paged,readerRtl(profile.mode),threshold.coerceAtLeast(32.dp.toPx())))
+                            latestEndSwipe?.invoke()
+                    }
+                }
                 .pointerInput(path, profile.doubleTap, l.reduce, w, h, vw, vh) {
                     detectTapGestures(
                         onTap = { p ->
@@ -288,9 +335,11 @@ internal fun ReaderPage(
                             }
                         }) { Text("此页加载失败 · 重试") }
                         if(onlinePage && l.current.sid.isNotBlank() && !l.busy) Link("换源") {
-                            l.autoScroll=0
-                            l.sheet="alternatives"
-                            l.findAlternatives(l.current)
+                            if(onSwitchSource!=null)onSwitchSource() else {
+                                l.autoScroll=0
+                                l.sheet="alternatives"
+                                l.findAlternatives(l.current)
+                            }
                         }
                     }
                 }
@@ -307,6 +356,9 @@ internal fun ReaderPage(
                     onLoading = { loading = true },
                     onSuccess = {
                         loading = false
+                        autoAttempt = 0
+                        if(it.result.dataSource==coil.decode.DataSource.NETWORK)
+                            checkProof?.let { (sourceId,fingerprint)-> l.markSourcePageDecoded(sourceId,fingerprint) }
                         if (freshMount) onFresh()
                         val d = it.result.drawable
                         val r = if (d.intrinsicWidth > 0 && d.intrinsicHeight > 0)

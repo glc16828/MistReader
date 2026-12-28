@@ -36,6 +36,7 @@ class RecommendationBackendTest {
         assertTrue(plan.fallback.all{it.rule?.kind==DiscoveryKind.Category})
         val searchOnly=buildHomeRecommendationPlan(listOf(source(50)))
         assertTrue(searchOnly.explicit.isEmpty()&&searchOnly.fallback.isEmpty())
+        assertEquals("漫画",searchOnly.search.single().query)
         val adult=source(80,"bookSourceGroup" to "R18","ruleRecommendUrl" to "/rec")
         assertTrue(buildHomeRecommendationPlan(listOf(adult)).explicit.isEmpty())
     }
@@ -131,7 +132,7 @@ class RecommendationBackendTest {
         val merged=aggregateHomeBooks(listOf(rec,rank))
         assertEquals(4,merged.size)
         assertEquals(first,merged.first().book)
-        assertEquals(listOf(same),merged.first().alternatives)
+        assertEquals(listOf(same.copy(title="同一漫画")),merged.first().alternatives)
         assertEquals(DiscoveryKind.Recommendation,merged.first().kind)
         assertEquals(DiscoveryKind.Ranking,merged[2].kind)
         assertEquals(merged.map{it.key}.distinct().size,merged.size)
@@ -169,14 +170,14 @@ class RecommendationBackendTest {
             result(task)
         },debounceMs=0)
         controller.sourcesChanged(listOf(a));await(controller)
-        assertEquals(listOf(DiscoveryKind.Recommendation,DiscoveryKind.Ranking),kinds)
+        assertEquals(listOf(DiscoveryKind.Recommendation,DiscoveryKind.Ranking,null),kinds)
         assertEquals(DiscoveryKind.Ranking,controller.sections.single().kind)
         assertEquals("站点榜单",homeFeedHeading(controller.sections.single().kind))
         assertEquals("最近更新",homeFeedHeading(DiscoveryKind.Updates))
         assertEquals("站点发现",homeFeedHeading(DiscoveryKind.Category))
     }
 
-    @Test fun importedMetadataOnlyFixtureShowsHomeWithoutNativeReader()=runBlocking {
+    @Test fun importedNativeFixtureShowsHomeAndMetadataOnlyNeverDoes()=runBlocking {
         val raw="""[{
             "bookSourceName":"本地合成图源","bookSourceUrl":"https://fixture.invalid",
             "ruleSearchUrl":"/search?q={{searchKey}}","ruleSearchList":"$.books",
@@ -196,22 +197,27 @@ class RecommendationBackendTest {
         assertTrue(restored.active)
         val response=com.google.gson.JsonParser.parseString("""{"cards":[{"name":"合成小辣椒漫画","link":"/comic/1","image":"/cover.png"}]}""")
         val controller=DiscoveryController(this,fetch={task->
-            Network.discoveryBooks(task.provider,requireNotNull(task.rule),response,"https://fixture.invalid/home")
+            task.rule?.let{Network.discoveryBooks(task.provider,it,response,"https://fixture.invalid/home")} ?: emptyList()
         },debounceMs=0)
         controller.setHomeVisible(false)
         controller.sourcesChanged(listOf(restored))
         assertTrue(controller.sections.isEmpty())
         controller.setHomeVisible(true)
         await(controller)
+        assertTrue(controller.sections.isEmpty())
+        val native=restored.copy(rules=restored.rules+mapOf(
+            "ruleChapterList" to "li","ruleChapterName" to "a@text","ruleContentUrl" to "a@href","ruleBookContent" to "img@src"))
+        assertTrue(native.readUsable)
+        controller.sourcesChanged(listOf(native));await(controller)
         assertEquals("合成小辣椒漫画",aggregateHomeBooks(controller.sections).single().book.title)
-        assertEquals("成功 · 1 部漫画",controller.diagnostics[restored.id]!!.single().result)
-        val searchOnly=restored.copy(rules=restored.rules.filterKeys{!it.startsWith("ruleRecommend")})
+        assertTrue(controller.diagnostics[native.id]!!.any{it.result=="成功 · 1 部漫画"})
+        val searchOnly=native.copy(rules=native.rules.filterKeys{!it.startsWith("ruleRecommend")})
         assertTrue(searchOnly.searchUsable)
         assertFalse(searchOnly.discoveryUsable)
         assertTrue(searchOnly.canEnable)
         controller.sourcesChanged(listOf(searchOnly));await(controller)
         assertTrue(controller.sections.isEmpty())
-        assertTrue(controller.diagnostics[searchOnly.id]!!.single().result.contains("未提供"))
+        assertTrue(controller.diagnostics[searchOnly.id]!!.any{it.result.contains("未提供")})
     }
 
     @Test fun fastPartialResultSurvivesNavigationAndExplicitRetryOverridesCooldown()=runBlocking {
@@ -228,16 +234,54 @@ class RecommendationBackendTest {
         assertEquals(fast.id,decodeRecommendationCache(disk).single().section.providerId)
         var attempts=0
         val retry=DiscoveryController(this,fetch={task->
-            if(++attempts==1)throw IOException("HTTP 403")
-            result(task)
+            if(task.query!=null)emptyList() else {
+                if(++attempts==1)throw IOException("HTTP 403")
+                result(task)
+            }
         },debounceMs=0)
         retry.sourcesChanged(listOf(fast));await(retry)
-        assertEquals("网站拒绝访问",retry.diagnostics[fast.id]!!.single().result)
+        assertTrue(retry.diagnostics[fast.id]!!.any{it.result=="网站拒绝访问"})
         retry.setHomeVisible(false)
         retry.retry(fast.id)
         await(retry)
         assertEquals(2,attempts)
         assertEquals(1,retry.sections.size)
+    }
+
+    @Test fun actualSearchFallbackIsLabeledAndCacheSurvivesWithoutFabrication()=runBlocking {
+        val a=source(100)
+        val metadata=a.copy(rules=a.rules.filterKeys{it!="ruleBookContent"})
+        var disk="[]"
+        val calls=mutableListOf<DiscoveryTask>()
+        val c=DiscoveryController(this,fetch={task->calls+=task;result(task)},debounceMs=0,
+            readCache={disk},writeCache={disk=it})
+        c.sourcesChanged(listOf(metadata));await(c)
+        assertTrue(calls.isEmpty())
+        c.sourcesChanged(listOf(a));await(c)
+        assertEquals("漫画",calls.single().query)
+        val item=aggregateHomeBooks(c.sections).single()
+        assertTrue(item.searchFallback)
+        assertEquals("搜索发现",homeFeedHeading(item))
+        assertTrue(decodeRecommendationCache(disk).single().section.searchFallback)
+        c.sourcesChanged(listOf(a.copy(active=false)));await(c)
+        assertTrue(c.sections.isEmpty())
+    }
+
+    @Test fun titleQualityAndSearchIdentityRemainConservative(){
+        val a=source(1)
+        val b=source(2)
+        fun item(p:Provider,url:String,title:String,author:String)=Book(p.id+url,title,p.name,
+            sid=p.id,url="https://fixture.invalid/$url",author=author)
+        val original=item(a,"1","  <b>合成漫画</b> &amp; 续篇  ","创作者")
+        val alternative=item(b,"2","合成漫画 & 续篇","创作者")
+        val unrelated=item(b,"3","合成漫画 & 续篇","另一位")
+        val junk=item(a,"4","下一页","")
+        assertNull(normalizedComicBook(junk))
+        val groups=searchGroups(listOf(original,original,alternative,unrelated,junk))
+        assertEquals(2,groups.size)
+        assertEquals(2,groups.first().size)
+        assertEquals("合成漫画 & 续篇",groups.first().first().title)
+        assertEquals("另一位",groups.last().single().author)
     }
 
     @Test fun localizedTransportFailuresAndRuleFailureRemainDistinct(){
@@ -250,3 +294,4 @@ class RecommendationBackendTest {
         assertEquals("失败",sourceFailureStatus("响应不是图片"))
     }
 }
+

@@ -124,9 +124,14 @@ internal class RollingChapterCache(
     suspend fun prefetch(
         book: Book, next: List<Chapter>, fingerprint: String, currentPaths: List<String>,
         budgetMb: Int, fetchPages: suspend (Chapter) -> List<String>,
+    ) = prefetch(book,next,fingerprint,currentPaths,budgetMb,{true},fetchPages)
+
+    suspend fun prefetch(
+        book: Book, next: List<Chapter>, fingerprint: String, currentPaths: List<String>,
+        budgetMb: Int, allowNetwork: () -> Boolean, fetchPages: suspend (Chapter) -> List<String>,
     ) = lock.withLock {
         withContext(Dispatchers.IO) {
-            if (next.isEmpty() || budgetMb <= 0) return@withContext
+            if (next.isEmpty() || budgetMb <= 0 || !allowNetwork()) return@withContext
             val budget = budgetMb.coerceAtMost(256).toLong() * MiB
             images.mkdirs(); records.mkdirs()
             // Remove expired records and orphaned partial files from earlier interrupted processes.
@@ -147,6 +152,7 @@ internal class RollingChapterCache(
                 val old = readRecord(key)
                 val record = if (old != null && (complete(old) || fresh(old.timestamp, PartialLifetime))) old
                 else {
+                    if(!allowNetwork())return@withContext
                     val result = try { fetchPages(chapter) }
                     catch (e: CancellationException) { throw e }
                     catch (_: Exception) { continue }
@@ -211,6 +217,7 @@ internal class RollingChapterCache(
                 currentCoroutineContext().ensureActive()
                 if (!recordFile(record.key).isFile) break
                 if (imageFile(path) != null) continue
+                if (!allowNetwork()) return@withContext
                 val available = minOf(MaxPageBytes, makeRoom(MaxPageBytes))
                 if (available < 1024L) return@withContext
                 val target = imageTarget(path)

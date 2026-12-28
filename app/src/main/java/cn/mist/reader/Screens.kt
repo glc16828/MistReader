@@ -17,13 +17,13 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.input.nestedscroll.*
 import android.content.ComponentName
-import android.content.Intent
-import android.net.Uri
 import android.content.pm.PackageManager
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.lazy.grid.*
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.*
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -264,8 +264,8 @@ fun BookTile(l: Library, b: Book, onOpen:(()->Unit)?=null,
             }
         }
         Spacer(Modifier.height(7.dp))
-        Line(b.title,true)
-        Small(if(last==null) b.source else "读到第 ${last.page+1} 页")
+        Text(b.title,fontSize=15.sp,fontWeight=FontWeight.SemiBold,maxLines=3,lineHeight=19.sp,overflow=TextOverflow.Ellipsis)
+        Text(if(last==null)b.source else "读到第 ${last.page+1} 页",color=mute,fontSize=12.sp,maxLines=2,lineHeight=16.sp,overflow=TextOverflow.Ellipsis)
     }
 }
 
@@ -314,20 +314,21 @@ fun Header(l: Library, title: String) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun Home(l: Library) {
-    val feed=remember(l.discoverySections){ aggregateHomeBooks(l.discoverySections) }
-    val anyEnabled=l.providers.any{it.active}
+    val sections=l.discoverySections
+    val feed=remember(sections,l.providers){ aggregateHomeBooks(sections).filter{l.nativeResultAvailable(it.book)} }
+    val anyEnabled=l.providers.any{it.active && it.readUsable}
     val featured=remember(feed){
-        // A recommendation with artwork is preferred; a real ranked/updated/browse
-        // work may be featured too, under the source-supplied category label.
-        feed.firstOrNull{it.kind==DiscoveryKind.Recommendation&&it.book.cover.isNotBlank()}
-            ?: feed.firstOrNull{it.book.cover.isNotBlank()}
+        // Only actual works: declared editorial feeds rank before browsed/search/history rows;
+        // prefer artwork without requiring a fabricated replacement.
+        feed.sortedWith(compareBy<HomeFeedBook>{if(it.localCatalog)3 else if(it.searchFallback)2 else if(it.kind==DiscoveryKind.Recommendation)0 else 1}
+            .thenByDescending{it.book.cover.isNotBlank()}).take(5)
     }
-    val updated=remember(l.discoverySections){
-        l.discoverySections.maxOfOrNull{it.updatedAt}?.takeIf{it>0}
+    val updated=remember(sections){
+        sections.maxOfOrNull{it.updatedAt}?.takeIf{it>0}
             ?.let{java.text.SimpleDateFormat("MM-dd HH:mm",java.util.Locale.ROOT).format(java.util.Date(it))}
     }
     val grid=remember(feed,featured){
-        feed.filter{it.key!=featured?.key}.groupBy{homeFeedHeading(it.kind)}
+        feed.filter{entry->featured.none{it.key==entry.key}}.groupBy(::homeFeedHeading)
     }
     androidx.compose.material3.pulltorefresh.PullToRefreshBox(
         isRefreshing=l.discoveryLoading&&feed.isNotEmpty(),
@@ -348,7 +349,7 @@ fun Home(l: Library) {
                 }
                 !anyEnabled->item(key="no-enabled"){
                     EmptyLibraryArt(Icons.Rounded.AutoAwesome,"还没有启用的图源",
-                        "启用支持推荐栏目的图源来获取漫画，也可以直接浏览已导入的网站。",
+                        "启用支持原生阅读的图源，才能显示可在雾漫中阅读的作品。",
                         "管理图源"){l.go(Screen.Sources)}
                 }
                 feed.isNotEmpty()->{
@@ -364,10 +365,10 @@ fun Home(l: Library) {
                             }
                         }
                     }
-                    if(featured!=null)item(key="featured-${featured.key}"){
-                        HomeFeature(l,featured)
+                    if(featured.isNotEmpty())item(key="featured-carousel"){
+                        HomeFeatureCarousel(l,featured)
                     }
-                    for(title in listOf("精选推荐","站点榜单","最近更新","站点发现")){
+                    for(title in listOf("精选推荐","站点榜单","最近更新","站点发现","搜索发现","最近浏览")){
                         val books=grid[title].orEmpty()
                         if(books.isEmpty())continue
                         item(key="heading-$title"){Heading(title,inset)}
@@ -387,7 +388,7 @@ fun Home(l: Library) {
                 l.discoveryLoading->item(key="loading"){RecommendationSkeleton()}
                 else->item(key="no-recommendations"){
                     EmptyLibraryArt(Icons.Rounded.AutoAwesome,"暂时没有可展示的推荐",
-                        "这些图源可能未提供推荐榜单，或暂时无法连接。可以试试搜索，或直接浏览漫画网站。",
+                        "暂时没有原生兼容图源提供可展示的栏目或搜索结果。可以更换图源，或直接搜索漫画。",
                         "重新获取"){l.refreshDiscovery()}
                     Row(inset.fillMaxWidth(),horizontalArrangement=Arrangement.Center){
                         Link("浏览图源"){l.go(Screen.Sources)}
@@ -397,6 +398,12 @@ fun Home(l: Library) {
             }
         }
     }
+}
+
+internal fun homeFeedHeading(entry:HomeFeedBook)=when{
+    entry.localCatalog->"最近浏览"
+    entry.searchFallback->"搜索发现"
+    else->homeFeedHeading(entry.kind)
 }
 
 internal fun homeFeedHeading(kind:DiscoveryKind)=when(kind){
@@ -470,12 +477,12 @@ private fun HomeEntryAction(l:Library,entry:HomeFeedBook,area:String,modifier:Mo
     Box(modifier.graphicsLayer{scaleX=scale;scaleY=scale}
         .clip(RoundedCornerShape(18.dp)).onGloballyPositioned{anchor=it.boundsInRoot()}
         .combinedClickable(interactionSource=interaction,indication=null,
-            onClick={if(!l.websiteOnly(book))route?.select(morphKey,book);l.open(book)},
+            onClick={if(l.nativeResultAvailable(book)){route?.select(morphKey,book);l.open(book)}else l.notify("图源已停用或不支持原生阅读")},
             onLongClick={
                 if(l.touch)l.host.window.decorView.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
                 if(host!=null&&anchor.width>0f){
-                    val base=if(l.websiteOnly(book))listOf(GlassMenuAction("打开原网站",Icons.Rounded.OpenInNew){l.open(book)}) else bookActions(l,book,morphKey,route)
-                    val alternatives=entry.alternatives.distinctBy{it.sid}.take(5).map{alt->
+                    val base=if(l.nativeResultAvailable(book))bookActions(l,book,morphKey,route) else emptyList()
+                    val alternatives=entry.alternatives.filter(l::nativeResultAvailable).distinctBy{it.sid}.take(5).map{alt->
                         GlassMenuAction("其他源 · "+alt.source,Icons.Rounded.Layers){l.open(alt)}
                     }
                     host.show(anchor,book.title,base+alternatives)
@@ -483,24 +490,72 @@ private fun HomeEntryAction(l:Library,entry:HomeFeedBook,area:String,modifier:Mo
             })){ content(morphKey) }
 }
 
+/** Auto-advance pauses while swiping and remains disabled under reduced-motion
+ * or predictive-back previews. Each page retains the existing native cover route. */
+@Composable
+private fun HomeFeatureCarousel(l:Library,entries:List<HomeFeedBook>){
+    if(entries.isEmpty())return
+    val pager=rememberPagerState(pageCount={entries.size})
+    val reduced=l.reduce
+    val preview=LocalNavigationPreview.current
+    val scope=rememberCoroutineScope()
+    val keys=entries.map{it.key}
+    LaunchedEffect(pager,keys,reduced,preview){
+        if(entries.size<2 || reduced || preview)return@LaunchedEffect
+        var previous=pager.currentPage
+        var quietSeconds=0
+        while(isActive){
+            delay(1000L)
+            if(pager.isScrollInProgress || previous!=pager.currentPage){
+                previous=pager.currentPage
+                quietSeconds=0
+                continue
+            }
+            if(++quietSeconds>=5){
+                quietSeconds=0
+                pager.animateScrollToPage((pager.currentPage+1)%entries.size)
+                previous=pager.currentPage
+            }
+        }
+    }
+    Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(9.dp)){
+        HorizontalPager(state=pager,contentPadding=PaddingValues(horizontal=19.dp),pageSpacing=10.dp,
+            key={entries[it].key},verticalAlignment=Alignment.Top){
+            HomeFeature(l,entries[it])
+        }
+        if(entries.size>1)Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.Center,
+            verticalAlignment=Alignment.CenterVertically){
+            repeat(entries.size){index->
+                val selected=pager.currentPage==index
+                Box(Modifier.size(width=28.dp,height=32.dp)
+                    .clip(CircleShape).clickable{scope.launch{if(reduced)pager.scrollToPage(index)else pager.animateScrollToPage(index)}}
+                    .semantics{contentDescription="推荐第 ${index+1} 项"},contentAlignment=Alignment.Center){
+                    Box(Modifier.size(width=if(selected)19.dp else 7.dp,height=6.dp)
+                        .clip(CircleShape).background(if(selected)accent else mute.copy(alpha=.25f)))
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun HomeFeature(l:Library,entry:HomeFeedBook){
-    HomeEntryAction(l,entry,"home-feature",inset.fillMaxWidth()){key->
+    HomeEntryAction(l,entry,"home-feature",Modifier.fillMaxWidth()){key->
         // Editorial wide panel rather than a blown-up remote image; a small
         // uniform cover slot keeps layout stable even when an image fails.
-        Glass(Modifier.fillMaxWidth(),radius=23.dp,panel=true){
-            Row(Modifier.fillMaxWidth().padding(15.dp),verticalAlignment=Alignment.CenterVertically,
+        Glass(Modifier.fillMaxWidth(),radius=25.dp,panel=true){
+            Row(Modifier.fillMaxWidth().heightIn(min=180.dp).padding(15.dp),verticalAlignment=Alignment.CenterVertically,
                 horizontalArrangement=Arrangement.spacedBy(16.dp)){
-                Cover(l,entry.book,Modifier.width(99.dp).aspectRatio(.73f).clip(RoundedCornerShape(16.dp)),key)
+                Cover(l,entry.book,Modifier.width(110.dp).aspectRatio(.73f).clip(RoundedCornerShape(16.dp)),key)
                 Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(7.dp)){
-                    Text(homeFeedHeading(entry.kind),color=accent,fontSize=13.sp,fontWeight=FontWeight.SemiBold)
+                    Text(homeFeedHeading(entry),color=accent,fontSize=13.sp,fontWeight=FontWeight.SemiBold)
                     Text(entry.book.title,fontSize=22.sp,fontWeight=FontWeight.Bold,
                         letterSpacing=(-.3).sp,maxLines=3,overflow=TextOverflow.Ellipsis)
-                    if(entry.book.author.isNotBlank())Small(entry.book.author)
+                    if(entry.book.author.isNotBlank())Text(entry.book.author,color=mute,fontSize=13.sp,maxLines=2,lineHeight=17.sp,overflow=TextOverflow.Ellipsis)
                     Small(if(entry.alternatives.isNotEmpty())"${(entry.alternatives.map{it.sid}+entry.book.sid).distinct().size} 个图源" else entry.book.source)
                     Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(5.dp)){
-                        Icon(if(l.websiteOnly(entry.book))Icons.Rounded.OpenInNew else Icons.Rounded.AutoStories,null,tint=accent,modifier=Modifier.size(17.dp))
-                        Text(if(l.websiteOnly(entry.book))"原网站阅读" else "查看漫画",color=accent,fontSize=13.sp,fontWeight=FontWeight.SemiBold)
+                        Icon(Icons.Rounded.AutoStories,null,tint=accent,modifier=Modifier.size(17.dp))
+                        Text("查看漫画",color=accent,fontSize=13.sp,fontWeight=FontWeight.SemiBold)
                     }
                 }
             }
@@ -513,106 +568,16 @@ private fun HomeFeedCard(l:Library,entry:HomeFeedBook){
     HomeEntryAction(l,entry,"home-grid",Modifier.fillMaxWidth()){key->
         Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(5.dp)){
             Cover(l,entry.book,Modifier.fillMaxWidth().aspectRatio(.73f).clip(RoundedCornerShape(16.dp)),key)
-            Text(entry.book.title,fontSize=14.sp,fontWeight=FontWeight.SemiBold,maxLines=2,
+            Text(entry.book.title,fontSize=14.sp,fontWeight=FontWeight.SemiBold,maxLines=3,
                 lineHeight=18.sp,overflow=TextOverflow.Ellipsis)
-            Small(if(l.websiteOnly(entry.book))"原网站阅读" else if(entry.alternatives.isNotEmpty())"${(entry.alternatives.map{it.sid}+entry.book.sid).distinct().size} 个图源" else entry.book.source)
+            Small(if(entry.alternatives.isNotEmpty())"${(entry.alternatives.map{it.sid}+entry.book.sid).distinct().size} 个图源" else entry.book.source)
         }
     }
 }
 
-/** User-initiated external browser only. Source compatibility does not decide
- * whether its public site can be visited: even web-only imports are listed. */
-private data class WebsiteEntry(val provider:Provider,val website:String?,val domain:String)
-
-private fun openSourceWebsite(l:Library,provider:Provider){
-    val url=publicSourceWebsite(provider)
-    if(url==null){l.notify("此图源没有安全可访问的网站地址");return}
-    runCatching{
-        l.host.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE))
-    }.onFailure{l.notify("没有可打开网站的浏览器")}
-}
-
+/** Legacy route retained for navigation restoration; never opens a browser. */
 @Composable
-fun Discover(l:Library){
-    var search by rememberSaveable{mutableStateOf("")}
-    val all=remember(l.providers){
-        l.providers.map{provider->
-            val site=publicSourceWebsite(provider)
-            WebsiteEntry(provider,site,site?.let{Uri.parse(it).host}.orEmpty())
-        }
-    }
-    val entries=remember(all,search){
-        val q=search.trim()
-        all.filter{q.isBlank()||it.provider.name.contains(q,true)||it.domain.contains(q,true)||
-            it.provider["bookSourceGroup"].contains(q,true)}
-    }
-    Column(Modifier.fillMaxSize()){
-        Header(l,"发现")
-        if(all.isEmpty()){
-            EmptyLibraryArt(Icons.Rounded.Language,"你自己的漫画网址导航",
-                "导入图源后，即使它暂不支持原生阅读，也可以从这里直接打开网站。",
-                "导入图源"){l.go(Screen.Sources)}
-        }else{
-            Column(inset.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(10.dp)){
-                Text("图源网站",fontSize=20.sp,fontWeight=FontWeight.SemiBold,letterSpacing=(-.3).sp)
-                Field(search,"搜索网站、图源名或分组"){search=it}
-                Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
-                    Small("${entries.size} 个图源 · ${entries.count{it.website!=null}} 个网址可打开")
-                    Spacer(Modifier.weight(1f))
-                    Small("轻触后在浏览器打开")
-                }
-            }
-            LazyColumn(Modifier.weight(1f),contentPadding=PaddingValues(start=19.dp,end=19.dp,top=10.dp,bottom=112.dp),
-                verticalArrangement=Arrangement.spacedBy(8.dp)){
-                if(entries.isEmpty())item{
-                    Column(Modifier.fillMaxWidth().padding(vertical=36.dp),horizontalAlignment=Alignment.CenterHorizontally){
-                        Icon(Icons.Rounded.Search,null,modifier=Modifier.size(33.dp),tint=mute)
-                        Spacer(Modifier.height(10.dp));Small("没有匹配的网站")
-                        Link("清除搜索"){search=""}
-                    }
-                }
-                items(entries,key={it.provider.id}){entry->
-                    WebsiteRow(l,entry)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun WebsiteRow(l:Library,entry:WebsiteEntry){
-    val p=entry.provider
-    val safe=entry.website!=null
-    val native=p.active&&p.readUsable
-    val colors=MaterialTheme.colorScheme
-    val interaction=remember{MutableInteractionSource()}
-    val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(if(pressed&&!l.reduce).982f else 1f,
-        if(l.reduce)snap()else spring(.97f,560f),label="网站入口")
-    Glass(Modifier.fillMaxWidth().graphicsLayer{scaleX=scale;scaleY=scale},radius=19.dp,panel=true){
-        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(19.dp))
-            .clickable(enabled=safe,interactionSource=interaction,indication=null,onClickLabel="打开网站"){
-                openSourceWebsite(l,p)
-            }.padding(horizontal=13.dp,vertical=13.dp),
-            verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)){
-            val ink=if(safe)accent else mute
-            Box(Modifier.size(43.dp).background(ink.copy(.095f),RoundedCornerShape(14.dp)),
-                contentAlignment=Alignment.Center){
-                Icon(if(safe)Icons.Rounded.Language else Icons.Rounded.LinkOff,null,
-                    modifier=Modifier.size(23.dp),tint=ink)
-            }
-            Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(3.dp)){
-                Line(p.name.ifBlank{"未命名图源"},true)
-                Small(if(safe)entry.domain.ifBlank{"公共网站"} else "网址不可安全打开")
-                if(safe)Text(if(native)"已启用原生图源" else "网页访问",fontSize=11.sp,
-                    color=if(native)accent else mute,maxLines=1)
-            }
-            Icon(if(safe)Icons.Rounded.OpenInNew else Icons.Rounded.Block,
-                if(safe)"打开网站" else "网址不可用",
-                modifier=Modifier.size(20.dp),tint=if(safe)colors.onSurfaceVariant else colors.error.copy(.8f))
-        }
-    }
-}
+fun Discover(l:Library){ Sources(l) }
 
 @Composable
 fun Filters(labels: List<String>, index: Int, onChange: (Int) -> Unit) {
@@ -640,7 +605,12 @@ val gridCols = GridCells.Adaptive(99.dp)
 /** Single-tap browsing, long-press management. All actions affect the current selection only. */
 @Composable
 fun Shelf(l: Library,onSelectionModeChanged:(Boolean)->Unit={}) {
-    val books=l.shelf.filter(::realBook)
+    val stored=l.shelf.filter(::realBook)
+    val books=when(l.shelfSort){
+        1->{val last=l.history.associate{it.book.id to it.time};stored.sortedByDescending{last[it.id]?:0L}}
+        2->stored.sortedWith(compareBy<Book>{natural(it.title)}.thenBy{it.id})
+        else->stored
+    }
     val preview=LocalNavigationPreview.current
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
     var removing by remember{mutableStateOf(false)}
@@ -860,7 +830,7 @@ fun Search(l: Library) {
                 if(l.pending==0)Link("搜索"){l.search()}else Link("停止"){l.searchJob?.cancel();l.pending=0}
             }
             Row(verticalAlignment=Alignment.CenterVertically){
-                Link("图源 · 已选 ${l.providers.count{it.active}}"){l.go(Screen.Sources)}
+                Link("图源 · 已选 ${l.providers.count{it.active && it.searchUsable && it.readUsable}}"){l.go(Screen.Sources)}
                 Spacer(Modifier.weight(1f))
                 if(l.reports.isNotEmpty())Link("搜索情况"){l.sheet="reports"}
             }
@@ -869,22 +839,20 @@ fun Search(l: Library) {
                 Small("还有 ${l.pending} 个图源正在搜索")
             }
             val initial=l.searchPage==0
-            val grouped=(if(initial)emptyList() else l.results.filter(::realBook)).groupBy{ book ->
-                val title=sourceIdentity(book.title); val author=sourceIdentity(book.author)
-                if(title.isNotBlank() && author.isNotBlank()) listOf(title,author) else listOf(book.id)
-            }.values.toList()
+            val grouped=searchGroups(if(initial)emptyList() else l.results.filter{realBook(it)&&l.nativeResultAvailable(it)})
             Heading(if(initial)"开始搜索" else "结果 · ${grouped.size} 部")
-            if(initial)Hint("输入漫画名，搜索已启用的图源或你自己的收藏。")
+            if(initial)Hint("输入漫画名，搜索支持原生阅读的已启用图源或自己的收藏。")
+            else if(grouped.isEmpty()&&l.pending==0)Hint("没有找到可在雾漫中阅读的漫画，可以换个关键词或管理图源。")
             LazyVerticalGrid(gridCols,
                 contentPadding=PaddingValues(bottom=30.dp),horizontalArrangement=Arrangement.spacedBy(12.dp),
                 verticalArrangement=Arrangement.spacedBy(16.dp)){
-                items(grouped,key={it.first().id}){ books->
+                items(grouped,key={searchGroupKey(it.first())}){ books->
                     Column{
                         BookTile(l,books.first(),onOpen=if(books.size>1)({group=books}) else null)
                         if(books.size>1)Link("${books.size} 个匹配图源"){group=books}
                     }
                 }
-                if(!initial && l.pending==0&&l.providers.any{it.active})item(span={GridItemSpan(maxLineSpan)}){Link("加载更多"){l.search(true)}}
+                if(!initial && l.pending==0&&l.providers.any{it.active && it.searchUsable && it.readUsable})item(span={GridItemSpan(maxLineSpan)}){Link("加载更多"){l.search(true)}}
             }
         }
     }
@@ -895,7 +863,7 @@ fun Search(l: Library) {
                 Row(Modifier.fillMaxWidth().clip(rounded).background(card).clickable{group=emptyList();l.open(book)}.padding(9.dp),
                     horizontalArrangement=Arrangement.spacedBy(10.dp),verticalAlignment=Alignment.CenterVertically){
                     Cover(l,book,Modifier.size(45.dp,60.dp).clip(RoundedCornerShape(9.dp)))
-                    Column(Modifier.weight(1f)){Line(book.title,true);Small(listOf(book.source,book.author).filter{it.isNotBlank()}.joinToString(" · "))}
+                    Column(Modifier.weight(1f)){Text(book.title,fontWeight=FontWeight.SemiBold,maxLines=3,overflow=TextOverflow.Ellipsis);Text(listOf(book.source,book.author).filter{it.isNotBlank()}.joinToString(" · "),color=mute,fontSize=12.sp,maxLines=2,overflow=TextOverflow.Ellipsis)}
                     Icon(Icons.Rounded.ChevronRight,null,tint=mute)
                 }
             }
@@ -1183,3 +1151,4 @@ fun Root(l: Library) {
     }
     Dialogs(l)
 }
+

@@ -156,6 +156,32 @@ class ImportDeviceTest {
     }
 
     @Test
+    fun readingKeepsRealStatusBarWhileHidingNavigation() {
+        ActivityScenario.launch(Main::class.java).use { activity ->
+            await(activity) { it.ready }
+            activity.onActivity { host ->
+                host.lib.immersive = true
+                host.lib.screen = Screen.Reader
+                host.bars(force = true)
+            }
+            await(activity) { lib ->
+                val insets = lib.host.window.decorView.rootWindowInsets
+                insets != null && insets.isVisible(android.view.WindowInsets.Type.statusBars()) &&
+                    !insets.isVisible(android.view.WindowInsets.Type.navigationBars())
+            }
+            activity.onActivity {
+                it.lib.screen = Screen.Home
+                it.bars(force = true)
+            }
+            await(activity) { lib ->
+                val insets = lib.host.window.decorView.rootWindowInsets
+                insets != null && insets.isVisible(android.view.WindowInsets.Type.statusBars()) &&
+                    insets.isVisible(android.view.WindowInsets.Type.navigationBars())
+            }
+        }
+    }
+
+    @Test
     fun historyResumeReturnsDirectlyToHistoryAndHome() {
         val book = stories.first().copy(id = "history-device-regression-" + System.currentTimeMillis(), title = "本地历史回归", local = true)
         ActivityScenario.launch(Main::class.java).use { activity ->

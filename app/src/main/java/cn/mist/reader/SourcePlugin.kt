@@ -1,6 +1,7 @@
 package cn.mist.reader
 
 import com.google.gson.JsonObject
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /** Declarative, versioned plugin format. This is not an executable app or JavaScript bundle. */
 internal enum class SourceCapability(val wireName: String) {
@@ -108,8 +109,42 @@ internal data class MistPluginManifest(
             if (!metadataPresent(p)) return p
             val manifest = parseMetadata(p)
             require(p.name.isNotBlank() && publicSourceWebsite(p) != null) { "插件须提供名称和不含凭据的公网网站" }
-            return p.copy(rules = p.rules + (CAPABILITIES to SourceCapability.entries
-                .filter { it in manifest.capabilities }.joinToString(",") { it.wireName }))
+            return upgradeKnownPublicIndexDemo(p.copy(rules = p.rules + (CAPABILITIES to SourceCapability.entries
+                .filter { it in manifest.capabilities }.joinToString(",") { it.wireName })))
+        }
+
+        // Compatibility fix for the exact previously distributed 0.1.0 sample only.
+        // There is no source bundled here: even its endpoint is copied from the user's existing rules.
+        private const val OLD_DEMO_FINGERPRINT = "26531c80643a6f098c232fc83bba6dab294c824cbd8a746a21dc35de7f15140c"
+        private const val DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+
+        fun upgradeKnownPublicIndexDemo(p: Provider): Provider =
+            if(ofProvider(p)?.id=="cn.mistreader.demo.kuaikan.publicfirst")
+                upgradeExactPublicIndexDemo(p,OLD_DEMO_FINGERPRINT)
+            else p
+
+        /** Fingerprint match is mandatory; any user edits leave all rules untouched.
+         * Test seam supplies a fingerprint for a fictional local fixture. */
+        internal fun upgradeExactPublicIndexDemo(p:Provider,expectedFingerprint:String):Provider {
+            val manifest=ofProvider(p) ?: return p
+            if(manifest.version!="0.1.0" ||
+                manifest.capabilities!=setOf(SourceCapability.DISCOVER,SourceCapability.CATALOG,SourceCapability.PAGES) ||
+                stableRulesFingerprint(p.rules)!=expectedFingerprint)return p
+            val feed=discoveryFeeds(p.copy(active=true)).singleOrNull() ?: return p
+            // The original sample had one fixed, same-origin public page, not a search API.
+            val origin=p.host.toHttpUrlOrNull() ?: return p
+            val address=feed.address.toHttpUrlOrNull() ?: return p
+            if(origin.scheme!=address.scheme || origin.host!=address.host || origin.port!=address.port)return p
+            val next=p.copy(rules=p.rules+mapOf(
+                VERSION to "0.2.0", CAPABILITIES to "search,discover,catalog,pages",
+                "httpUserAgent" to DESKTOP_UA,
+                "sourceRemark" to "非官方公开首话验证；搜索仅筛选已有公开样本，不是全站搜索；不支持登录、会员或付费内容。",
+                "ruleSearchUrl" to feed.address, "ruleSearchQueryMode" to "publicIndex",
+                "ruleSearchList" to feed.list, "ruleSearchName" to feed.titleRule,
+                "ruleSearchNoteUrl" to feed.detail, "ruleSearchCoverUrl" to feed.cover,
+                "ruleSearchAuthor" to feed.author,
+            ))
+            return if(next.id==p.id && next.searchUsable && next.discoveryUsable && next.readUsable)next else p
         }
     }
 }

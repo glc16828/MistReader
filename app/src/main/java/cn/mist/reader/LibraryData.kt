@@ -51,7 +51,16 @@ internal fun <T> rotateShelfBatch(books: List<T>, cursor: Int, max: Int): List<T
 
 fun chapterKey(chapter: Chapter) = chapter.url.ifBlank { chapter.name }
 
-data class SourceHealth(val status: String, val detail: String = "", val ms: Long = 0)
+data class SourceHealth(
+    val status: String, val detail: String = "", val ms: Long = 0,
+    val fingerprint:String = "", val checkedAt:Long = 0,
+) {
+    val tone:SourceHealthTone get()=when(status) {
+        "正常" -> SourceHealthTone.Green
+        "失败","原生待适配" -> SourceHealthTone.Red
+        else -> SourceHealthTone.Yellow
+    }
+}
 
 /** New, compatible user-imported sources are enabled; preserve existing user choices. */
 fun mergeImportedSources(old:List<Provider>,incoming:List<Provider>):List<Provider> {
@@ -137,7 +146,7 @@ fun validatedProviderRecords(root: JsonArray): List<Provider> = root.map { node 
         require(v.isJsonPrimitive && v.asJsonPrimitive.isString) { "图源规则格式有误" }
         k to v.asString
     }
-    val plain=Provider(rules)
+    val plain=MistPluginManifest.upgradeKnownPublicIndexDemo(Provider(rules))
     val stored=item.get("stableId")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString
     val p=plain.copy(stableId=stored?.takeIf { plain.validStableSourceId(it) && it!=plain.remoteIdentity })
     require(p.name.isNotBlank()) { "发现空名称图源" }

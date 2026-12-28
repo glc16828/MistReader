@@ -104,6 +104,11 @@ data class Provider(val rules: Map<String, String>, val active: Boolean = false,
                     require(absolute(host,url).isNotEmpty()) { "搜索地址无效或不安全" }
                     require(!hasStaticCredential(url)) { "搜索模板含静态凭据" }
                     searchRequest(this,"test",1)
+                    require(this["ruleSearchQueryMode"] in setOf("", "publicIndex")) { "搜索模式不受支持" }
+                    if(this["ruleSearchQueryMode"]=="publicIndex") {
+                        require(this["ruleSearchMethod"].trim().uppercase() in setOf("","GET")) { "公开列表筛选只支持 GET" }
+                        require(query("a",1)==query("b",1) && query("a",1)==query("a",2)) { "公开列表筛选需要固定地址" }
+                    }
                 } else validateSelection(spec.expression)
             }catch(e:Exception) { return "$key：${e.message ?: "不支持的规则"}" }
         }
@@ -1338,7 +1343,14 @@ object Network {
     private fun execute(request:Request):Response {
         val call=client.newCall(request)
         registration.get()?.invoke(call)
-        return call.execute()
+        return try {
+            call.execute().also { response ->
+                SourceNetworkTrace.http(response.code, response.body?.contentType()?.toString(), response.request.url!=request.url)
+            }
+        } catch(e:IOException) {
+            SourceNetworkTrace.failure(e)
+            throw e
+        }
     }
 
     val client = OkHttpClient.Builder()
@@ -1422,6 +1434,16 @@ object Network {
             readLimit(requireNotNull(it.body).byteStream(), limit)
         }
 
+    /** Bounded GET of actual reader bytes for a decoder-based health check.
+     * A challenge/limit is an inconclusive result, not a broken selector. */
+    fun imageBytesForProbe(path:String, limit:Int=12_000_000):ByteArray =
+        execute(imageRequest(path)).use {
+            require(it.isSuccessful) { "HTTP ${it.code}" }
+            val bytes=readLimit(requireNotNull(it.body).byteStream(),limit)
+            checkImageProbe(bytes.copyOf(minOf(bytes.size,8192)),it.header("Content-Type").orEmpty())
+            bytes
+        }
+
     fun testImage(path: String) {
         // Use the actual viewer's GET, not HEAD or a Range request that some public
         // CDNs reject. Only read a small prefix, then close; execute registers cancellation.
@@ -1454,7 +1476,10 @@ object Network {
             val cs=spec.charset?.let{charset(it)} ?: it.body?.contentType()?.charset()
                 ?: if(it.header("Content-Type").orEmpty().contains("gb",true))charset("GB18030")
                 else spec.queryCharset?.let{charset(it)} ?: Charsets.UTF_8
-            Rules.root(readLimit(it.body!!.byteStream(),12000000).toString(cs).removePrefix("\uFEFF")) to it.request.url.toString()
+            val bytes=readLimit(it.body!!.byteStream(),12000000)
+            val node=Rules.root(bytes.toString(cs).removePrefix("\uFEFF"))
+            SourceNetworkTrace.body(bytes.size, node is JsonElement)
+            node to it.request.url.toString()
         }
     }
 
@@ -1468,8 +1493,15 @@ object Network {
 
     fun search(s:Provider,q:String,page:Int):List<Book> {
         require(s.searchUsable){s.searchUnsupportedReason?:"原生搜索规则不支持"}
+        if(s["ruleSearchQueryMode"]=="publicIndex" && page>1)return emptyList()
         val (root,base)=fetch(s.query(q,page),s.host,s,s["ruleSearchUrl"],search=q to page)
-        return Rules.values(root,s["ruleSearchList"],true).take(80).mapNotNull{n->
+        return searchBooks(s,root,base,q)
+    }
+
+    /** The publicIndex mode filters only the fixed, publicly rendered index; no search endpoint is invented. */
+    internal fun searchBooks(s:Provider,root:Any,base:String,q:String):List<Book> {
+        val selected=Rules.values(root,s["ruleSearchList"],true)
+        val parsed=selected.take(80).mapNotNull{n->
             val vars=Rules.variables(n,listOf(s["ruleSearchName"],s["ruleSearchNoteUrl"],s["ruleSearchCoverUrl"],s["ruleSearchAuthor"]))
                 .let { m -> if("comic_id" in m)m else m+("comic_id" to Rules.value(n,"$.comic_id")) }
             val title=Rules.value(n,s["ruleSearchName"],vars)
@@ -1483,12 +1515,20 @@ object Network {
                 variables=vars,
             )
         }
+        val result=if(s["ruleSearchQueryMode"]=="publicIndex") {
+            val query=normalizeIndexText(q)
+            parsed.filter { query.isNotEmpty() && (normalizeIndexText(it.title).contains(query) ||
+                normalizeIndexText(it.author).contains(query)) }.distinctBy { it.url }
+        } else parsed
+        SourceNetworkTrace.selection(selected.size,parsed.size,result.size)
+        return result
     }
 
     /** Used by both network discovery and local fixture tests; preserve source order. */
     internal fun discoveryBooks(s:Provider,feed:DiscoveryFeedRule,node:Any,base:String):List<Book> {
         val seen=mutableSetOf<String>()
-        return Rules.values(node,feed.list,true).asSequence().mapNotNull { n->
+        val selected=Rules.values(node,feed.list,true)
+        return selected.asSequence().mapNotNull { n->
             val vars=Rules.variables(n,listOf(feed.titleRule,feed.detail,feed.cover,feed.author))
                 .let { m->if("comic_id" in m)m else m+("comic_id" to Rules.value(n,"$.comic_id")) }
             val title=Rules.value(n,feed.titleRule,vars).take(200)
@@ -1500,7 +1540,7 @@ object Network {
                 comicId=vars["comic_id"].orEmpty(),
                 requestHeaders=sourceHeaders(s,feed.detail,base),variables=vars,
             )
-        }.take(24).toList()
+        }.take(24).toList().also { SourceNetworkTrace.selection(selected.size,it.size,it.size) }
     }
 
     internal fun discover(s:Provider,feed:DiscoveryFeedRule):List<Book> {
@@ -1517,12 +1557,13 @@ object Network {
         val (node,address)=if(other.isNotEmpty())fetch(other,b.url,s,s["ruleChapterUrl"])else root to base
         val chapters=boundedRulePages(node to address,s["ruleChapterNextUrl"],12,vars,
             { next,ref -> fetch(next,ref,s,s["ruleChapterNextUrl"],paging=true) }) { pageNode,pageAddress ->
-            Rules.values(pageNode,s["ruleChapterList"],true,vars).mapIndexedNotNull{i,n->
+            val selected=Rules.values(pageNode,s["ruleChapterList"],true,vars)
+            selected.mapIndexedNotNull{i,n->
             val cv=Rules.variables(n,listOf(s["ruleChapterName"],s.contentUrlRule),vars)
             val name=Rules.value(n,s["ruleChapterName"],cv).ifBlank{"第 ${i+1} 话"}
             val url=absolute(pageAddress,Rules.value(n,s.contentUrlRule,cv,pageAddress))
             if(url.isEmpty())null else Chapter(name,url,sourceHeaders(s,s.contentUrlRule,pageAddress),cv)
-        }}.let{if(s["ruleChapterNextUrl"].isBlank())it else it.distinctBy{chapter->chapter.url to chapter.name}}
+        }.also{SourceNetworkTrace.selection(selected.size,it.size,it.size)}}.let{if(s["ruleChapterNextUrl"].isBlank())it else it.distinctBy{chapter->chapter.url to chapter.name}}
         require(chapters.isNotEmpty()) { "未解析到章节，请检查图源" }
         return b.copy(intro=Rules.value(root,s["ruleIntroduce"],vars).take(350),variables=vars) to chapters
     }
@@ -1535,9 +1576,9 @@ object Network {
             { next,ref -> fetch(next,ref,s,s["ruleContentNextUrl"],paging=true) }) { pageNode,pageAddress ->
             val vars=Rules.variables(pageNode,listOf(s["ruleBookContent"]),inherited)
             val headers=sourceHeaders(s,s["ruleBookContent"],pageAddress)
-            Rules.values(pageNode,s["ruleBookContent"],false,vars)
-            .map{picture(pageAddress,it.toString(),headers)}
-            .filter{it.isNotBlank()}
+            val selected=Rules.values(pageNode,s["ruleBookContent"],false,vars)
+            selected.map{picture(pageAddress,it.toString(),headers)}
+            .filter{it.isNotBlank()}.also{SourceNetworkTrace.selection(selected.size,it.size,it.size)}
         }.let{if(s["ruleContentNextUrl"].isBlank())it else it.distinct()}
             .also{require(it.isNotEmpty()){"没有可读图片"}}
     }

@@ -432,14 +432,15 @@ fun Dock(l: Library, mod: Modifier, compaction: Float = 0f) {
                     if(p>.48f&&middleWidth>=64.dp){
                         Row(Modifier.fillMaxSize().graphicsLayer{alpha=((p-.48f)/.42f).coerceIn(0f,1f)}
                             .clip(CircleShape).clickable{
-                                if(spot==null)l.go(Screen.History)
+                                if(spot==null)l.go(Screen.Shelf)
                                 else l.open(spot.book,true)
                             }.padding(horizontal=10.dp),
                             horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically){
                             if(spot==null){
-                                Icon(Icons.Rounded.History,null,tint=mute,modifier=Modifier.size(22.dp))
-                                Text("阅读历史",fontSize=13.sp,fontWeight=FontWeight.Medium,color=mute,maxLines=1,
-                                    overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                                Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center){
+                                    Text("等你开读",fontSize=14.sp,fontWeight=FontWeight.Medium,color=mute,maxLines=1,
+                                        overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                                }
                             }else{
                                 Cover(l,spot.book,Modifier.size(29.dp,39.dp).clip(RoundedCornerShape(7.dp)))
                                 Column(Modifier.weight(1f)){
