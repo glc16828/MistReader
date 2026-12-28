@@ -115,24 +115,52 @@ data class Provider(val rules: Map<String, String>, val active: Boolean = false,
         return null
     }
 
-    /** Separate format capabilities from live DNS/TLS/HTTP results. Search-only rules may
-     * parse, but the full in-app reader remains disabled until required reading rules pass. */
-    val searchUnsupportedReason:String? get()=try { identityIssue() ?: if(!MistPluginManifest.permits(this,SourceCapability.SEARCH)) "此插件未提供搜索能力" else ruleIssue(searchKeys) }
-        catch(_:Exception) { "规则格式无效" }
-    val readUnsupportedReason:String? get()=try {
-        identityIssue() ?: if(!MistPluginManifest.permits(this,SourceCapability.CATALOG) || !MistPluginManifest.permits(this,SourceCapability.PAGES)) "此插件未提供完整原生阅读能力" else if(this["ruleBookContentDecoder"].trim() !in missingRuleMarkers)
-            "图片需要专用解码器" else ruleIssue(readKeys+listOf("ruleChapterNextUrl","ruleContentNextUrl").filter{this[it].isNotBlank()})
-    }catch(_:Exception){"规则格式无效"}
+    /** Static rule checks are pure for the immutable provider rules. Cache the result on
+     * this record, not on a name/host or global mutable list; copy(rules=...) starts fresh.
+     * Transient fields never enter exported/backup JSON. This avoids reparsing hundreds
+     * of identical selectors each time import preview counts capabilities. */
+    private data class CapabilityCheck(val issue:String?)
+    @Transient @Volatile private var searchCheck:CapabilityCheck?=null
+    @Transient @Volatile private var readCheck:CapabilityCheck?=null
+    @Transient @Volatile private var catalogCheck:CapabilityCheck?=null
+    @Transient @Volatile private var discoverCheck:Boolean?=null
+
+    val searchUnsupportedReason:String? get() {
+        searchCheck?.let { return it.issue }
+        val issue=try { identityIssue() ?: if(!MistPluginManifest.permits(this,SourceCapability.SEARCH)) "此插件未提供搜索能力" else ruleIssue(searchKeys) }
+            catch(_:Exception) { "规则格式无效" }
+        searchCheck=CapabilityCheck(issue)
+        return issue
+    }
+    val readUnsupportedReason:String? get() {
+        readCheck?.let { return it.issue }
+        val issue=try {
+            identityIssue() ?: if(!MistPluginManifest.permits(this,SourceCapability.CATALOG) || !MistPluginManifest.permits(this,SourceCapability.PAGES)) "此插件未提供完整原生阅读能力" else if(this["ruleBookContentDecoder"].trim() !in missingRuleMarkers)
+                "图片需要专用解码器" else ruleIssue(readKeys+listOf("ruleChapterNextUrl","ruleContentNextUrl").filter{this[it].isNotBlank()})
+        }catch(_:Exception){"规则格式无效"}
+        readCheck=CapabilityCheck(issue)
+        return issue
+    }
     val searchUsable:Boolean get()=searchUnsupportedReason==null
-    val catalogUnsupportedReason:String? get()=try {
-        identityIssue() ?: if(!MistPluginManifest.permits(this,SourceCapability.CATALOG)) "此插件未提供目录能力" else ruleIssue(listOf("ruleChapterList","ruleContentUrl")+listOf("ruleChapterNextUrl").filter{this[it].isNotBlank()})
-    }catch(_:Exception){"目录规则格式无效"}
+    val catalogUnsupportedReason:String? get() {
+        catalogCheck?.let { return it.issue }
+        val issue=try {
+            identityIssue() ?: if(!MistPluginManifest.permits(this,SourceCapability.CATALOG)) "此插件未提供目录能力" else ruleIssue(listOf("ruleChapterList","ruleContentUrl")+listOf("ruleChapterNextUrl").filter{this[it].isNotBlank()})
+        }catch(_:Exception){"目录规则格式无效"}
+        catalogCheck=CapabilityCheck(issue)
+        return issue
+    }
     val catalogUsable:Boolean get()=catalogUnsupportedReason==null
     val readUsable:Boolean get()=readUnsupportedReason==null
-    val discoveryUsable:Boolean get()=runCatching {
-        identityIssue()==null && MistPluginManifest.permits(this,SourceCapability.DISCOVER) &&
-            discoveryFeeds(if(active)this else copy(active=true)).isNotEmpty()
-    }.getOrDefault(false)
+    val discoveryUsable:Boolean get() {
+        discoverCheck?.let { return it }
+        val enabled=runCatching {
+            identityIssue()==null && MistPluginManifest.permits(this,SourceCapability.DISCOVER) &&
+                discoveryFeeds(if(active)this else copy(active=true)).isNotEmpty()
+        }.getOrDefault(false)
+        discoverCheck=enabled
+        return enabled
+    }
     /** Independent entry capabilities: a source can be useful without native pages. */
     val canEnable:Boolean get()=searchUsable || discoveryUsable
     val enableUnsupportedReason:String? get()=if(canEnable)null else searchUnsupportedReason ?: "未提供可用搜索或推荐规则"

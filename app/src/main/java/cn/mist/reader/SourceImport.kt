@@ -24,6 +24,7 @@ data class SourceImportBatch(
 /** Default new imports are native-read only. A separate explicit UI opt-in
  * retains metadata-capable sources; existing records are not implicitly removed. */
 internal fun SourceImportBatch.nativeOnly(allowedMetadataIds:Set<String> = emptySet()):SourceImportBatch {
+    if(catalogOnly==0 && searchOnly==0)return this
     val removed=accepted.filter { !it.usable && it.remoteIdentity !in allowedMetadataIds }
     if(removed.isEmpty())return this
     val skipIds=removed.map { it.id }.toSet()
@@ -232,7 +233,10 @@ internal fun importSourceBatch(text: String): SourceImportBatch {
         }
     }
     val retained=accepted.values.toList()
-    val catalog=retained.count { !it.usable && !it.searchUsable }
-    val search=retained.count { !it.usable && it.searchUsable }
+    var catalog=0
+    var search=0
+    for(p in retained)if(!p.usable) {
+        if(p.searchUsable)search++ else catalog++
+    }
     return SourceImportBatch(retained, issues,duplicates,catalog,search,itemIndices)
 }
