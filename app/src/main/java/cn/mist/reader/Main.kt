@@ -39,6 +39,11 @@ class Appearance(context:Context) {
         private set
     var compactDock by mutableStateOf(prefs.getBoolean("appearance_compact",true))
         private set
+    // The original compact preference is retained so existing installations
+    // keep their chosen scroll behavior. Independent search style is new.
+    var mergedSearch by mutableStateOf(prefs.getBoolean("appearance_search_merged",false))
+        private set
+    fun selectMergedSearch(v:Boolean){mergedSearch=v;prefs.edit().putBoolean("appearance_search_merged",v).apply()}
     fun selectTheme(v:Int) { theme=v.coerceIn(0,2);prefs.edit().putInt("appearance_theme",theme).apply() }
     fun selectQuality(v:Int) {quality=v.coerceIn(0,2);prefs.edit().putInt("appearance_quality",quality).apply()}
     fun selectPalette(v:Int) {palette=v.coerceIn(0,7);prefs.edit().putInt("appearance_palette",palette).apply()}
@@ -48,6 +53,7 @@ class Appearance(context:Context) {
         quality=prefs.getInt("appearance_quality",0).coerceIn(0,2)
         palette=prefs.getInt("appearance_palette",0).coerceIn(0,7)
         compactDock=prefs.getBoolean("appearance_compact",true)
+        mergedSearch=prefs.getBoolean("appearance_search_merged",false)
     }
     fun primary(dark:Boolean):Color = when(palette){
         1 -> if(dark) Color(0xff9fc5ff) else Color(0xff3a63b7)
@@ -69,6 +75,9 @@ class Main : ComponentActivity() {
     lateinit var images: ImageLoader
     private var displayDark=false
     private var readerBarsLight: Boolean? = null
+    private var lastBarVisibility: Boolean? = null
+    private var lastBarLight: Boolean? = null
+    private var lastKeepAwake: Boolean? = null
     private val capturedVolumeKeys = mutableSetOf<Int>()
 
     // Local crash receipt deliberately excludes messages, URLs, provider data and
@@ -187,29 +196,50 @@ class Main : ComponentActivity() {
         if (::lib.isInitialized && lib.screen == Screen.Reader) bars()
     }
 
-    fun bars() {
+    /**
+     * Update system chrome only when its desired state actually changes.
+     * Rewriting the Window attributes on every route/reader brightness event
+     * forces a relayout and can expose an intermediate decor background.
+     */
+    fun bars(force:Boolean=false) {
+        if (!::lib.isInitialized) return
         val read = lib.screen == Screen.Reader
         val controller = WindowCompat.getInsetsController(window, window.decorView)
-        val lightIconsBackground = if (read) readerBarsLight ?: !displayDark else !displayDark
         if (!read) readerBarsLight = null
-        controller.isAppearanceLightStatusBars = lightIconsBackground
-        controller.isAppearanceLightNavigationBars = lightIconsBackground
-        controller.systemBarsBehavior =
-            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        if (read && lib.immersive) controller.hide(WindowInsetsCompat.Type.systemBars())
-        else controller.show(WindowInsetsCompat.Type.systemBars())
-        if (Build.VERSION.SDK_INT >= 28)
-            window.attributes =
-                window.attributes.apply {
-                    layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= 30) 3 else 1
-                }
-        if (read && lib.awake) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // Reader sets its contrast directly from the painted page; the
+        // initial value uses its configured background, not the previous tab.
+        val lightIconsBackground = if (read) readerBarsLight ?: (readerState(lib).profile.background == 1) else !displayDark
+        if (force || lastBarLight != lightIconsBackground) {
+            controller.isAppearanceLightStatusBars = lightIconsBackground
+            controller.isAppearanceLightNavigationBars = lightIconsBackground
+            lastBarLight = lightIconsBackground
+        }
+        val hide = read && lib.immersive
+        if (force || lastBarVisibility != hide) {
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            if (hide) controller.hide(WindowInsetsCompat.Type.systemBars())
+            else controller.show(WindowInsetsCompat.Type.systemBars())
+            lastBarVisibility = hide
+        }
+        if (Build.VERSION.SDK_INT >= 28) {
+            val attrs = window.attributes
+            val cutout = if (Build.VERSION.SDK_INT >= 30) 3 else 1
+            if (attrs.layoutInDisplayCutoutMode != cutout) {
+                attrs.layoutInDisplayCutoutMode = cutout
+                window.attributes = attrs
+            }
+        }
+        val keep = read && lib.awake
+        if (force || lastKeepAwake != keep) {
+            if (keep) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            lastKeepAwake = keep
+        }
     }
 
     override fun onWindowFocusChanged(focused: Boolean) {
         super.onWindowFocusChanged(focused)
-        if (focused && ::lib.isInitialized) bars()
+        if (focused && ::lib.isInitialized) bars(force=true)
     }
 
     override fun onStop() {
@@ -250,7 +280,9 @@ private class MistCrashHandler(val file:File,val previous:Thread.UncaughtExcepti
 @Composable
 fun SystemDisplay(l: Library) {
     val reader = l.screen == Screen.Reader
-    LaunchedEffect(reader, l.immersive, l.dark, l.awake, l.sheet) { l.host.bars() }
+    // Commit chrome with the same Composition transaction as the visible
+    // screen, rather than launching a delayed show/hide on a later frame.
+    SideEffect { l.host.bars() }
     val window = l.host.window
     var resumed by remember(l.host) {
         mutableStateOf(l.host.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))

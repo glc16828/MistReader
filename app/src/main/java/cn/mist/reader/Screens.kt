@@ -14,10 +14,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.boundsInRoot
-import androidx.compose.ui.platform.LocalLayoutDirection
-import androidx.activity.BackEventCompat
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.input.nestedscroll.*
-import androidx.compose.ui.unit.Velocity
 import android.content.ComponentName
 import android.content.Intent
 import android.net.Uri
@@ -47,7 +45,8 @@ import coil.compose.*
 import coil.request.ImageRequest
 import java.io.File
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.MutableSharedFlow
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
@@ -208,8 +207,12 @@ fun request(l: Library, path: String, allowRollingCache:Boolean=true): ImageRequ
 fun Cover(l: Library, b: Book, mod: Modifier, morphKey:String?=null) {
     val path =
         if (b.sid.isEmpty() || l.providers.any { it.id == b.sid && it.active }) b.cover else ""
+    val custom = customCoverFile(l,b.id)
     AsyncImage(
-        remember(path) { request(l, path) },
+        remember(path,custom) {
+            if(custom!=null) ImageRequest.Builder(l.host).data(custom).allowHardware(false).error(R.drawable.mist).build()
+            else request(l, path)
+        },
         b.title,
         imageLoader = l.host.images,
         modifier = sharedCoverModifier(morphKey).then(mod).background(MaterialTheme.colorScheme.surfaceVariant),
@@ -295,7 +298,6 @@ fun Header(l: Library, title: String) {
         )
         if (page == Screen.Home) {
             Bubble(Icons.Rounded.History, "阅读历史") { l.go(Screen.History) }
-            Bubble(Icons.Rounded.Layers, "图源") { l.go(Screen.Sources) }
         }
         if (page == Screen.Shelf) {
             Bubble(Icons.Rounded.Download, "离线下载") { l.go(Screen.Downloads) }
@@ -308,62 +310,100 @@ fun Header(l: Library, title: String) {
     }
 }
 
-/** Publish only complete nonempty provider results. Network diagnostics are
- * reserved for source management, never exposed as titles in the storefront. */
+/** Home is a stable, vertically scrolling collection of real works, not a rail per source. */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun Home(l: Library) {
-    val sections=remember(l.discoverySections){
-        l.discoverySections.filter{
-            !it.loading&&it.error.isNullOrBlank()&&it.books.any(::realBook)&&
-                (it.kind==DiscoveryKind.Recommendation||it.searchFallback)
-        }
-    }
+    val feed=remember(l.discoverySections){ aggregateHomeBooks(l.discoverySections) }
     val anyEnabled=l.providers.any{it.active}
-    LazyColumn(
-        Modifier.fillMaxSize(),
-        contentPadding=PaddingValues(bottom=112.dp),
-        verticalArrangement=Arrangement.spacedBy(18.dp),
+    val featured=remember(feed){
+        // A recommendation with artwork is preferred; a real ranked/updated/browse
+        // work may be featured too, under the source-supplied category label.
+        feed.firstOrNull{it.kind==DiscoveryKind.Recommendation&&it.book.cover.isNotBlank()}
+            ?: feed.firstOrNull{it.book.cover.isNotBlank()}
+    }
+    val updated=remember(l.discoverySections){
+        l.discoverySections.maxOfOrNull{it.updatedAt}?.takeIf{it>0}
+            ?.let{java.text.SimpleDateFormat("MM-dd HH:mm",java.util.Locale.ROOT).format(java.util.Date(it))}
+    }
+    val grid=remember(feed,featured){
+        feed.filter{it.key!=featured?.key}.groupBy{homeFeedHeading(it.kind)}
+    }
+    androidx.compose.material3.pulltorefresh.PullToRefreshBox(
+        isRefreshing=l.discoveryLoading&&feed.isNotEmpty(),
+        onRefresh={l.refreshDiscovery()},
+        modifier=Modifier.fillMaxSize(),
     ){
-        item(key="header"){Header(l,"推荐")}
-        when{
-            l.providers.isEmpty()->item(key="no-sources"){
-                EmptyLibraryArt(Icons.Rounded.AutoAwesome,"等你发现好故事",
-                    "导入并启用自己的漫画图源，推荐内容就会出现在这里。",
-                    "导入图源"){l.go(Screen.Sources)}
-            }
-            !anyEnabled->item(key="no-enabled"){
-                EmptyLibraryArt(Icons.Rounded.AutoAwesome,"还没有启用的图源",
-                    "启用支持原生阅读的图源来获取推荐，也可以在发现直接访问已导入的网站。",
-                    "管理图源"){l.go(Screen.Sources)}
-                Row(inset.fillMaxWidth(),horizontalArrangement=Arrangement.Center){
-                    Link("打开发现"){l.go(Screen.Discover)}
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            contentPadding=PaddingValues(bottom=112.dp),
+            verticalArrangement=Arrangement.spacedBy(15.dp),
+        ){
+            item(key="header"){Header(l,"推荐")}
+            when{
+                l.providers.isEmpty()->item(key="no-sources"){
+                    EmptyLibraryArt(Icons.Rounded.AutoAwesome,"等你发现好故事",
+                        "导入并启用自己的漫画图源，推荐内容就会出现在这里。",
+                        "导入图源"){l.go(Screen.Sources)}
                 }
-            }
-            sections.isNotEmpty()->{
-                items(sections,key={it.id}){section->RecommendationRail(l,section)}
-                if(l.discoveryLoading)item(key="more-loading"){
-                    Row(inset.fillMaxWidth().padding(vertical=8.dp),
-                        horizontalArrangement=Arrangement.Center,verticalAlignment=Alignment.CenterVertically){
-                        CircularProgressIndicator(Modifier.size(17.dp),strokeWidth=2.dp)
-                        Spacer(Modifier.width(8.dp));Small("正在获取更多推荐")
+                !anyEnabled->item(key="no-enabled"){
+                    EmptyLibraryArt(Icons.Rounded.AutoAwesome,"还没有启用的图源",
+                        "启用支持原生阅读的图源来获取推荐，也可以直接浏览已导入的网站。",
+                        "管理图源"){l.go(Screen.Sources)}
+                }
+                feed.isNotEmpty()->{
+                    item(key="update-status"){
+                        Row(inset.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                            Column(Modifier.weight(1f)){
+                                Small(if(l.discoveryLoading)"正在后台更新 · 保留上次内容" else
+                                    updated?.let{"上次更新 $it"}?:"已加载")
+                                Small("下拉刷新")
+                            }
+                            IconButton(onClick={l.refreshDiscovery()},enabled=!l.discoveryLoading){
+                                Icon(Icons.Rounded.Refresh,"刷新推荐")
+                            }
+                        }
+                    }
+                    if(featured!=null)item(key="featured-${featured.key}"){
+                        HomeFeature(l,featured)
+                    }
+                    for(title in listOf("精选推荐","站点榜单","最近更新","站点发现")){
+                        val books=grid[title].orEmpty()
+                        if(books.isEmpty())continue
+                        item(key="heading-$title"){Heading(title,inset)}
+                        items(books.chunked(3),key={row->"row-$title-${row.first().key}"}){ row->
+                            Row(inset.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(11.dp)){
+                                for(entry in row){
+                                    Box(Modifier.weight(1f)){HomeFeedCard(l,entry)}
+                                }
+                                repeat(3-row.size){Spacer(Modifier.weight(1f))}
+                            }
+                        }
+                    }
+                    item(key="source-more"){
+                        Box(inset){TileRow("浏览图源","按站点查看分类、榜单和更多漫画",Icons.Rounded.Explore){l.go(Screen.Sources)}}
                     }
                 }
-                item(key="discover-more"){
-                    Box(inset){TileRow("探索更多漫画","浏览你导入的漫画网站",Icons.Rounded.Explore){l.go(Screen.Discover)}}
-                }
-            }
-            l.discoveryLoading->item(key="loading"){RecommendationSkeleton()}
-            else->item(key="no-recommendations"){
-                EmptyLibraryArt(Icons.Rounded.AutoAwesome,"暂时没有可展示的推荐",
-                    "图源暂时无法连接，或未提供有效内容。稍后重试，或者直接打开漫画网站。",
-                    "重新获取"){l.refreshDiscovery()}
-                Row(inset.fillMaxWidth(),horizontalArrangement=Arrangement.Center){
-                    Link("打开发现"){l.go(Screen.Discover)}
-                    Link("搜索漫画"){l.go(Screen.Search)}
+                l.discoveryLoading->item(key="loading"){RecommendationSkeleton()}
+                else->item(key="no-recommendations"){
+                    EmptyLibraryArt(Icons.Rounded.AutoAwesome,"暂时没有可展示的推荐",
+                        "这些图源可能未提供推荐榜单，或暂时无法连接。可以试试搜索，或直接浏览漫画网站。",
+                        "重新获取"){l.refreshDiscovery()}
+                    Row(inset.fillMaxWidth(),horizontalArrangement=Arrangement.Center){
+                        Link("浏览图源"){l.go(Screen.Sources)}
+                        Link("搜索漫画"){l.go(Screen.Search)}
+                    }
                 }
             }
         }
     }
+}
+
+internal fun homeFeedHeading(kind:DiscoveryKind)=when(kind){
+    DiscoveryKind.Recommendation->"精选推荐"
+    DiscoveryKind.Ranking->"站点榜单"
+    DiscoveryKind.Updates->"最近更新"
+    else->"站点发现"
 }
 
 @Composable
@@ -413,45 +453,69 @@ private fun RecommendationSkeleton(){
     }
 }
 
+/** Shared cover actions use the existing in-window glass menu; alternative
+ * sources remain available without repeating the same work across Home. */
 @Composable
-private fun RecommendationRail(l:Library,section:DiscoverySection){
-    val books=remember(section.books){section.books.filter(::realBook).distinctBy{it.id}}
-    // Source name appears once, even when the source repeats it in its feed title.
-    val source=section.providerName.trim()
-    val title=section.title.trim().ifBlank{if(section.searchFallback)"搜索精选" else "漫画推荐"}
-    Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(8.dp)){
-        Column(inset.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(3.dp)){
-            Text(title,fontSize=23.sp,fontWeight=FontWeight.Bold,letterSpacing=(-.45).sp,
-                maxLines=2,overflow=TextOverflow.Ellipsis)
-            if(source.isNotEmpty()&&!title.contains(source,ignoreCase=true))Small(source)
-        }
-        LazyRow(contentPadding=PaddingValues(horizontal=19.dp),horizontalArrangement=Arrangement.spacedBy(12.dp)){
-            items(books,key={it.id}){b->FeaturedCover(l,b,"recommendation/${section.id}")}
-        }
-    }
-}
-
-@Composable
-private fun FeaturedCover(l:Library,b:Book,area:String){
-    val morphKey=coverKey(b,area)
+private fun HomeEntryAction(l:Library,entry:HomeFeedBook,area:String,modifier:Modifier=Modifier,
+                            content:@Composable (String?)->Unit){
+    val book=entry.book
+    val morphKey=coverKey(book,area)
     val route=LocalCoverRoute.current
-    val menu=LocalGlassMenu.current
+    val host=LocalGlassMenu.current
     var anchor by remember{mutableStateOf(Rect.Zero)}
     val interaction=remember{MutableInteractionSource()}
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(if(pressed&&!l.reduce).97f else 1f,
         if(l.reduce)snap()else spring(.97f,510f),label="推荐封面")
-    Box(Modifier.width(231.dp).aspectRatio(.83f).graphicsLayer{scaleX=scale;scaleY=scale}
-        .clip(RoundedCornerShape(23.dp)).onGloballyPositioned{anchor=it.boundsInRoot()}
+    Box(modifier.graphicsLayer{scaleX=scale;scaleY=scale}
+        .clip(RoundedCornerShape(18.dp)).onGloballyPositioned{anchor=it.boundsInRoot()}
         .combinedClickable(interactionSource=interaction,indication=null,
-            onClick={route?.select(morphKey,b);l.open(b)},
-            onLongClick={if(menu!=null&&anchor.width>0f)menu.show(anchor,b.title,bookActions(l,b,morphKey,route))})){
-        Cover(l,b,Modifier.fillMaxSize(),morphKey)
-        Box(Modifier.matchParentSize().background(Brush.verticalGradient(
-            0f to Color.Transparent,.42f to Color.Transparent,1f to Color.Black.copy(.78f))))
-        Column(Modifier.align(Alignment.BottomStart).padding(17.dp)){
-            Text(b.title,color=Color.White,fontSize=21.sp,fontWeight=FontWeight.Bold,maxLines=2,overflow=TextOverflow.Ellipsis)
-            if(b.author.isNotBlank())Text(b.author,color=Color.White.copy(.84f),fontSize=13.sp,maxLines=1)
+            onClick={route?.select(morphKey,book);l.open(book)},
+            onLongClick={
+                if(l.touch)l.host.window.decorView.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                if(host!=null&&anchor.width>0f){
+                    val base=bookActions(l,book,morphKey,route)
+                    val alternatives=entry.alternatives.distinctBy{it.sid}.take(5).map{alt->
+                        GlassMenuAction("其他源 · "+alt.source,Icons.Rounded.Layers){l.open(alt)}
+                    }
+                    host.show(anchor,book.title,base+alternatives)
+                }
+            })){ content(morphKey) }
+}
+
+@Composable
+private fun HomeFeature(l:Library,entry:HomeFeedBook){
+    HomeEntryAction(l,entry,"home-feature",inset.fillMaxWidth()){key->
+        // Editorial wide panel rather than a blown-up remote image; a small
+        // uniform cover slot keeps layout stable even when an image fails.
+        Glass(Modifier.fillMaxWidth(),radius=23.dp,panel=true){
+            Row(Modifier.fillMaxWidth().padding(15.dp),verticalAlignment=Alignment.CenterVertically,
+                horizontalArrangement=Arrangement.spacedBy(16.dp)){
+                Cover(l,entry.book,Modifier.width(99.dp).aspectRatio(.73f).clip(RoundedCornerShape(16.dp)),key)
+                Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(7.dp)){
+                    Text(homeFeedHeading(entry.kind),color=accent,fontSize=13.sp,fontWeight=FontWeight.SemiBold)
+                    Text(entry.book.title,fontSize=22.sp,fontWeight=FontWeight.Bold,
+                        letterSpacing=(-.3).sp,maxLines=3,overflow=TextOverflow.Ellipsis)
+                    if(entry.book.author.isNotBlank())Small(entry.book.author)
+                    Small(if(entry.alternatives.isNotEmpty())"${(entry.alternatives.map{it.sid}+entry.book.sid).distinct().size} 个图源" else entry.book.source)
+                    Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(5.dp)){
+                        Icon(Icons.Rounded.AutoStories,null,tint=accent,modifier=Modifier.size(17.dp))
+                        Text("查看漫画",color=accent,fontSize=13.sp,fontWeight=FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeFeedCard(l:Library,entry:HomeFeedBook){
+    HomeEntryAction(l,entry,"home-grid",Modifier.fillMaxWidth()){key->
+        Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(5.dp)){
+            Cover(l,entry.book,Modifier.fillMaxWidth().aspectRatio(.73f).clip(RoundedCornerShape(16.dp)),key)
+            Text(entry.book.title,fontSize=14.sp,fontWeight=FontWeight.SemiBold,maxLines=2,
+                lineHeight=18.sp,overflow=TextOverflow.Ellipsis)
+            Small(if(entry.alternatives.isNotEmpty())"${(entry.alternatives.map{it.sid}+entry.book.sid).distinct().size} 个图源" else entry.book.source)
         }
     }
 }
@@ -573,56 +637,157 @@ fun Filters(labels: List<String>, index: Int, onChange: (Int) -> Unit) {
 
 val gridCols = GridCells.Adaptive(99.dp)
 
+/** Single-tap browsing, long-press management. All actions affect the current selection only. */
 @Composable
-fun Shelf(l: Library) {
+fun Shelf(l: Library,onSelectionModeChanged:(Boolean)->Unit={}) {
     val books=l.shelf.filter(::realBook)
-    var remove by remember{mutableStateOf<Book?>(null)}
-    BackHandler(!LocalNavigationPreview.current&&remove!=null){remove=null}
-    Column(Modifier.fillMaxSize()){
-        Header(l,"收藏")
-        if(books.isEmpty()){
-            EmptyLibraryArt(Icons.Rounded.FavoriteBorder,"为喜欢的故事留个位置",
-                "收藏后的漫画会整齐地排列在这里。","去发现"){l.go(Screen.Discover)}
-        }else LazyVerticalGrid(
-            columns=GridCells.Adaptive(103.dp),
-            modifier=Modifier.fillMaxSize(),
-            contentPadding=PaddingValues(start=19.dp,end=19.dp,top=7.dp,bottom=116.dp),
-            horizontalArrangement=Arrangement.spacedBy(10.dp),
-            verticalArrangement=Arrangement.spacedBy(12.dp),
-        ){
-            items(books,key={it.id}){b->
-                val route=LocalCoverRoute.current
-                val key=coverKey(b,"collection")
-                val interaction=remember{MutableInteractionSource()}
-                val pressed by interaction.collectIsPressedAsState()
-                val scale by animateFloatAsState(if(pressed&&!l.reduce).965f else 1f,
-                    if(l.reduce)snap()else spring(.97f,500f),label="收藏封面")
-                Box(Modifier.fillMaxWidth().aspectRatio(.70f).graphicsLayer{scaleX=scale;scaleY=scale}
-                    .clip(RoundedCornerShape(13.dp)).combinedClickable(
-                        interactionSource=interaction,indication=null,onLongClickLabel="移出收藏",
-                        onClick={route?.select(key,b);l.open(b)},
-                        onLongClick={
-                            if(l.touch)l.host.window.decorView.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
-                            remove=b
-                        })){
-                    Cover(l,b,Modifier.fillMaxSize(),key)
+    val preview=LocalNavigationPreview.current
+    var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var removing by remember{mutableStateOf(false)}
+    var editingCover by remember{mutableStateOf<Book?>(null)}
+    var pendingCover by remember { mutableStateOf<Book?>(null) }
+    val pickCover=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){uri->
+        val b=pendingCover
+        pendingCover=null
+        if(uri!=null&&b!=null)changeShelfCover(l,b,uri)
+    }
+    val validSelection=selected.intersect(books.map{it.id}.toSet())
+    val selecting=validSelection.isNotEmpty()
+    if(!preview){
+        SideEffect{onSelectionModeChanged(selecting)}
+        DisposableEffect(Unit){onDispose{onSelectionModeChanged(false)}}
+    }
+    BackHandler(!preview&&l.screen==Screen.Shelf&&selecting&&!removing&&editingCover==null){
+        selected=emptySet()
+    }
+    fun touchFeedback(long:Boolean=false){
+        if(l.touch)l.host.window.decorView.performHapticFeedback(
+            if(long)android.view.HapticFeedbackConstants.LONG_PRESS
+            else android.view.HapticFeedbackConstants.CLOCK_TICK)
+    }
+    fun toggle(b:Book,long:Boolean=false){
+        touchFeedback(long)
+        selected=if(b.id in validSelection)validSelection-b.id else validSelection+b.id
+    }
+    Box(Modifier.fillMaxSize()){
+        Column(Modifier.fillMaxSize()){
+            if(selecting){
+                Row(inset.fillMaxWidth().padding(top=13.dp,bottom=9.dp),
+                    horizontalArrangement=Arrangement.spacedBy(10.dp),verticalAlignment=Alignment.CenterVertically){
+                    Bubble(Icons.Rounded.Close,"退出收藏选择"){selected=emptySet()}
+                    Text("已选 ${validSelection.size} 部漫画",fontSize=24.sp,fontWeight=FontWeight.Bold,
+                        modifier=Modifier.weight(1f),maxLines=1,overflow=TextOverflow.Ellipsis)
+                }
+            }else Header(l,"收藏")
+            if(l.updating){
+                Column(inset.fillMaxWidth().padding(bottom=9.dp),verticalArrangement=Arrangement.spacedBy(5.dp)){
+                    Small("检查更新 · ${l.shelfUpdateDone} / ${l.shelfUpdateTotal}")
+                    LinearProgressIndicator(
+                        progress={l.shelfUpdateDone.toFloat()/l.shelfUpdateTotal.coerceAtLeast(1)},
+                        modifier=Modifier.fillMaxWidth().height(3.dp).clip(CircleShape))
+                }
+            }
+            if(books.isEmpty()){
+                EmptyLibraryArt(Icons.Rounded.FavoriteBorder,"为喜欢的故事留个位置",
+                    "收藏后的漫画会整齐地排列在这里。","浏览图源"){l.go(Screen.Sources)}
+            }else LazyVerticalGrid(
+                columns=GridCells.Adaptive(103.dp),
+                modifier=Modifier.fillMaxSize(),
+                contentPadding=PaddingValues(start=19.dp,end=19.dp,top=8.dp,bottom=if(selecting)100.dp else 116.dp),
+                horizontalArrangement=Arrangement.spacedBy(11.dp),
+                verticalArrangement=Arrangement.spacedBy(13.dp),
+            ){
+                items(books,key={it.id}){b->
+                    val route=LocalCoverRoute.current
+                    val key=coverKey(b,"collection")
+                    val interaction=remember{MutableInteractionSource()}
+                    val pressed by interaction.collectIsPressedAsState()
+                    val scale by animateFloatAsState(if(pressed&&!l.reduce).965f else 1f,
+                        if(l.reduce)snap()else spring(.97f,500f),label="收藏封面")
+                    val checked=b.id in validSelection
+                    val unread=l.bookMeta[b.id]?.unreadUpdateCount()?:0
+                    Box(Modifier.fillMaxWidth().aspectRatio(.72f).graphicsLayer{scaleX=scale;scaleY=scale}
+                        .clip(RoundedCornerShape(15.dp)).border(
+                            if(checked)2.dp else 1.dp,
+                            if(checked)accent else mute.copy(.09f),RoundedCornerShape(15.dp))
+                        .combinedClickable(interactionSource=interaction,indication=null,onLongClickLabel="选择收藏",
+                            onClick={
+                                if(selecting)toggle(b)
+                                else{route?.select(key,b);l.open(b,resume=l.history.any{it.book.id==b.id})}
+                            },onLongClick={toggle(b,true)})){
+                        Cover(l,b,Modifier.fillMaxSize(),key)
+                        if(selecting){
+                            if(checked)Box(Modifier.matchParentSize().background(accent.copy(.18f)))
+                            Box(Modifier.align(Alignment.TopEnd).padding(7.dp).size(28.dp).clip(CircleShape)
+                                .background(if(checked)accent else Color.Black.copy(.37f))
+                                .border(if(checked)0.dp else 1.dp,Color.White.copy(.9f),CircleShape),
+                                contentAlignment=Alignment.Center){
+                                if(checked)Icon(Icons.Rounded.Check,"已选择",tint=MaterialTheme.colorScheme.onPrimary,modifier=Modifier.size(19.dp))
+                                else Box(Modifier.semantics{contentDescription="未选择"})
+                            }
+                        }else if(unread>0){
+                            Text(if(unread>99)"99+" else unread.toString(),color=MaterialTheme.colorScheme.onPrimary,
+                                fontSize=11.sp,fontWeight=FontWeight.Bold,modifier=Modifier.align(Alignment.TopEnd)
+                                    .padding(6.dp).clip(CircleShape).background(accent).padding(horizontal=7.dp,vertical=4.dp)
+                                    .semantics{contentDescription="$unread 话新章节待阅读"})
+                        }
+                    }
+                }
+            }
+        }
+        if(selecting&&!preview)Glass(Modifier.align(Alignment.BottomCenter).padding(horizontal=18.dp,vertical=9.dp)
+            .fillMaxWidth(),radius=30.dp,lifted=true){
+            Row(Modifier.fillMaxWidth().padding(horizontal=7.dp,vertical=7.dp),
+                verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(3.dp)){
+                val all=validSelection.size==books.size
+                ShelfAction(Icons.Rounded.SelectAll,if(all)"取消全选" else "全选",Modifier.weight(1f)){
+                    touchFeedback();selected=if(all)emptySet() else books.map{it.id}.toSet()
+                }
+                ShelfAction(Icons.Rounded.Refresh,"检查更新",Modifier.weight(1f),enabled=!l.updating){
+                    touchFeedback();l.updateShelf(validSelection)
+                }
+                if(validSelection.size==1)ShelfAction(Icons.Rounded.Image,"更换封面",Modifier.weight(1f)){
+                    touchFeedback();editingCover=books.firstOrNull{it.id in validSelection}
+                }
+                ShelfAction(Icons.Rounded.DeleteOutline,"移出收藏",Modifier.weight(1f),destructive=true){
+                    touchFeedback();removing=true
                 }
             }
         }
     }
-    remove?.let{b->
-        if(!LocalNavigationPreview.current)AlertDialog(
-            onDismissRequest={remove=null},
-            title={Text("移出收藏？")},
-            text={Text("将「${b.title}」从收藏中移除。已下载章节、本地文件、书签和阅读历史都会保留。")},
-            confirmButton={TextButton(onClick={
-                // Deliberately do not call favorite(): local books used to delete their
-                // local copy in that path. Collection removal modifies only the shelf.
-                l.shelf=l.shelf.filterNot{it.id==b.id};l.keep("shelf",l.shelf)
-                l.notify("已移出收藏");remove=null
-            }){Text("移出收藏",color=MaterialTheme.colorScheme.error)}},
-            dismissButton={Link("取消"){remove=null}},
-        )
+    if(removing&&selecting&&!preview)Panel("移出 ${validSelection.size} 部收藏？",{removing=false}){
+        Text("仅移出收藏列表，阅读历史、书签、下载章节及本地漫画都会保留。",
+            color=mute,fontSize=14.sp,lineHeight=21.sp,modifier=Modifier.padding(vertical=14.dp))
+        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End){
+            Link("取消"){removing=false}
+            TextButton(onClick={
+                l.shelf=l.shelf.filterNot{it.id in validSelection};l.keep("shelf",l.shelf)
+                l.notify("已移出 ${validSelection.size} 部收藏")
+                removing=false;selected=emptySet()
+            }){Text("确认移出",color=MaterialTheme.colorScheme.error)}
+        }
+    }
+    editingCover?.takeIf{!preview}?.let{b->
+        Panel("更换封面",{editingCover=null}){
+            TileRow("选择本地图片","仅保存在本机，不上传",Icons.Rounded.Image){
+                editingCover=null;pendingCover=b;pickCover.launch(arrayOf("image/*"))
+            }
+            if(customCoverFile(l,b.id)!=null)TileRow("恢复原封面","移除自定义封面",Icons.Rounded.Restore){
+                resetShelfCover(l,b.id);editingCover=null
+            }
+        }
+    }
+}
+
+@Composable
+private fun ShelfAction(icon:androidx.compose.ui.graphics.vector.ImageVector,label:String,mod:Modifier=Modifier,
+                        enabled:Boolean=true,destructive:Boolean=false,action:()->Unit){
+    val ink=if(!enabled)mute.copy(.48f) else if(destructive)MaterialTheme.colorScheme.error else accent
+    Column(mod.heightIn(min=53.dp).clip(RoundedCornerShape(20.dp)).clickable(enabled=enabled,onClick=action)
+        .padding(horizontal=2.dp,vertical=7.dp),horizontalAlignment=Alignment.CenterHorizontally,
+        verticalArrangement=Arrangement.spacedBy(3.dp)){
+        Icon(icon,null,tint=ink,modifier=Modifier.size(23.dp))
+        Text(label,fontSize=11.sp,maxLines=1,color=ink,fontWeight=FontWeight.Medium)
     }
 }
 
@@ -704,7 +869,10 @@ fun Search(l: Library) {
                 Small("还有 ${l.pending} 个图源正在搜索")
             }
             val initial=l.searchPage==0
-            val grouped=(if(initial)emptyList() else l.results.filter(::realBook)).groupBy{normalizeBookTitle(it.title).ifBlank{it.id}}.values.toList()
+            val grouped=(if(initial)emptyList() else l.results.filter(::realBook)).groupBy{ book ->
+                val title=sourceIdentity(book.title); val author=sourceIdentity(book.author)
+                if(title.isNotBlank() && author.isNotBlank()) listOf(title,author) else listOf(book.id)
+            }.values.toList()
             Heading(if(initial)"开始搜索" else "结果 · ${grouped.size} 部")
             if(initial)Hint("输入漫画名，搜索已启用的图源或你自己的收藏。")
             LazyVerticalGrid(gridCols,
@@ -884,231 +1052,130 @@ fun Dialogs(l: Library) {
 }
 
 @Composable
-private fun PageBody(l:Library,page:Screen){
+private fun PageBody(l:Library,page:Screen,onSelectionModeChanged:(Boolean)->Unit={}){
     when(page){
         Screen.Home->Home(l)
-        Screen.Shelf->Shelf(l)
-        Screen.Discover->Discover(l)
+        Screen.Shelf->Shelf(l,onSelectionModeChanged)
+        Screen.Discover->Discover(l) // retained only for legacy route/data compatibility
         Screen.History->History(l)
         Screen.Settings->Settings(l)
         Screen.Search->Search(l)
-        Screen.Sources->Sources(l)
+        Screen.Sources->Sources(l,onSelectionModeChanged)
         Screen.Downloads->Downloads(l)
         Screen.Detail->Detail(l)
         else->Unit
     }
 }
 
-/** Previewing the reader must not start a second reader, reset its progress,
- * or initiate a fresh network request just because the user touched Back. */
-@Composable
-private fun NavigationPreview(l:Library,page:Screen){
-    CompositionLocalProvider(LocalNavigationPreview provides true){
-        if(page==Screen.Reader){
-            Box(Modifier.fillMaxSize().background(Color(0xff121216)),contentAlignment=Alignment.Center){
-                val path=l.pages.getOrNull(l.pos)
-                if(!path.isNullOrBlank()){
-                    AsyncImage(remember(path){
-                        request(l,path).newBuilder().networkCachePolicy(coil.request.CachePolicy.DISABLED).build()
-                    },null,imageLoader=l.host.images,contentScale=ContentScale.Fit,modifier=Modifier.fillMaxSize())
-                }
-                Text(l.current.title,color=Color.White,modifier=Modifier.align(Alignment.TopCenter).padding(16.dp),
-                    maxLines=1,overflow=TextOverflow.Ellipsis)
-            }
-        }else PageBody(l,page)
-    }
-}
-
-/** Management pages use a synchronous keyed handoff in either direction.
- * They contain many inputs, launchers, and nested navigation state; composing
- * a second live page underneath them causes stale content to flash at pop. */
+/** These management route names remain part of the published navigation API. */
 internal fun isDirectManagementScreen(screen:Screen)=screen==Screen.Settings||screen==Screen.Sources
 internal fun usesDirectManagementNavigation(from:Screen,to:Screen)=
     isDirectManagementScreen(from)||isDirectManagementScreen(to)
 
 /**
- * Horizontal push/pop with background parallax. Android predictive-back
- * samples control the actual foreground displacement; a cancelled gesture
- * returns through a spring without popping the page.
+ * A page change commits a single live composition. The previous page's
+ * SaveableStateProvider preserves its scroll/input state, without composing a
+ * second predictive underlay or sampling an outgoing RenderNode. In particular
+ * Reader -> History -> Home never overlaps two readers, restores window chrome
+ * only once, and renders the incoming page over the same opaque root surface.
+ * Native BackHandler commits only completed gestures; cancellation is inert.
  */
 @Composable
 fun Root(l: Library) {
-    var backProgress by remember{mutableFloatStateOf(0f)}
-    var backVelocity by remember{mutableFloatStateOf(0f)}
-    var gestureActive by remember{mutableStateOf(false)}
-    var committedPop by remember{mutableStateOf<Pair<Screen,Screen>?>(null)}
+    val page=l.screen
+    val holder=rememberSaveableStateHolder()
     val coverRoute=remember{CoverRoute()}
     val glassMenu=remember{GlassMenuHost()}
-    val layoutSign=if(LocalLayoutDirection.current==LayoutDirection.Rtl)-1 else 1
-    var swipeSign by remember{mutableFloatStateOf(layoutSign.toFloat())}
-    val directBack=usesDirectManagementNavigation(l.screen,l.backPreview)
-    BackHandler(enabled=glassMenu.entry==null&&(l.screen==Screen.Home||l.sheet.isNotEmpty()||directBack)){l.back()}
-    // Do not instantiate a predictive Settings/Sources underlay. In particular
-    // its rememberSaveable section/search/list state would not be the retained
-    // screen's state, and the bottom dock would switch before the body.
-    PredictiveBackHandler(enabled=glassMenu.entry==null&&l.screen!=Screen.Home&&l.sheet.isEmpty()&&!directBack) { events ->
-        val from=l.screen
-        val destination=l.backPreview
-        var lastTime=System.nanoTime()
-        try {
-            gestureActive=true
-            backVelocity=0f
-            events.collect { event->
-                val now=System.nanoTime()
-                swipeSign=if(event.swipeEdge==BackEventCompat.EDGE_RIGHT)-1f else 1f
-                val next=event.progress.coerceIn(0f,1f)
-                val seconds=((now-lastTime)/1e9f).coerceAtLeast(.008f)
-                backVelocity=((next-backProgress)/seconds).coerceIn(-4f,4f)
-                backProgress=next
-                lastTime=now
-            }
-            if(!l.reduce){
-                // Complete the same finger-driven displacement. The incoming page
-                // is already underneath, so the ensuing page change must not slide again.
-                animate(backProgress,1f,initialVelocity=backVelocity.coerceAtLeast(0f),
-                    animationSpec=spring(.98f,620f)){v,_->backProgress=v.coerceIn(0f,1f)}
-                committedPop=from to destination
-            }
-            l.back()
-            backProgress=0f
-            backVelocity=0f
-        } catch (_: CancellationException) {
-            // Cancellation leaves the currently displayed progress intact;
-            // the effect below takes it back to zero with the same velocity.
-        } finally {gestureActive=false}
-    }
-    LaunchedEffect(gestureActive,l.reduce){
-        if(!gestureActive){
-            if(l.reduce)backProgress=0f
-            else animate(backProgress,0f,initialVelocity=backVelocity,
-                animationSpec=spring(.98f,520f)){v,_->if(!gestureActive)backProgress=v.coerceIn(0f,1f)}
-            backVelocity=0f
-        }
-    }
-    LaunchedEffect(l.screen){
-        if(isDirectManagementScreen(l.screen)){
-            backProgress=0f;backVelocity=0f;gestureActive=false
-        }
-        delay(220);committedPop=null
-    }
-    val track=backProgress
-    SystemDisplay(l)
-    val holder=rememberSaveableStateHolder()
-    var compact by remember{mutableFloatStateOf(0f)}
-    LaunchedEffect(l.screen,l.reduce){compact=0f;glassMenu.clear();coverRoute.navigate(l.screen,l.current,l.reduce||committedPop?.second==l.screen)}
-    val scroll=remember{
-        object:NestedScrollConnection {
+    var dockHidden by remember(page){mutableStateOf(false)}
+    val canCollapse=page in rootTabs&&l.host.appearance.compactDock&&!dockHidden&&l.sheet.isEmpty()
+    var compact by remember(page,canCollapse){mutableStateOf(false)}
+    val density=LocalDensity.current.density
+    val policy=remember(page,canCollapse,density){DockScrollPolicy(23f*density)}
+    val scrollPulse=remember(page){MutableSharedFlow<Unit>(extraBufferCapacity=4)}
+    var fastScroll by remember(page){mutableStateOf(false)}
+    val scroll=remember(policy,scrollPulse){
+        object:NestedScrollConnection{
             override fun onPostScroll(consumed:Offset,available:Offset,source:NestedScrollSource):Offset {
-                if(l.screen in rootTabs&&l.host.appearance.compactDock&&!l.reduce){
-                    compact=(compact-consumed.y/140f).coerceIn(0f,1f)
+                // Fling movement can keep the live backdrop disabled, but
+                // only finger input is allowed to change the dock's target.
+                if(kotlin.math.abs(consumed.y)>.5f)scrollPulse.tryEmit(Unit)
+                if(canCollapse&&source==NestedScrollSource.UserInput){
+                    val delta=if(consumed.y!=0f)consumed.y else available.y.coerceAtLeast(0f)
+                    compact=policy.consume(delta)
                 }
                 return Offset.Zero
             }
-            override suspend fun onPostFling(consumed:Velocity,available:Velocity):Velocity {
-                compact=0f
-                return Velocity.Zero
-            }
         }
     }
+    LaunchedEffect(scrollPulse){
+        scrollPulse.collectLatest {
+            fastScroll=true
+            delay(180)
+            fastScroll=false
+        }
+    }
+    BackHandler(enabled=glassMenu.entry==null){l.back()}
+    LaunchedEffect(page,l.reduce){
+        glassMenu.clear()
+        coverRoute.navigate(page,l.current,l.reduce)
+    }
+    // Subtle single-page entrance on ordinary browsing routes. History,
+    // management, Reader and reduced-motion transitions deliberately commit
+    // without any opacity/translation or secondary page overlap.
+    var prior by remember{mutableStateOf(page)}
+    val safeEntrance= !l.reduce&&prior!=page&&prior!=Screen.Reader&&page!=Screen.Reader&&
+        prior!=Screen.History&&page!=Screen.History&&!usesDirectManagementNavigation(prior,page)
+    val entrance=remember(page){Animatable(if(safeEntrance)1f else 0f)}
+    var captureReady by remember(page){mutableStateOf(false)}
+    LaunchedEffect(page,l.reduce){
+        prior=page
+        withFrameNanos { }
+        captureReady=true
+        if(l.reduce)entrance.snapTo(0f)
+        else entrance.animateTo(0f,spring(.99f,550f))
+    }
+    SystemDisplay(l)
     val background=MaterialTheme.colorScheme.background
-    Surface(Modifier.fillMaxSize(),color=background) {
-        if(!l.ready)Box(contentAlignment=Alignment.Center){
+    Surface(Modifier.fillMaxSize(),color=background){
+        if(!l.ready)Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center){
             Column(horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(12.dp)){
                 CircularProgressIndicator();Text("正在整理书架…")
             }
         }
-        else if(l.screen==Screen.Reader)Box(Modifier.fillMaxSize()){
-            if(track>.001f&&!l.reduce&&!directBack)Box(Modifier.fillMaxSize().background(sceneBrush()).safeDrawingPadding()
-                .graphicsLayer{translationX=-(1f-track)*size.width*.25f*swipeSign}.clearAndSetSemantics{}){
-                StaticGlass{NavigationPreview(l,l.backPreview)}
-            }
-            Box(Modifier.graphicsLayer{
-                if(!l.reduce)translationX=size.width*track*swipeSign
-            }){Reader(l)}
-        }
-        else if(isDirectManagementScreen(l.screen)){
-            // One actual page, one saveable-state owner, no outgoing/incoming
-            // overlap and no sampled RenderNode that could contain the last
-            // management screen for a frame. Other destinations keep animation.
-            val page=l.screen
-            StaticGlass{
-                Box(Modifier.fillMaxSize().background(background).nestedScroll(scroll),contentAlignment=Alignment.TopCenter){
-                    key(page){
-                        CompositionLocalProvider(LocalCoverPage provides page.name,
-                            LocalCoverRoute provides coverRoute,LocalGlassMenu provides glassMenu){
-                            Box(Modifier.fillMaxSize().safeDrawingPadding(),contentAlignment=Alignment.TopCenter){
-                                Box(Modifier.widthIn(max=840.dp).fillMaxSize()){
-                                    holder.SaveableStateProvider(page.name){PageBody(l,page)}
-                                }
-                            }
-                        }
-                    }
-                    if(compact>.01f&&page in rootTabs){
-                        ProgressiveEdgeVeil(Modifier.align(Alignment.TopCenter).fillMaxWidth().height(58.dp),compact)
-                    }
-                    if(page in rootTabs)Dock(l,Modifier.align(Alignment.BottomCenter),compact)
-                    if(l.importing||l.sourcesSaving)LinearProgressIndicator(
-                        Modifier.align(Alignment.TopCenter).statusBarsPadding().fillMaxWidth())
-                    // Keep the source row's in-page action menu, but with static
-                    // material: this branch never reads a previous RenderNode.
-                    AnchoredGlassMenu(glassMenu,Modifier.matchParentSize())
-                }
-            }
+        else if(page==Screen.Reader){
+            // Reader owns its own glass layer and page background. No root
+            // dock, preview page, or outgoing captured surface is drawn here.
+            Reader(l)
         }
         else Layered(l,
+            capture=captureReady&&!fastScroll&&!dockHidden&&entrance.value<.01f&&
+                (page in rootTabs||glassMenu.entry!=null),
             body={
                 Box(Modifier.fillMaxSize().nestedScroll(scroll).clipToBounds(),contentAlignment=Alignment.TopCenter){
-                    // The preceding page is visible as the user pulls the current page.
-                    val preview=l.backPreview
-                    if(track>.001f && l.screen!=Screen.Home && preview!=l.screen && !l.reduce && !directBack)
-                        Box(Modifier.fillMaxSize().background(sceneBrush()).graphicsLayer{
-                            translationX=-(1f-track)*size.width*.25f*swipeSign
-                        }.clearAndSetSemantics{}.safeDrawingPadding(),contentAlignment=Alignment.TopCenter){
-                            Box(Modifier.widthIn(max=840.dp).fillMaxSize()){NavigationPreview(l,preview)}
-                        }
-                    AnimatedContent(
-                        targetState=l.screen,
-                        transitionSpec={
-                            if(l.reduce || committedPop==(initialState to targetState))
-                                fadeIn(tween(0)) togetherWith fadeOut(tween(0))
-                            else if(initialState in rootTabs && targetState in rootTabs)
-                                fadeIn(tween(180)) togetherWith fadeOut(tween(140))
-                            else {
-                                val pop=l.navigationIsBack || targetState in rootTabs
-                                if(pop){
-                                    (slideInHorizontally(spring(.94f,500f)){ -it*layoutSign/3 }+fadeIn(tween(160))) togetherWith
-                                        (slideOutHorizontally(spring(.93f,500f)){it*layoutSign}+fadeOut(tween(240)))
-                                } else {
-                                    (slideInHorizontally(spring(.94f,500f)){it*layoutSign}+fadeIn(tween(120))) togetherWith
-                                        (slideOutHorizontally(spring(.95f,500f)){-it*layoutSign/3}+fadeOut(tween(230)))
-                                }
-                            }
-                        },
-                        modifier=Modifier.fillMaxSize().graphicsLayer{
-                            if(!l.reduce)translationX=size.width*track*swipeSign
-                        },
-                        label="页面动效"
-                    ){page->
+                    val stateKey=if(page==Screen.Detail)"book:"+l.current.id else page.name
+                    key(page,stateKey){
                         CompositionLocalProvider(LocalCoverPage provides page.name,
-                            LocalCoverRoute provides coverRoute, LocalGlassMenu provides glassMenu){
-                        Box(Modifier.fillMaxSize().background(sceneBrush()).safeDrawingPadding(),contentAlignment=Alignment.TopCenter){
-                            Box(Modifier.widthIn(max=840.dp).fillMaxSize()){
-                                holder.SaveableStateProvider(if(page==Screen.Detail)"book:"+l.current.id else page.name){
-                                    PageBody(l,page)
+                            LocalCoverRoute provides coverRoute,LocalGlassMenu provides glassMenu){
+                            Box(Modifier.fillMaxSize().background(background).safeDrawingPadding(),
+                                contentAlignment=Alignment.TopCenter){
+                                Box(Modifier.widthIn(max=840.dp).fillMaxSize().graphicsLayer{
+                                    translationY=if(l.reduce)0f else entrance.value*7f*density
+                                }){
+                                    holder.SaveableStateProvider(stateKey){
+                                        PageBody(l,page){dockHidden=it}
+                                    }
                                 }
                             }
-                        }
                         }
                     }
                 }
             },
             overlay={
                 Box(Modifier.fillMaxSize()){
-                    if(compact>.01f && l.screen in rootTabs){
-                        ProgressiveEdgeVeil(Modifier.align(Alignment.TopCenter).fillMaxWidth().height(58.dp),compact)
-                    }
-                    if(l.screen in rootTabs)Dock(l,Modifier.align(Alignment.BottomCenter),compact)
-                    if(l.importing||l.sourcesSaving)LinearProgressIndicator(Modifier.align(Alignment.TopCenter).statusBarsPadding().fillMaxWidth())
+                    if(page in rootTabs&&!dockHidden)Dock(l,Modifier.align(Alignment.BottomCenter),
+                        if(compact&&canCollapse)1f else 0f)
+                    if(l.importing||l.sourcesSaving)LinearProgressIndicator(
+                        Modifier.align(Alignment.TopCenter).statusBarsPadding().fillMaxWidth())
                     CoverMorph(l,coverRoute,Modifier.matchParentSize())
                     AnchoredGlassMenu(glassMenu,Modifier.matchParentSize())
                 }

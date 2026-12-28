@@ -1,0 +1,68 @@
+package cn.mist.reader
+
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.*
+import org.junit.Test
+
+class SourceDebugTest {
+    private val provider=Provider(mapOf(
+        "bookSourceName" to "调试样本",
+        "bookSourceUrl" to "https://test.invalid",
+        "ruleSearchUrl" to "/search?q={{searchKey}}",
+        "ruleSearchList" to "li","ruleSearchName" to "a@text","ruleSearchNoteUrl" to "a@href",
+        "ruleSearchCoverUrl" to "img@src",
+        "ruleChapterList" to "li","ruleChapterName" to "a@text","ruleContentUrl" to "a@href",
+        "ruleBookContent" to "img@src"),true)
+    private val book=Book("test","漫画","调试样本","https://test.invalid/cover.jpg",url="https://test.invalid/book")
+    private val chapter=Chapter("第一话","https://test.invalid/chapter")
+    private val backend=SourceDebugBackend(
+        search={_,_->listOf(book)},image={},
+        catalog={_,b->b to listOf(chapter)},pages={_,_,_->listOf("https://test.invalid/1.jpg")})
+
+    @Test fun allStagesPass(){
+        runBlocking {
+            val results=mutableListOf<SourceDebugStage>()
+            debugSource(provider,"漫畫",backend){results+=it}
+            assertEquals(listOf("搜索","封面","目录","画页"),results.map{it.label})
+            assertTrue(results.all{it.outcome==DebugOutcome.Pass})
+        }
+    }
+
+    @Test fun noSearchResultIsUncertainAndSkipsFurtherRequests(){
+        runBlocking {
+            var nextCalled=false
+            val results=mutableListOf<SourceDebugStage>()
+            debugSource(provider,"unknown",SourceDebugBackend(
+                search={_,_->emptyList()},image={nextCalled=true},
+                catalog={_,b->nextCalled=true;b to listOf(chapter)},
+                pages={_,_,_->nextCalled=true;emptyList()})){results+=it}
+            assertFalse(nextCalled)
+            assertEquals(DebugOutcome.Warning,results.first().outcome)
+            assertTrue(results.drop(1).all{it.outcome==DebugOutcome.Skipped})
+        }
+    }
+
+    @Test fun optionalCoverFailureDoesNotPreventReadingCheck(){
+        runBlocking {
+            val results=mutableListOf<SourceDebugStage>()
+            debugSource(provider,"漫画",SourceDebugBackend(
+                search=backend.search,image={if(it==book.cover)error("HTTP 403")},
+                catalog=backend.catalog,pages=backend.pages)){results+=it}
+            assertEquals(DebugOutcome.Warning,results[1].outcome)
+            assertEquals(DebugOutcome.Pass,results.last().outcome)
+        }
+    }
+
+    @Test fun incompatibleRuleNeverExecutesAndIdentifiesField(){
+        runBlocking {
+            var called=false
+            val results=mutableListOf<SourceDebugStage>()
+            debugSource(provider.copy(rules=provider.rules+("ruleSearchName" to "@js:anything")),
+                "漫画",SourceDebugBackend(search={_,_->called=true;emptyList()},image={called=true},
+                    catalog={_,b->called=true;b to emptyList()},pages={_,_,_->called=true;emptyList()})){results+=it}
+            assertFalse(called)
+            assertEquals(DebugOutcome.Fail,results.first().outcome)
+            assertTrue(results.first().detail.contains("ruleSearchName"))
+        }
+    }
+}

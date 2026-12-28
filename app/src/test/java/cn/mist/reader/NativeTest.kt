@@ -38,6 +38,8 @@ class RulesTest {
         assertTrue(usesDirectManagementNavigation(Screen.Settings,Screen.Sources))
         assertTrue(usesDirectManagementNavigation(Screen.Sources,Screen.Settings))
         assertFalse(usesDirectManagementNavigation(Screen.Home,Screen.Reader))
+        assertEquals(listOf(Screen.Home,Screen.Shelf,Screen.Sources,Screen.Settings),rootTabs)
+        assertFalse(Screen.Discover in rootTabs)
     }
 
     @Test
@@ -91,46 +93,46 @@ class NativeTest {
         ui.waitUntil(12000){ui.activity.lib.sourceReasons.size==2 && !ui.activity.lib.sourcesSaving}
         ui.onNodeWithText("已选 1 个图源").assertDoesNotExist()
         ui.onNodeWithText("原生规则待适配",substring=true).assertExists()
-        ui.onNodeWithContentDescription("图源管理菜单").performClick()
-        ui.onNodeWithText("选择全部图源").assertExists().performClick()
-        ui.onNodeWithText("已选 2 个图源").assertExists()
-        ui.onNodeWithContentDescription("退出选择").performClick()
-        // Static native incompatibility is not a confirmed network failure; long-press to select.
+        ui.onNodeWithTag("source-search").assertDoesNotExist()
+        ui.onNodeWithContentDescription("搜索图源").performClick()
+        ui.onNodeWithTag("source-search").assertExists()
+        ui.onNodeWithTag("source-search").performTextInput("失败图源")
+        ui.onNodeWithText("界面检测测试").assertDoesNotExist()
+        ui.onNodeWithContentDescription("收起搜索").performClick()
+        ui.onNodeWithTag("source-search").assertDoesNotExist()
         ui.onNodeWithText("界面检测测试").performTouchInput { longClick() }
         ui.onNodeWithText("已选 1 个图源").assertExists()
-        ui.onNodeWithText("失败图源测试").performClick()
+        ui.onNodeWithText("全选").performClick()
         ui.onNodeWithText("已选 2 个图源").assertExists()
+        ui.onNodeWithText("启停").performClick()
         ui.onNodeWithText("停用所选").performClick()
         ui.runOnIdle { assertFalse(ui.activity.lib.providers.first{it.id==valid.id}.active) }
-        // Long-press a normal source again if batch action cleared selection.
-        if (ui.onAllNodesWithText("启用所选").fetchSemanticsNodes().isEmpty()) {
-            ui.onNodeWithText("界面检测测试").performTouchInput { longClick() }
-            ui.onNodeWithText("失败图源测试").performClick()
-        }
+        ui.onNodeWithText("启停").performClick()
         ui.onNodeWithText("启用所选").performClick()
         ui.runOnIdle {
             assertTrue(ui.activity.lib.providers.first{it.id==valid.id}.active)
             assertFalse(ui.activity.lib.providers.first{it.id==invalid.id}.active)
         }
-        if (ui.onAllNodesWithText("删除所选").fetchSemanticsNodes().isEmpty()) {
-            ui.onNodeWithText("界面检测测试").performTouchInput { longClick() }
-            ui.onNodeWithText("失败图源测试").performClick()
-        }
-        ui.onNodeWithText("删除所选").performClick()
+        ui.onNodeWithText("删除").performClick()
         ui.onNodeWithText("删除 2 个图源？").assertExists()
         ui.onNodeWithText("取消").performClick()
         ui.runOnIdle { assertEquals(2,ui.activity.lib.providers.size) }
+        ui.onNodeWithContentDescription("退出选择").performClick()
         shot("sources")
-        ui.runOnIdle { ui.activity.lib.go(Screen.Discover) }
-        ui.onNodeWithText("图源网站").assertExists()
-        ui.onNodeWithText("失败图源测试").assertExists()
         ui.onNodeWithText("失败图源测试").performClick()
+        ui.onNodeWithText("打开原网站").assertExists().performClick()
         ui.runOnIdle {
             val intent=org.robolectric.Shadows.shadowOf(ui.activity).nextStartedActivity
             assertEquals(android.content.Intent.ACTION_VIEW,intent.action)
             assertEquals("https://test.invalid/",intent.data.toString().let{if(it.endsWith("/"))it else "$it/"})
         }
-        shot("discover")
+        ui.onNodeWithText("规则与诊断").performClick()
+        ui.onNodeWithText("制源调试器").assertExists().performClick()
+        ui.onNodeWithText("开始分步调试").assertExists()
+        ui.onNodeWithText("搜索",substring=false).assertExists()
+        ui.onNodeWithText("画页",substring=false).assertExists()
+        ui.onNodeWithContentDescription("关闭").performClick()
+        ui.onNodeWithContentDescription("关闭").performClick()
         ui.runOnIdle { ui.activity.lib.persistSources(emptyList()) }
         ui.waitUntil(12000){!ui.activity.lib.sourcesSaving}
     }
@@ -145,8 +147,12 @@ class NativeTest {
             ui.activity.lib.go(Screen.Shelf)
         }
         ui.onNodeWithContentDescription(book.title).performTouchInput { longClick() }
-        ui.onNodeWithText("移出收藏？").assertExists()
+        ui.onNodeWithText("已选 1 部漫画").assertExists()
+        ui.onNodeWithContentDescription("已选择").assertExists()
+        ui.onNodeWithText("更换封面").assertExists()
         ui.onNodeWithText("移出收藏",substring=false).performClick()
+        ui.onNodeWithText("移出 1 部收藏？").assertExists()
+        ui.onNodeWithText("确认移出").performClick()
         ui.runOnIdle {
             assertTrue(ui.activity.lib.shelf.none{it.id==book.id})
             assertTrue(ui.activity.lib.history.any{it.book.id==book.id})
@@ -159,9 +165,8 @@ class NativeTest {
         ui.waitUntil(12000) { ui.activity.lib.ready }
         ui.onNodeWithText("鲸落云端").assertDoesNotExist()
         ui.onAllNodesWithText("推荐").assertCountEquals(2)
-        ui.onNodeWithText("发现").performClick()
-        ui.runOnIdle { assertEquals(Screen.Discover,ui.activity.lib.screen); ui.activity.lib.back() }
-        ui.onNodeWithContentDescription("图源").performClick()
+        ui.onNodeWithText("图源").performClick()
+        ui.runOnIdle { assertEquals(Screen.Sources,ui.activity.lib.screen) }
         ui.onNodeWithContentDescription("导入图源").performClick()
         ui.onNodeWithText("链接导入").assertExists()
         ui.onNodeWithContentDescription("关闭").performClick()
@@ -189,13 +194,14 @@ class NativeTest {
         }
         ui.onNodeWithText("暖雾").performClick()
         ui.onNodeWithContentDescription("返回设置").performClick()
-        // Direct settings → sources → settings should return without popping to Home.
+        // Sources is now a root tab, not a duplicated Settings subpage.
+        ui.onNodeWithText("图源管理").assertDoesNotExist()
         repeat(2) {
-            ui.onNodeWithText("图源管理").performClick()
-            ui.runOnIdle { assertEquals(Screen.Sources,ui.activity.lib.screen) }
-            ui.onNodeWithContentDescription("返回").performClick()
-            ui.onNodeWithText("图源管理").assertExists()
-            ui.runOnIdle { assertEquals(Screen.Settings,ui.activity.lib.screen) }
+            ui.onNodeWithText("图源").performClick()
+            ui.runOnIdle { assertEquals(Screen.Sources,ui.activity.lib.screen);ui.activity.lib.back() }
+            ui.runOnIdle { assertEquals(Screen.Home,ui.activity.lib.screen) }
+            ui.onNodeWithText("设置").performClick()
+            ui.onNodeWithText("阅读设置").assertExists()
         }
         ui.onNodeWithText("关于雾漫").performClick()
         ui.onNodeWithText("检查更新").assertExists()
@@ -240,4 +246,76 @@ class NativeTest {
             assertTrue(ui.activity.lib.lastBack > 0)
         }
     }
+    @Test
+    fun historyReaderBackRestoresOnlyHistoryAndHome() {
+        ui.waitUntil(12000){ui.activity.lib.ready}
+        val book=stories.first().copy(id="history-handoff-35",title="历史返回测试",local=true)
+        ui.runOnIdle {
+            val lib=ui.activity.lib
+            lib.history=listOf(Spot(book,Chapter("全一话"),1,4))
+            lib.go(Screen.History)
+        }
+        ui.onNodeWithText("历史").assertExists()
+        ui.onNodeWithText(book.title).performClick()
+        ui.waitUntil(12000){
+            val lib=ui.activity.lib
+            lib.screen==Screen.Reader&&!lib.busy&&lib.pages.isNotEmpty()
+        }
+        ui.onNodeWithContentDescription("阅读进度").assertExists()
+        ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
+        ui.onNodeWithText("历史").assertExists()
+        ui.onNodeWithText(book.title).assertExists()
+        ui.onNodeWithContentDescription("阅读进度").assertDoesNotExist()
+        ui.runOnIdle {
+            assertEquals(Screen.History,ui.activity.lib.screen)
+            ui.activity.onBackPressedDispatcher.onBackPressed()
+        }
+        ui.onAllNodesWithText("推荐").assertCountEquals(2)
+        ui.onNodeWithText("历史").assertDoesNotExist()
+        ui.runOnIdle { assertEquals(Screen.Home,ui.activity.lib.screen) }
+    }
+
+    @Test
+    fun dockCollapsesAndReversesFromUserScroll() {
+        ui.waitUntil(12000){ui.activity.lib.ready}
+        val books=(0..27).map{i->stories.first().copy(id="dock-35-$i",title="滑动测试 $i",local=true)}
+        ui.runOnIdle {
+            val lib=ui.activity.lib
+            lib.shelf=books
+            lib.history=listOf(Spot(books.first(),Chapter("全一话"),1,4))
+            ui.activity.appearance.selectCompact(true)
+            ui.activity.appearance.selectMergedSearch(false)
+            lib.go(Screen.Shelf)
+        }
+        ui.onNodeWithText("图源").assertExists()
+        ui.onRoot().performTouchInput {
+            swipe(start=androidx.compose.ui.geometry.Offset(visibleSize.width*.5f,visibleSize.height*.73f),
+                end=androidx.compose.ui.geometry.Offset(visibleSize.width*.5f,visibleSize.height*.27f),durationMillis=450)
+        }
+        ui.onNodeWithText("正在阅读").assertExists()
+        ui.onNodeWithContentDescription("推荐").assertExists()
+        ui.onNodeWithText("图源").assertDoesNotExist()
+        ui.onRoot().performTouchInput {
+            swipe(start=androidx.compose.ui.geometry.Offset(visibleSize.width*.5f,visibleSize.height*.27f),
+                end=androidx.compose.ui.geometry.Offset(visibleSize.width*.5f,visibleSize.height*.73f),durationMillis=450)
+        }
+        ui.onNodeWithText("图源").assertExists()
+        ui.onNodeWithText("正在阅读").assertDoesNotExist()
+        ui.runOnIdle { ui.activity.appearance.selectMergedSearch(true);ui.activity.appearance.selectCompact(false) }
+        ui.onNodeWithText("搜索").assertExists()
+        ui.onRoot().performTouchInput {
+            swipe(start=androidx.compose.ui.geometry.Offset(visibleSize.width*.5f,visibleSize.height*.73f),
+                end=androidx.compose.ui.geometry.Offset(visibleSize.width*.5f,visibleSize.height*.27f),durationMillis=450)
+        }
+        ui.onNodeWithText("图源").assertExists()
+        ui.onNodeWithText("正在阅读").assertDoesNotExist()
+        ui.runOnIdle {
+            assertFalse(ui.activity.appearance.compactDock)
+            assertTrue(ui.activity.appearance.mergedSearch)
+            ui.activity.appearance.reload()
+            assertFalse(ui.activity.appearance.compactDock)
+            assertTrue(ui.activity.appearance.mergedSearch)
+        }
+    }
+
 }

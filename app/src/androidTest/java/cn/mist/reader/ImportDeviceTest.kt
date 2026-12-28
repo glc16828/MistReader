@@ -155,4 +155,35 @@ class ImportDeviceTest {
         }
     }
 
+    @Test
+    fun historyResumeReturnsDirectlyToHistoryAndHome() {
+        val book = stories.first().copy(id = "history-device-regression-" + System.currentTimeMillis(), title = "本地历史回归", local = true)
+        ActivityScenario.launch(Main::class.java).use { activity ->
+            await(activity) { it.ready }
+            repeat(2) {
+                activity.onActivity { host ->
+                    host.lib.go(Screen.Home)
+                    host.lib.history = (listOf(Spot(book, Chapter("全一话"), 0, book.pages!!.size)) +
+                        host.lib.history.filterNot { it.book.id == book.id })
+                    host.lib.go(Screen.History)
+                    host.lib.open(book, true)
+                }
+                await(activity) { it.screen == Screen.Reader && !it.busy && it.pages.isNotEmpty() }
+                activity.onActivity { host ->
+                    host.lib.light = 2
+                    host.lib.manual = .46f
+                }
+                await(activity) { kotlin.math.abs(it.host.window.attributes.screenBrightness - .46f) < .01f }
+                activity.onActivity { it.lib.back() }
+                await(activity) { it.screen == Screen.History && it.host.window.attributes.screenBrightness == -1f }
+                activity.onActivity { it.lib.back() }
+                await(activity) { it.screen == Screen.Home && it.host.window.decorView.isAttachedToWindow }
+            }
+            activity.onActivity { host ->
+                host.lib.history = host.lib.history.filterNot { it.book.id == book.id }
+                host.lib.flushHistory()
+            }
+        }
+    }
+
 }

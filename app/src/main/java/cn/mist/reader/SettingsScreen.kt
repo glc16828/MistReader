@@ -43,7 +43,6 @@ private val settingsDestinations = listOf(
     SettingsDestination("appearance","外观与动效",Icons.Rounded.Palette),
     SettingsDestination("reading","阅读设置",Icons.Rounded.AutoStories),
     SettingsDestination("shelf","收藏与历史",Icons.Rounded.Bookmarks),
-    SettingsDestination("sources","图源管理",Icons.Rounded.Layers),
     SettingsDestination("storage","下载与缓存",Icons.Rounded.Download),
     SettingsDestination("privacy","备份与隐私",Icons.Rounded.Shield),
     SettingsDestination("about","关于雾漫",Icons.Rounded.Info),
@@ -173,10 +172,8 @@ fun Settings(l: Library) {
                         }
                     }
                     SettingsGroup {
-                        settingsDestinations.drop(3).take(3).forEach { dest ->
-                            SettingsRow(dest.title,dest.icon){
-                                if(dest.key=="sources")l.go(Screen.Sources) else section=dest.key
-                            }
+                        settingsDestinations.drop(3).dropLast(1).forEach { dest ->
+                            SettingsRow(dest.title,dest.icon){section=dest.key}
                         }
                     }
                     SettingsGroup{
@@ -187,13 +184,23 @@ fun Settings(l: Library) {
                 "appearance" -> {
                     SettingsGroup("主题"){
                         Small("模式")
-                        val selectedTheme=if(look.theme==0){if(l.dark)1 else 0}else look.theme+1
-                        Filters(listOf("浅色","深色","系统","纯黑"),selectedTheme){i->
-                            if(i<2){look.selectTheme(0);l.dark=i==1;l.toggle("dark",l.dark)}
-                            else look.selectTheme(i-1)
+                        val selectedTheme=when(look.theme){1->0;2->3;else->if(l.dark)2 else 1}
+                        Filters(listOf("跟随系统","浅色","深色","纯黑"),selectedTheme){i->
+                            when(i){
+                                0->look.selectTheme(1)
+                                3->look.selectTheme(2)
+                                else->{look.selectTheme(0);l.dark=i==2;l.toggle("dark",l.dark)}
+                            }
                         }
                         Small("主题色")
                         PalettePicker(look.palette){look.selectPalette(it)}
+                    }
+                    SettingsGroup("底部导航"){
+                        Option("滑动时收起 Dock",look.compactDock,"向下浏览时显示正在阅读，反向滑动展开"){look.selectCompact(it)}
+                        Small("搜索按钮样式")
+                        Filters(listOf("独立圆钮","合并进 Dock"),if(look.mergedSearch)1 else 0){
+                            look.selectMergedSearch(it==1)
+                        }
                     }
                     SettingsGroup("效果"){
                         Small("玻璃")
@@ -208,7 +215,9 @@ fun Settings(l: Library) {
                 "reading" -> {
                     SettingsGroup {
                         ReaderOptions(l)
-                        Option("沉浸全屏",l.immersive,"隐藏系统状态栏与导航栏"){l.immersive=it;l.toggle("immersive",it)}
+                    }
+                    SettingsGroup("阅读环境"){
+                        Option("沉浸全屏",l.immersive){l.immersive=it;l.toggle("immersive",it)}
                         Option("阅读时保持常亮",l.awake){l.awake=it;l.toggle("awake",it)}
                     }
                 }
@@ -218,7 +227,7 @@ fun Settings(l: Library) {
                         SettingsRow("检查漫画更新",Icons.Rounded.Refresh,if(l.updating)"检查中…" else null){
                             if(!l.updating)l.updateShelf()
                         }
-                        Small("Wi-Fi 自动追更")
+                        Small("Wi-Fi 自动追更 · 分批检查")
                         val hours=listOf(0,24,72,168)
                         Filters(listOf("手动","每天","每三天","每周"),hours.indexOf(l.updateFrequency).coerceAtLeast(0)){
                             l.changeUpdateFrequency(hours[it])

@@ -278,14 +278,21 @@ internal fun ReaderPage(
                             modifier = Modifier.padding(top = 8.dp))
                     }
                 } else {
-                    Button(onClick = {
-                        scope.launch {
-                            if (onlinePage && !l.incognito) rollingChapterCache(l).invalidateImage(path)
-                            autoAttempt = 0
-                            retry++
-                            failed = false
+                    Column(horizontalAlignment=Alignment.CenterHorizontally) {
+                        Button(onClick = {
+                            scope.launch {
+                                if (onlinePage && !l.incognito) rollingChapterCache(l).invalidateImage(path)
+                                autoAttempt = 0
+                                retry++
+                                failed = false
+                            }
+                        }) { Text("此页加载失败 · 重试") }
+                        if(onlinePage && l.current.sid.isNotBlank() && !l.busy) Link("换源") {
+                            l.autoScroll=0
+                            l.sheet="alternatives"
+                            l.findAlternatives(l.current)
                         }
-                    }) { Text("此页加载失败 · 重试") }
+                    }
                 }
             } else {
                 AsyncImage(

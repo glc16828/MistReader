@@ -26,6 +26,7 @@ import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.*
 import androidx.compose.ui.graphics.*
@@ -252,51 +253,6 @@ fun ReaderOptions(l: Library, perBook: Boolean = false) {
             old.copy(mode = readerModeFromChoice(choice, old.mode in 3..4))
         }
     }
-    if (p.mode in 1..4) Option("横屏自动双页", p.mode in 3..4, "竖屏单页，横屏自动并排两页") {
-        changeReaderProfile(l) { old ->
-            old.copy(mode = readerModeFromChoice(readerModeChoice(old.mode), it))
-        }
-    }
-    if (p.mode in 3..6) Option("封面独立显示", p.coverSingle, "双页阅读时首张封面占一屏") {
-        changeReaderProfile(l) { old -> old.copy(coverSingle = it) }
-    }
-    if (p.mode != 0) {
-        Small("页面缩放")
-        Filters(listOf("适应屏幕", "适应宽度", "适应高度", "填充屏幕"), p.fit) {
-            changeReaderProfile(l) { old -> old.copy(fit = it) }
-        }
-        Small("横向宽图")
-        Filters(listOf("原样显示", "自动旋转", "分左右半页"), p.wide) {
-            changeReaderProfile(l) { old -> old.copy(wide = it) }
-        }
-    }
-    Option("智能裁白边", p.crop, "仅裁切连续纯色边缘，保留画面内容") {
-        changeReaderProfile(l) { old -> old.copy(crop = it) }
-    }
-    if (p.mode != 0) {
-        Small("点击翻页区域")
-        Filters(listOf("左右边缘", "上下边缘", "仅滑动"), p.tapZones) {
-            changeReaderProfile(l) { old -> old.copy(tapZones = it) }
-        }
-    }
-    Option("双击缩放", p.doubleTap, "再次双击恢复原大小") {
-        changeReaderProfile(l) { old -> old.copy(doubleTap = it) }
-    }
-    Small("屏幕方向")
-    Filters(listOf("跟随系统", "固定竖屏", "固定横屏"), p.orientation) {
-        changeReaderProfile(l) { old -> old.copy(orientation = it) }
-    }
-    if (p.mode != 0) Option("平滑翻页", p.animation == 0, "关闭后立即跳转到目标页") {
-        changeReaderProfile(l) { old -> old.copy(animation = if (it) 0 else 1) }
-    }
-    Small("阅读背景")
-    Filters(listOf("纯黑", "纯白", "跟随画面", "暖灰"), p.background) {
-        changeReaderProfile(l) { old -> old.copy(background = it) }
-    }
-    Small("画面滤镜")
-    Filters(listOf("原色", "暖色护眼", "灰阶", "黑白增强"), p.filter) {
-        changeReaderProfile(l) { old -> old.copy(filter = it) }
-    }
     Small("阅读亮度")
     Filters(listOf("跟随系统", "手动"), if (p.light == 2) 1 else 0) {
         changeReaderProfile(l) { old -> old.copy(light = if (it == 1) 2 else 1) }
@@ -306,18 +262,6 @@ fun ReaderOptions(l: Library, perBook: Boolean = false) {
         LiquidSlider(manual, { manual = it; l.manual = it }, valueRange = .025f..1f,
             onValueChangeFinished = { changeReaderProfile(l) { old -> old.copy(manual = manual) } })
     }
-    Option("音量键翻页", p.volume, "音量减前进，音量加后退") {
-        changeReaderProfile(l) { old -> old.copy(volume = it) }
-    }
-    Option("隐藏工具栏时显示页码", p.showPage) {
-        changeReaderProfile(l) { old -> old.copy(showPage = it) }
-    }
-    if (p.mode == 0) Option("条漫页间留白", p.gap) {
-        changeReaderProfile(l) { old -> old.copy(gap = it) }
-    }
-    Option("翻到末页后衔接下一话", p.flip) {
-        changeReaderProfile(l) { old -> old.copy(flip = it) }
-    }
     Option("提前加载画页", p.preload > 0, "预加载当前话后续画页") {
         changeReaderProfile(l) { old -> old.copy(preload = if (it) 2 else 0) }
     }
@@ -326,6 +270,72 @@ fun ReaderOptions(l: Library, perBook: Boolean = false) {
     }
     if (p.preload > 0 || p.chapterPreload) Option("仅 Wi-Fi 提前加载", p.wifiPreload, "移动数据下只加载当前阅读内容") {
         changeReaderProfile(l) { old -> old.copy(wifiPreload = it) }
+    }
+    var advanced by rememberSaveable { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).clickable { advanced = !advanced }
+        .padding(horizontal=10.dp, vertical=14.dp), verticalAlignment=Alignment.CenterVertically) {
+        Text("更多阅读设置",fontWeight=FontWeight.Medium,modifier=Modifier.weight(1f))
+        Icon(if(advanced) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+            if(advanced) "收起更多阅读设置" else "展开更多阅读设置",tint=mute)
+    }
+    if(advanced){
+        if (p.mode in 1..4) Option("横屏自动双页", p.mode in 3..4, "竖屏单页，横屏自动并排两页") {
+            changeReaderProfile(l) { old ->
+                old.copy(mode = readerModeFromChoice(readerModeChoice(old.mode), it))
+            }
+        }
+        if (p.mode in 3..6) Option("封面独立显示", p.coverSingle, "双页阅读时首张封面占一屏") {
+            changeReaderProfile(l) { old -> old.copy(coverSingle = it) }
+        }
+        if (p.mode != 0) {
+            Small("页面缩放")
+            Filters(listOf("适应屏幕", "适应宽度", "适应高度", "填充屏幕"), p.fit) {
+                changeReaderProfile(l) { old -> old.copy(fit = it) }
+            }
+            Small("横向宽图")
+            Filters(listOf("原样显示", "自动旋转", "分左右半页"), p.wide) {
+                changeReaderProfile(l) { old -> old.copy(wide = it) }
+            }
+        }
+        Option("智能裁白边", p.crop, "仅裁切连续纯色边缘，保留画面内容") {
+            changeReaderProfile(l) { old -> old.copy(crop = it) }
+        }
+        if (p.mode != 0) {
+            Small("点击翻页区域")
+            Filters(listOf("左右边缘", "上下边缘", "仅滑动"), p.tapZones) {
+                changeReaderProfile(l) { old -> old.copy(tapZones = it) }
+            }
+        }
+        Option("双击缩放", p.doubleTap, "再次双击恢复原大小") {
+            changeReaderProfile(l) { old -> old.copy(doubleTap = it) }
+        }
+        Small("屏幕方向")
+        Filters(listOf("跟随系统", "固定竖屏", "固定横屏"), p.orientation) {
+            changeReaderProfile(l) { old -> old.copy(orientation = it) }
+        }
+        if (p.mode != 0) Option("平滑翻页", p.animation == 0, "关闭后立即跳转到目标页") {
+            changeReaderProfile(l) { old -> old.copy(animation = if (it) 0 else 1) }
+        }
+        Small("阅读背景")
+        Filters(listOf("纯黑", "纯白", "跟随画面", "暖灰"), p.background) {
+            changeReaderProfile(l) { old -> old.copy(background = it) }
+        }
+        Small("画面滤镜")
+        Filters(listOf("原色", "暖色护眼", "灰阶", "黑白增强"), p.filter) {
+            changeReaderProfile(l) { old -> old.copy(filter = it) }
+        }
+        Option("音量键翻页", p.volume, "音量减前进，音量加后退") {
+            changeReaderProfile(l) { old -> old.copy(volume = it) }
+        }
+        Option("隐藏工具栏时显示页码", p.showPage) {
+            changeReaderProfile(l) { old -> old.copy(showPage = it) }
+        }
+        if (p.mode == 0) Option("条漫页间留白", p.gap) {
+            changeReaderProfile(l) { old -> old.copy(gap = it) }
+        }
+        Option("翻到末页后衔接下一话", p.flip) {
+            changeReaderProfile(l) { old -> old.copy(flip = it) }
+        }
     }
 }
 
@@ -418,6 +428,8 @@ fun ReaderDialogs(l: Library) {
                 val chosen = target
                 if (chosen != null) {
                     Hint("将《${b.title}》的进度迁移至来自 ${chosen.source} 的《${chosen.title}》。仅迁移名称唯一匹配的章节；原收藏、书签和已下载内容均保留。")
+                    if(alternativeMatch(b,chosen)==AlternativeMatch.Unverified)
+                        Hint("作者信息缺失，无法确认是同一作品。请核对作品与封面后再换源。")
                     Row {
                         Link("返回候选列表") { if (!l.busy) target = null }
                         Button(onClick = { l.migrateTo(chosen) }, enabled = !l.busy) {
@@ -425,11 +437,12 @@ fun ReaderDialogs(l: Library) {
                         }
                     }
                 } else {
-                    Hint("在已启用的其他图源中查找同名作品。请核对封面、标题与来源。")
+                    Hint("优先关联标题、作者一致的作品。缺少作者的同名结果需要手动核对；不同作者不会列入。")
                     if (l.findingAlternatives) LinearProgressIndicator(Modifier.fillMaxWidth())
-                    else if (l.alternatives.isEmpty()) {
-                        Hint("未找到其他同名作品，可启用更多图源再试。")
-                        Link("重试") { l.findAlternatives(b) }
+                    else {
+                        if (l.alternatives.isEmpty()) Hint("本批未找到匹配作品。")
+                        if(l.alternativeHasMore) Link("继续查找其他图源") { l.findAlternatives(b,more=true) }
+                        else if(l.alternatives.isEmpty()) Link("重新查找") { l.findAlternatives(b) }
                     }
                     LazyColumn(Modifier.heightIn(max = 390.dp)) {
                         items(l.alternatives) { alternative ->
@@ -440,7 +453,8 @@ fun ReaderDialogs(l: Library) {
                                 Cover(l, alternative, Modifier.size(47.dp,64.dp).clip(rounded))
                                 Column(Modifier.weight(1f).padding(start = 12.dp)) {
                                     Line(alternative.title, true)
-                                    Small(alternative.source)
+                                    Small(alternative.source+" · "+if(alternativeMatch(b,alternative)==AlternativeMatch.Confirmed)
+                                        "标题与作者一致" else "同名待核对")
                                     if (alternative.author.isNotBlank()) Small(alternative.author)
                                 }
                             }
@@ -646,11 +660,11 @@ private fun ReaderChapterSheet(l: Library, dismiss: () -> Unit) {
 fun Reader(l: Library) {
     val profile = readerState(l).profile
     val background = when (profile.background) { 1 -> Color.White; 3 -> Color(0xff39322d); else -> Color.Black }
-    if (l.busy || l.error.isNotEmpty() || l.pages.isEmpty())
+    if (l.pages.isEmpty())
         SideEffect { l.host.setReaderBarsLight(background.luminance() > .5f) }
     Box(Modifier.fillMaxSize().background(background), contentAlignment = Alignment.Center) {
-        if (l.busy) CircularProgressIndicator(color = if (profile.background == 1) Color.Black else Color.White)
-        else if (l.error.isNotEmpty()) {
+        if (l.busy && l.pages.isEmpty()) CircularProgressIndicator(color = if (profile.background == 1) Color.Black else Color.White)
+        else if (l.error.isNotEmpty() && l.pages.isEmpty()) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(l.error, color = if (profile.background == 1) Color.Black else Color.White)
                 Link("重试") { l.read(l.part, l.pos, l.scrollOffset, refresh = true) }
@@ -659,13 +673,16 @@ fun Reader(l: Library) {
                     l.findAlternatives(l.current)
                 }
                 Link("章节列表") { l.sheet = "chapters" }
-                Link("返回详情") { l.back() }
+                Link("返回") { l.back() }
             }
         } else if (l.pages.isNotEmpty()) {
             val landscape = LocalConfiguration.current.screenWidthDp > LocalConfiguration.current.screenHeightDp
             key(l.requestId, profile.mode, readerUsesDouble(profile.mode, landscape), profile.coverSingle) {
                 Reading(l, landscape)
             }
+            if(l.busy) LinearProgressIndicator(
+                Modifier.align(Alignment.TopCenter).fillMaxWidth(),
+                color=Color(0xffe5beac),trackColor=Color.Transparent)
         }
     }
 }
@@ -1000,7 +1017,7 @@ private fun Reading(l: Library, landscape: Boolean) {
                                 Modifier.fillMaxWidth().padding(5.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Tool(Icons.Rounded.ArrowBack, "返回详情") { l.back() }
+                                Tool(Icons.Rounded.ArrowBack, "返回") { l.back() }
                                 Column(Modifier.weight(1f).padding(start = 2.dp, end = 4.dp)) {
                                     Text(l.current.title, fontSize = 16.sp,
                                         fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
@@ -1014,8 +1031,8 @@ private fun Reading(l: Library, landscape: Boolean) {
                                     )
                                 }
                                 ReaderTopAction(Icons.Rounded.SwapHoriz, "换源",
-                                    enabled = l.current.sid.isNotBlank() && !l.offlineOnly) { switchSource() }
-                                ReaderTopAction(Icons.Rounded.Refresh, "刷新") { refreshCurrent() }
+                                    enabled = l.current.sid.isNotBlank() && !l.offlineOnly && !l.busy) { switchSource() }
+                                ReaderTopAction(Icons.Rounded.Refresh, "刷新",enabled=!l.busy) { refreshCurrent() }
                             }
                         }
                     }

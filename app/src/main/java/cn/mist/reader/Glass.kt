@@ -51,9 +51,11 @@ fun sceneBrush(): Brush {
 }
 
 @Composable
-fun Layered(l: Library, body: @Composable () -> Unit, overlay: @Composable () -> Unit) {
+fun Layered(l: Library, capture:Boolean=true, body: @Composable () -> Unit, overlay: @Composable () -> Unit) {
     val layer=rememberGraphicsLayer()
-    val quality=l.host.appearance.quality
+    // Existing reader layers keep the optical glass. The top-level dock can
+    // suspend backdrop recording during rapid list movement and morphing.
+    val quality=if(capture)l.host.appearance.quality else 2
     val brush=sceneBrush()
     Box(Modifier.fillMaxSize()) {
         Box(Modifier.fillMaxSize().drawWithContent {
@@ -326,7 +328,7 @@ fun LiquidSlider(
         })
 }
 
-val rootTabs = listOf(Screen.Home, Screen.Shelf, Screen.Discover, Screen.Settings)
+val rootTabs = listOf(Screen.Home, Screen.Shelf, Screen.Sources, Screen.Settings)
 
 /**
  * MeiloX upstream selects SfSymbol.Settings ("gear", not "gearshape").
@@ -356,10 +358,115 @@ private fun GearGlyph(color:Color,modifier:Modifier=Modifier){
     }
 }
 
+/** The latest real spot drives the middle capsule. Legacy bundled demo
+ * entries are not advertised on the Home dock. */
+internal fun latestDockSpot(history:List<Spot>):Spot? =
+    history.filter { it.book.id !in setOf("s0","s1","s2") || it.book.local || it.book.sid.isNotBlank() }
+        .maxByOrNull { it.time }
+
+/** User-input distance hysteresis, not animation state. The target only
+ * changes after sustained opposite-direction motion, so a tiny finger jitter
+ * cannot expand/collapse repeatedly and a fling cannot reset the dock. */
+internal class DockScrollPolicy(private val threshold:Float) {
+    private var distance=0f
+    var collapsed=false
+        private set
+    fun reset(){distance=0f;collapsed=false}
+    fun consume(delta:Float):Boolean {
+        if(!delta.isFinite()||delta==0f)return collapsed
+        if((distance>0f&&delta<0f)||(distance<0f&&delta>0f))distance=0f
+        distance=(distance+delta).coerceIn(-threshold,threshold)
+        if(distance<=-threshold){collapsed=true;distance=0f}
+        else if(distance>=threshold){collapsed=false;distance=0f}
+        return collapsed
+    }
+}
+
 @Composable
 fun Dock(l: Library, mod: Modifier, compaction: Float = 0f) {
+    val target=if(l.host.appearance.compactDock) compaction.coerceIn(0f,1f) else 0f
+    val compact by animateFloatAsState(target,
+        if(l.reduce)snap()else spring(dampingRatio=.96f,stiffness=510f),label="导航收展")
+    val merged=l.host.appearance.mergedSearch
+    val color=MaterialTheme.colorScheme.primary
+    val p=compact.coerceIn(0f,1f)
+    val moving=abs(p-target)>.005f
+    val liveLayer=Backdrop.current
+    val optics=Crystal.current
+    // Geometry changes while the spring is in flight. Sample glass only once
+    // settled; static tint and the same border remain visible during motion.
+    CompositionLocalProvider(Backdrop provides if(moving)null else liveLayer,
+        Crystal provides (!moving&&optics)) {
+        BoxWithConstraints(
+            mod.widthIn(max=530.dp).fillMaxWidth().navigationBarsPadding().padding(horizontal=13.dp,vertical=9.dp)
+                .height(64.dp)
+        ) {
+            val button=minOf(58.dp,maxWidth*.23f)
+            val gap=minOf(9.dp,maxWidth*.025f)
+            val expandedWidth=if(merged)maxWidth else maxWidth-button-gap
+            val leftWidth=expandedWidth+(button-expandedWidth)*p
+            val rightWidth=if(merged)button*p else button
+            val firstGap=gap*p
+            val lastGap=if(merged)gap*p else gap
+            val middleWidth=(maxWidth-leftWidth-rightWidth-firstGap-lastGap).coerceAtLeast(0.dp)
+            Glass(Modifier.align(Alignment.CenterStart).width(leftWidth).height(64.dp+(button-64.dp)*p),radius=34.dp){
+                if(p<.38f){
+                    Box(Modifier.matchParentSize().graphicsLayer{alpha=(1f-p/.38f).coerceIn(0f,1f)}){
+                        ExpandedDockTabs(l,merged)
+                    }
+                }else{
+                    Tool(Icons.Rounded.AutoAwesome,"推荐",Modifier.align(Alignment.Center)
+                        .graphicsLayer{alpha=((p-.38f)/.40f).coerceIn(0f,1f)},
+                        color=if(l.screen==Screen.Home)color else MaterialTheme.colorScheme.onBackground){
+                        if(l.touch&&l.screen!=Screen.Home)l.host.window.decorView.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+                        l.go(Screen.Home)
+                    }
+                }
+            }
+            if(middleWidth>1.dp){
+                val spot=latestDockSpot(l.history)
+                Glass(Modifier.align(Alignment.CenterStart).offset(x=leftWidth+firstGap)
+                    .width(middleWidth).height(button),radius=31.dp){
+                    // Clip the small transitional shell; don't compose text
+                    // into a narrow width or expose duplicate actionable nodes.
+                    if(p>.48f&&middleWidth>=64.dp){
+                        Row(Modifier.fillMaxSize().graphicsLayer{alpha=((p-.48f)/.42f).coerceIn(0f,1f)}
+                            .clip(CircleShape).clickable{
+                                if(spot==null)l.go(Screen.History)
+                                else l.open(spot.book,true)
+                            }.padding(horizontal=10.dp),
+                            horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically){
+                            if(spot==null){
+                                Icon(Icons.Rounded.History,null,tint=mute,modifier=Modifier.size(22.dp))
+                                Text("阅读历史",fontSize=13.sp,fontWeight=FontWeight.Medium,color=mute,maxLines=1,
+                                    overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                            }else{
+                                Cover(l,spot.book,Modifier.size(29.dp,39.dp).clip(RoundedCornerShape(7.dp)))
+                                Column(Modifier.weight(1f)){
+                                    Text("正在阅读",color=accent,fontSize=10.sp,lineHeight=13.sp,maxLines=1)
+                                    Text(spot.book.title,fontSize=13.sp,fontWeight=FontWeight.SemiBold,maxLines=1,
+                                        overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                                    Text(spot.chapter.name,color=mute,fontSize=10.sp,lineHeight=12.sp,maxLines=1,
+                                        overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if(rightWidth>1.dp)Glass(Modifier.align(Alignment.CenterEnd).width(rightWidth).height(button),radius=31.dp){
+                if(rightWidth>=44.dp)Tool(Icons.Rounded.Search,"搜索",Modifier.align(Alignment.Center)){l.go(Screen.Search)}
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExpandedDockTabs(l:Library,merged:Boolean){
     val tabs=listOf(Icons.Rounded.AutoAwesome to "推荐",Icons.Rounded.FavoriteBorder to "收藏",
-        Icons.Rounded.Explore to "发现",Icons.Rounded.Settings to "设置")
+        Icons.Rounded.Layers to "图源",Icons.Rounded.Settings to "设置")+
+        if(merged)listOf(Icons.Rounded.Search to "搜索")else emptyList()
+    val count=tabs.size
     val slot=rootTabs.indexOf(l.screen).coerceAtLeast(0)
     var drag by remember { mutableStateOf<Float?>(null) }
     var heldIndex by remember{mutableStateOf<Int?>(null)}
@@ -372,70 +479,48 @@ fun Dock(l: Library, mod: Modifier, compaction: Float = 0f) {
     }
     val press by animateFloatAsState(if(drag!=null||heldIndex!=null) 1f else 0f,
         if(l.reduce) snap() else spring(.96f,570f),label="选项抬升")
-    val compact by animateFloatAsState(
-        if(l.reduce || !l.host.appearance.compactDock || drag!=null) 0f else compaction.coerceIn(0f,1f),
-        if(l.reduce) snap() else spring(.97f,500f),label="导航缩放")
     val color=MaterialTheme.colorScheme.primary
     fun choose(i:Int) {
         if(l.touch && i!=slot) l.host.window.decorView.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
-        l.go(rootTabs[i])
+        if(i==4)l.go(Screen.Search) else l.go(rootTabs[i])
     }
-    Row(
-        mod.widthIn(max=530.dp).fillMaxWidth(1f).navigationBarsPadding().padding(horizontal=13.dp,vertical=9.dp)
-            // Visual scaling only. Glass geometry and AGSL render bounds remain
-            // stable throughout scrolling (no per-frame shader recreation).
-            .graphicsLayer{
-                val s=1f-.065f*compact
-                transformOrigin=TransformOrigin(.5f,1f);scaleX=s;scaleY=s
-            },
-        verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(9.dp)
-    ){
-        Glass(Modifier.weight(1f).height(64.dp),radius=34.dp){
-            BoxWithConstraints(Modifier.fillMaxSize().padding(5.dp).pointerInput(Unit){
-                detectHorizontalDragGestures(
-                    onDragStart={drag=x},onDragCancel={drag=null;heldIndex=null},
-                    onDragEnd={drag?.let{choose(it.roundToInt().coerceIn(0,3))};drag=null;heldIndex=null}
-                ){event,_->
-                    event.consume()
-                    val position=(event.position.x*4f/size.width.coerceAtLeast(1)-.5f).coerceIn(0f,3f)
-                    x=position;drag=position
-                }
-            }){
-                val cell=maxWidth/4
-                val lift=if(l.reduce)0.dp else (6*press).dp
-                val shape=RoundedCornerShape(29.dp)
-                // A single true glass shell is enough; the movable highlight is
-                // deliberately material/tint, not another expensive backdrop blur.
-                Box(Modifier.offset(x=cell*x-lift/2,y=-(press).dp).width(cell+lift).height(maxHeight+(2*press).dp)
-                    .clip(shape).background(Brush.linearGradient(listOf(color.copy(.13f),color.copy(.055f))))
-                    .border(.65.dp,Brush.linearGradient(listOf(Color.White.copy(.68f),color.copy(.11f))),shape))
-                Row(Modifier.fillMaxSize()){
-                    tabs.forEachIndexed{i,t->
-                        val interaction=remember{MutableInteractionSource()}
-                        val held by interaction.collectIsPressedAsState()
-                        LaunchedEffect(held){if(held)heldIndex=i else if(heldIndex==i)heldIndex=null}
-                        val iconScale by animateFloatAsState(
-                            if(l.reduce)1f else if(held).90f else if(i==x.roundToInt())1.04f else 1f,
-                            if(l.reduce)snap()else spring(.97f,570f),label="导航图标")
-                        val active=i==x.roundToInt()
-                        val c=if(active)color else MaterialTheme.colorScheme.onBackground
-                        Column(
-                            Modifier.weight(1f).fillMaxHeight().clip(CircleShape)
-                                .clickable(interactionSource=interaction,indication=null){choose(i)},
-                            horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.Center,
-                        ){
-                            val iconModifier=Modifier.size(23.dp).graphicsLayer{scaleX=iconScale;scaleY=iconScale}
-                            if(i==3)GearGlyph(c,iconModifier)
-                            else Icon(t.first,null,tint=c,modifier=iconModifier)
-                            Spacer(Modifier.height(2.dp))
-                            Text(t.second,fontSize=11.sp,lineHeight=13.sp,color=c,fontWeight=if(active)FontWeight.SemiBold else FontWeight.Medium)
-                        }
-                    }
+    BoxWithConstraints(Modifier.fillMaxSize().padding(5.dp).pointerInput(count){
+        detectHorizontalDragGestures(
+            onDragStart={drag=x},onDragCancel={drag=null;heldIndex=null},
+            onDragEnd={drag?.let{choose(it.roundToInt().coerceIn(0,count-1))};drag=null;heldIndex=null}
+        ){event,_->
+            event.consume()
+            val position=(event.position.x*count/size.width.coerceAtLeast(1)-.5f).coerceIn(0f,(count-1).toFloat())
+            x=position;drag=position
+        }
+    }){
+        val cell=maxWidth/count
+        val lift=if(l.reduce)0.dp else (6*press).dp
+        val shape=RoundedCornerShape(29.dp)
+        Box(Modifier.offset(x=cell*x.coerceIn(0f,(count-1).toFloat())-lift/2,y=-(press).dp)
+            .width(cell+lift).height(maxHeight+(2*press).dp)
+            .clip(shape).background(Brush.linearGradient(listOf(color.copy(.13f),color.copy(.055f))))
+            .border(.65.dp,Brush.linearGradient(listOf(Color.White.copy(.68f),color.copy(.11f))),shape))
+        Row(Modifier.fillMaxSize()){
+            tabs.forEachIndexed{i,t->
+                val interaction=remember{MutableInteractionSource()}
+                val held by interaction.collectIsPressedAsState()
+                LaunchedEffect(held){if(held)heldIndex=i else if(heldIndex==i)heldIndex=null}
+                val iconScale by animateFloatAsState(
+                    if(l.reduce)1f else if(held).90f else if(i==x.roundToInt())1.04f else 1f,
+                    if(l.reduce)snap()else spring(.97f,570f),label="导航图标")
+                val active=i==x.roundToInt()
+                val c=if(active)color else MaterialTheme.colorScheme.onBackground
+                Column(Modifier.weight(1f).fillMaxHeight().clip(CircleShape)
+                    .clickable(interactionSource=interaction,indication=null){choose(i)},
+                    horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.Center){
+                    val iconModifier=Modifier.size(23.dp).graphicsLayer{scaleX=iconScale;scaleY=iconScale}
+                    if(i==3)GearGlyph(c,iconModifier) else Icon(t.first,null,tint=c,modifier=iconModifier)
+                    Spacer(Modifier.height(2.dp))
+                    Text(t.second,fontSize=11.sp,lineHeight=13.sp,color=c,
+                        fontWeight=if(active)FontWeight.SemiBold else FontWeight.Medium,maxLines=1)
                 }
             }
-        }
-        Glass(Modifier.size(58.dp),radius=31.dp){
-            Tool(Icons.Rounded.Search,"搜索",Modifier.align(Alignment.Center)){l.go(Screen.Search)}
         }
     }
 }

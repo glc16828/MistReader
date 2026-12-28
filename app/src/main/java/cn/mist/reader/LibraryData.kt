@@ -19,7 +19,35 @@ data class BookMeta(
     val chapterCount: Int = 0,
     val unread: Int = 0,
     val known: Set<String> = emptySet(),
+    /** Historical IDs prevent a transient partial catalog from appearing as a new release later. */
+    val seen: Set<String> = emptySet(),
+    /** Confirmed newly observed chapters; not the entire unread back-catalog. */
+    val updates: Set<String> = emptySet(),
 )
+
+internal fun BookMeta.unreadUpdateCount(): Int = (updates - read).size
+
+internal fun catalogObservation(old: BookMeta, keys: Set<String>, trackNew: Boolean): BookMeta {
+    val clean = keys.filter { it.isNotBlank() }.toSet()
+    // Empty or failed directory reads never replace a last-known valid catalog.
+    if (clean.isEmpty()) return old
+    val previouslySeen = old.seen + old.known
+    val added = if (trackNew && previouslySeen.isNotEmpty()) clean - previouslySeen else emptySet()
+    return old.copy(
+        known = clean,
+        seen = previouslySeen + clean,
+        chapterCount = clean.size,
+        unread = (clean - old.read).size,
+        updates = (old.updates + added) - old.read,
+    )
+}
+
+
+internal fun <T> rotateShelfBatch(books: List<T>, cursor: Int, max: Int): List<T> {
+    if(books.isEmpty() || max<=0)return emptyList()
+    val start=cursor.coerceAtLeast(0)%books.size
+    return List(minOf(max,books.size)){books[(start+it)%books.size]}
+}
 
 fun chapterKey(chapter: Chapter) = chapter.url.ifBlank { chapter.name }
 
@@ -28,7 +56,13 @@ data class SourceHealth(val status: String, val detail: String = "", val ms: Lon
 /** New, compatible user-imported sources are enabled; preserve existing user choices. */
 fun mergeImportedSources(old:List<Provider>,incoming:List<Provider>):List<Provider> {
     val byId=old.associateBy { it.id }.toMutableMap()
-    incoming.forEach { p -> byId[p.id]=p.copy(active=byId[p.id]?.active ?: true) }
+    val byRemote=old.associateBy { it.remoteIdentity }
+    incoming.forEach { p ->
+        val previous=byId[p.id] ?: byRemote[p.remoteIdentity]
+        val retained=p.copy(active=previous?.active ?: true,
+            stableId=previous?.id?.takeIf { it!=p.remoteIdentity && p.validStableSourceId(it) })
+        byId[retained.id]=retained
+    }
     return byId.values.toList()
 }
 
@@ -41,7 +75,9 @@ fun mergeMigratedMeta(old:BookMeta?,existing:BookMeta?,mappedRead:Set<String>,kn
     val read=mappedRead+existing?.read.orEmpty()
     return (existing ?: old ?: BookMeta()).copy(
         categories=(existing?.categories.orEmpty()+old?.categories.orEmpty()).distinct(),
-        read=read,known=known,chapterCount=known.size,unread=(known-read).size)
+        read=read,known=known,chapterCount=known.size,unread=(known-read).size,
+        seen=existing?.seen.orEmpty()+existing?.known.orEmpty()+known,
+        updates=existing?.updates.orEmpty().intersect(known)-read)
 }
 
 
@@ -101,7 +137,9 @@ fun validatedProviderRecords(root: JsonArray): List<Provider> = root.map { node 
         require(v.isJsonPrimitive && v.asJsonPrimitive.isString) { "图源规则格式有误" }
         k to v.asString
     }
-    val p=Provider(rules)
+    val plain=Provider(rules)
+    val stored=item.get("stableId")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString
+    val p=plain.copy(stableId=stored?.takeIf { plain.validStableSourceId(it) && it!=plain.remoteIdentity })
     require(p.name.isNotBlank()) { "发现空名称图源" }
     p.copy(active=item.get("active")?.asBoolean==true && runCatching { p.usable }.getOrDefault(false))
 }.distinctBy { it.id }
@@ -158,7 +196,9 @@ fun validatedBackup(json: String): ReaderBackup {
         val read = m.read.filter { it.isNotBlank() }.toSet()
         val known = m.known.filter { it.isNotBlank() }.toSet()
         BookMeta(clean, m.status.takeIf { it in listOf("待看","在看","已完结") } ?: "待看",
-            read, known.size, (known - read).size, known)
+            read, known.size, (known - read).size, known,
+            m.seen.filter { it.isNotBlank() }.toSet() + known,
+            (m.updates.filter { it.isNotBlank() }.toSet().intersect(m.seen + known)) - read)
     }
     return ReaderBackup(
         providers=src, shelf=books, history=spots(parsed.history), marks=spots(parsed.marks),

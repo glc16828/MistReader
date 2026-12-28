@@ -23,19 +23,24 @@ class RecommendationBackendTest {
         withTimeout(5_000) { while(controller.loading) delay(5) }
     }
 
-    @Test fun plannerUsesOnlyRealRecommendationThenSearchFallbackAndPrioritizesHealthy()=runBlocking {
+    @Test fun plannerUsesOnlyExplicitFeedsAndPrioritizesHealthy()=runBlocking {
         val a=source(0,"ruleFindUrl" to "分类::/genre\n月榜::/rank")
         val b=source(1,"ruleRecommendUrl" to "/rec")
         val c=source(2,"ruleRecommendUrl" to "/rec")
         val d=source(3,"ruleRecommendUrl" to "/rec").copy(active=false)
         val plan=buildHomeRecommendationPlan(listOf(a,b,c,d),mapOf(c.id to 10))
-        assertEquals(listOf(c.id,b.id),plan.explicit.map{it.provider.id})
-        assertTrue(plan.explicit.all{it.rule?.kind==DiscoveryKind.Recommendation})
-        assertEquals(listOf(c.id,a.id,b.id),plan.fallback.map{it.provider.id})
-        assertTrue(plan.fallback.all{it.rule==null})
+        assertEquals(listOf(c.id,a.id,b.id),plan.explicit.map{it.provider.id})
+        assertEquals(listOf(DiscoveryKind.Recommendation,DiscoveryKind.Ranking,DiscoveryKind.Recommendation),
+            plan.explicit.map{it.rule?.kind})
+        assertEquals(listOf(a.id),plan.fallback.map{it.provider.id})
+        assertTrue(plan.fallback.all{it.rule?.kind==DiscoveryKind.Category})
+        val searchOnly=buildHomeRecommendationPlan(listOf(source(50)))
+        assertTrue(searchOnly.explicit.isEmpty()&&searchOnly.fallback.isEmpty())
+        val adult=source(80,"bookSourceGroup" to "R18","ruleRecommendUrl" to "/rec")
+        assertTrue(buildHomeRecommendationPlan(listOf(adult)).explicit.isEmpty())
     }
 
-    @Test fun fallbackWalksPastFirstThreeAndStopsWithSuccessfulRowsOnly()=runBlocking {
+    @Test fun realFeedsWalkPastFirstThreeAndPublishSuccessfulRowsOnly()=runBlocking {
         val sources=(0..30).map(::sourceSimple)
         val calls=mutableListOf<String>()
         val controller=DiscoveryController(this, fetch={ task ->
@@ -45,13 +50,13 @@ class RecommendationBackendTest {
         },debounceMs=0)
         controller.sourcesChanged(sources)
         await(controller)
-        assertEquals(HOME_RECOMMENDATION_TARGET,controller.sections.size)
-        assertTrue(controller.sections.all{it.books.isNotEmpty() && it.searchFallback && it.error==null})
+        assertTrue(controller.sections.size in HOME_RECOMMENDATION_TARGET..HOME_CACHE_ENTRIES)
+        assertTrue(controller.sections.all{it.books.isNotEmpty() && !it.searchFallback && it.error==null})
         assertTrue(controller.sections.none { it.providerId in sources.take(3).map{p->p.id} })
         assertTrue(calls.size>3 && calls.size<=HOME_REQUEST_LIMIT)
     }
 
-    private fun sourceSimple(i:Int)=source(i)
+    private fun sourceSimple(i:Int)=source(i,"ruleRecommendUrl" to "/rec")
 
     @Test fun boundedBatchesOnTotalFailureAndNoFirstLaunchNetwork()=runBlocking {
         var calls=0
@@ -79,7 +84,7 @@ class RecommendationBackendTest {
     @Test fun persistedGoodResultsSurviveTimeoutButNotDisableEditOrExpiry()=runBlocking {
         var clock=100_000L
         var disk="[]"
-        val a=source(8)
+        val a=sourceSimple(8)
         val first=DiscoveryController(this,fetch={result(it)},now={clock},debounceMs=0,
             readCache={disk},writeCache={disk=it})
         first.sourcesChanged(listOf(a));await(first)
@@ -107,6 +112,68 @@ class RecommendationBackendTest {
             debounceMs=0,readCache={disk},writeCache={disk=it})
         expired.sourcesChanged(listOf(a));await(expired)
         assertTrue(expired.sections.isEmpty())
+    }
+
+    @Test fun exactTitleAndAuthorMergeConservativelyAndKeepAlternatives() {
+        val a=sourceSimple(10);val b=sourceSimple(11)
+        fun book(p:Provider,path:String,title:String,author:String,cover:String="")=Book(
+            p.id+path,title,p.name,cover,sid=p.id,url="https://fixture.invalid/$path",author=author)
+        val first=book(a,"a","同一漫画","作者","https://fixture.invalid/a.jpg")
+        val same=book(b,"b"," 同一漫画 ","作者")
+        val differentAuthor=book(b,"c","同一漫画","别人")
+        val noAuthorA=book(a,"d","缺少作者","")
+        val noAuthorB=book(b,"e","缺少作者","")
+        val adult=book(a,"f","成人向","作者")
+        val rec=DiscoverySection("rec",a.id,a.name,"官方推荐",DiscoveryKind.Recommendation,
+            books=listOf(first,first,noAuthorA,adult))
+        val rank=DiscoverySection("rank",b.id,b.name,"站点排行",DiscoveryKind.Ranking,
+            books=listOf(same,differentAuthor,noAuthorB))
+        val merged=aggregateHomeBooks(listOf(rec,rank))
+        assertEquals(4,merged.size)
+        assertEquals(first,merged.first().book)
+        assertEquals(listOf(same),merged.first().alternatives)
+        assertEquals(DiscoveryKind.Recommendation,merged.first().kind)
+        assertEquals(DiscoveryKind.Ranking,merged[2].kind)
+        assertEquals(merged.map{it.key}.distinct().size,merged.size)
+        assertTrue(aggregateHomeBooks(listOf(rec.copy(searchFallback=true))).isEmpty())
+    }
+
+    @Test fun refreshPublishesOnceInStablePlanOrderAndRotatesBeyondFirstBudget()=runBlocking {
+        var clock=100_000L
+        val sources=(0..40).map(::sourceSimple)
+        val seen=mutableListOf<String>()
+        val controller=DiscoveryController(this,fetch={task->
+            seen+=task.provider.id
+            delay(if(task.provider.id==sources[0].id)25 else 3)
+            result(task)
+        },now={clock},debounceMs=0)
+        controller.sourcesChanged(sources);await(controller)
+        val previous=controller.sections.map{it.providerId}
+        assertEquals(sources.take(previous.size).map{it.id},previous)
+        val firstCalls=seen.toSet()
+        clock+=60*60*1000
+        controller.refresh()
+        delay(10)
+        assertEquals(previous,controller.sections.map{it.providerId}) // no completion-order mutation
+        await(controller)
+        assertTrue(seen.any{it !in firstCalls})
+        assertTrue(controller.sections.isNotEmpty())
+    }
+
+    @Test fun failedRecommendationDoesNotCooldownIndependentRankingCapability()=runBlocking {
+        val a=source(19,"ruleRecommendUrl" to "/rec","ruleRankUrl" to "/rank")
+        val kinds=mutableListOf<DiscoveryKind?>()
+        val controller=DiscoveryController(this,fetch={task->
+            kinds+=task.rule?.kind
+            if(task.rule?.kind==DiscoveryKind.Recommendation)throw IOException("HTTP 403")
+            result(task)
+        },debounceMs=0)
+        controller.sourcesChanged(listOf(a));await(controller)
+        assertEquals(listOf(DiscoveryKind.Recommendation,DiscoveryKind.Ranking),kinds)
+        assertEquals(DiscoveryKind.Ranking,controller.sections.single().kind)
+        assertEquals("站点榜单",homeFeedHeading(controller.sections.single().kind))
+        assertEquals("最近更新",homeFeedHeading(DiscoveryKind.Updates))
+        assertEquals("站点发现",homeFeedHeading(DiscoveryKind.Category))
     }
 
     @Test fun localizedTransportFailuresAndRuleFailureRemainDistinct(){

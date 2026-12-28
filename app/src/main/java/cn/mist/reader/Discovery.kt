@@ -73,7 +73,7 @@ internal suspend fun buildDiscoveryPlan(enabled: List<Provider>): DiscoveryPlan 
 }
 
 
-// The discovery page is now a website directory. Only Home requests recommendation content.
+// The source tab is independent of Home: recommendation work only starts when Home is visible.
 internal const val HOME_RECOMMENDATION_TARGET = 4
 internal const val HOME_REQUEST_LIMIT = 16
 internal const val HOME_EXPLICIT_LIMIT = 8
@@ -84,7 +84,7 @@ private const val HOME_CACHE_FRESH = 30 * 60 * 1000L
 private const val HOME_FAILURE_COOLDOWN = 3 * 60 * 1000L
 private const val HOME_HARD_FAILURE_COOLDOWN = 30 * 60 * 1000L
 private const val HOME_REFRESH_INTERVAL = 15 * 1000L
-private const val HOME_REQUEST_TIMEOUT = 15 * 1000L
+private const val HOME_REQUEST_TIMEOUT = 12 * 1000L
 
 /** Return localized transport diagnostics without echoing raw server URLs, credentials or stack traces. */
 internal fun sourceDiagnostic(message: String?): String {
@@ -113,12 +113,68 @@ internal fun sourceDiagnostic(message: String?): String {
     }
 }
 
+/** Suppress explicitly marked adult sources/works from the default public-facing feed.
+ * This is metadata filtering, not image classification or an age-rating guarantee. */
+private val adultLabel=Regex("""(?i)18\s*\+|r[ -]?18|nsfw|hentai|adult[ -]?manga|成人|色情|污漫|色漫|限制级|限制級|十八禁|🔞|成人向""")
+private fun normalizedMetadata(value:String)=java.text.Normalizer.normalize(value,java.text.Normalizer.Form.NFKC)
+internal fun homeSafeSource(p:Provider):Boolean = !adultLabel.containsMatchIn(normalizedMetadata(
+    listOf(p.name,p["bookSourceGroup"],p["bookSourceType"],p["sourceRemark"]).joinToString(" ")))
+private fun homeSafeBook(book:Book):Boolean =
+    book.title.isNotBlank() && book.url.isNotBlank() && book.sid.isNotBlank() && book.id !in setOf("s0","s1","s2") &&
+        !adultLabel.containsMatchIn(normalizedMetadata(listOf(book.title,book.source,book.intro).joinToString(" ")))
+
+internal data class HomeFeedBook(val key:String, val book:Book, val alternatives:List<Book>, val kind:DiscoveryKind)
+private fun canonicalWorkField(s:String)=normalizedMetadata(s).trim().replace(Regex("""\s+""")," ").lowercase(java.util.Locale.ROOT)
+private fun exactWorkKey(book:Book):String? {
+    val title=canonicalWorkField(book.title)
+    val author=canonicalWorkField(book.author)
+    return if(title.isNotBlank() && author.isNotBlank() && author !in setOf("未知","佚名","unknown","匿名","-","无","n/a"))
+        stableRulesFingerprint(mapOf("title" to title,"author" to author)) else null
+}
+private fun kindPriority(kind:DiscoveryKind)=when(kind){
+    DiscoveryKind.Recommendation->0
+    DiscoveryKind.Ranking->1
+    DiscoveryKind.Updates->2
+    else->3
+}
+
+/** Stable, conservative identity. Same URL is a duplicate; cross-source works merge
+ * only when nonempty normalized title AND author agree. No fuzzy same-title matching. */
+internal fun aggregateHomeBooks(sections:List<DiscoverySection>):List<HomeFeedBook>{
+    data class Cluster(val key:String,val books:MutableList<Book>,var kind:DiscoveryKind)
+    val byWork=mutableMapOf<String,Cluster>()
+    val byUrl=mutableMapOf<Pair<String,String>,Cluster>()
+    val ordered=mutableListOf<Cluster>()
+    for(section in sections) {
+        if(section.loading || section.error!=null || section.searchFallback || adultLabel.containsMatchIn(normalizedMetadata(section.title)))continue
+        for(book in section.books) {
+            if(book.sid!=section.providerId || !homeSafeBook(book))continue
+            val urlKey=book.sid to book.url
+            val workKey=exactWorkKey(book)
+            val existing=byUrl[urlKey] ?: workKey?.let{byWork[it]}
+            val group=existing ?: Cluster(workKey ?: stableRulesFingerprint(mapOf("sid" to book.sid,"url" to book.url)),
+                mutableListOf(),section.kind).also{ordered+=it}
+            // Preserve the first real representative, prefer an actual cover if it was absent.
+            val previous=group.books.indexOfFirst{it.sid==book.sid && it.url==book.url}
+            if(previous<0)group.books+=book
+            else if(group.books[previous].cover.isBlank()&&book.cover.isNotBlank())group.books[previous]=book
+            byUrl[urlKey]=group
+            workKey?.let{byWork.putIfAbsent(it,group)}
+            if(kindPriority(section.kind)<kindPriority(group.kind))group.kind=section.kind
+        }
+    }
+    return ordered.mapNotNull{group->
+        val primary=group.books.firstOrNull{it.cover.isNotBlank()} ?: group.books.firstOrNull() ?: return@mapNotNull null
+        HomeFeedBook(group.key,primary,group.books.filter{it.sid!=primary.sid||it.url!=primary.url},group.kind)
+    }
+}
+
 internal data class RecommendationCacheEntry(
     val fingerprint: String,
     val section: DiscoverySection,
 )
 
-/** Persist a small number of real results, never the provider rule maps. */
+/** Old 3.4 keyword-search snapshots are deliberately invalidated. */
 internal fun decodeRecommendationCache(raw: String): List<RecommendationCacheEntry> {
     if (raw.length > 800_000) return emptyList()
     return runCatching {
@@ -126,16 +182,16 @@ internal fun decodeRecommendationCache(raw: String): List<RecommendationCacheEnt
             Array<RecommendationCacheEntry>::class.java).orEmpty()
         parsed.filter { row ->
             runCatching { row.fingerprint.length == 64 && row.section.books.isNotEmpty() &&
-                row.section.books.size <= HOME_BOOK_LIMIT && row.section.providerId.isNotBlank() &&
-                (row.section.kind == DiscoveryKind.Recommendation || row.section.searchFallback) }.getOrDefault(false)
+                row.section.books.size <= HOME_BOOK_LIMIT && row.section.books.all(::homeSafeBook) && row.section.providerId.isNotBlank() &&
+                !row.section.searchFallback && row.section.title.isNotBlank() && row.section.kind in DiscoveryKind.entries }.getOrDefault(false)
         }.take(HOME_CACHE_ENTRIES)
     }.getOrDefault(emptyList())
 }
 
 internal fun encodeRecommendationCache(entries: List<RecommendationCacheEntry>): String {
-    val accepted=entries.take(HOME_CACHE_ENTRIES).map { row ->
-        row.copy(section=row.section.copy(books=row.section.books.take(HOME_BOOK_LIMIT),loading=false,error=null))
-    }.toMutableList()
+    val accepted=entries.filter{!it.section.searchFallback}.take(HOME_CACHE_ENTRIES).map { row ->
+        row.copy(section=row.section.copy(books=row.section.books.filter(::homeSafeBook).take(HOME_BOOK_LIMIT),loading=false,error=null))
+    }.filter{it.section.books.isNotEmpty()}.toMutableList()
     val gson=com.google.gson.Gson()
     while(accepted.isNotEmpty()){
         val text=gson.toJson(accepted)
@@ -147,28 +203,28 @@ internal fun encodeRecommendationCache(entries: List<RecommendationCacheEntry>):
 
 internal data class HomeRecommendationPlan(val explicit: List<DiscoveryTask>, val fallback: List<DiscoveryTask>)
 
-/** First one actual recommendation feed per source. The fallback is an ordinary search, never a fake ranking. */
+/** Candidate tasks correspond to actual declared feed endpoints. The fallback is
+ * explicitly provided browse/category data; never a fixed keyword or fake ranking. */
 internal suspend fun buildHomeRecommendationPlan(
     enabled: List<Provider>, priority: Map<String,Int> = emptyMap(),
 ): HomeRecommendationPlan {
-    val sorted = enabled.filter { it.active }.distinctBy { it.id }
+    val sorted = enabled.filter { it.active && homeSafeSource(it) }.distinctBy { it.id }
         .sortedByDescending { priority[it.id] ?: 0 }
-    val explicit = mutableListOf<DiscoveryTask>()
-    for (provider in sorted) {
+    val explicit=mutableListOf<DiscoveryTask>()
+    val fallback=mutableListOf<DiscoveryTask>()
+    for(provider in sorted) {
         currentCoroutineContext().ensureActive()
-        discoveryFeeds(provider).firstOrNull { it.kind == DiscoveryKind.Recommendation }?.let {
-            explicit += DiscoveryTask(provider,it)
-        }
+        val rules=discoveryFeeds(provider).filter{!adultLabel.containsMatchIn(normalizedMetadata(it.title))}
+        rules.filter{kindPriority(it.kind)<3}.distinctBy{it.kind}.sortedBy{kindPriority(it.kind)}
+            .forEach{explicit+=DiscoveryTask(provider,it)}
+        // One browse entry per source is plenty; users can inspect the remaining categories in 图源.
+        rules.firstOrNull{kindPriority(it.kind)==3}?.let{fallback+=DiscoveryTask(provider,it)}
     }
-    return HomeRecommendationPlan(explicit,sorted.map { DiscoveryTask(it,null) })
+    return HomeRecommendationPlan(explicit,fallback)
 }
 
-/**
- * Activity scoped; all state writes occur in the caller's Main scope. Bounded batches
- * progressively fill Home with verified nonempty feeds; failing sources never appear
- * as broken cards. Last-known-good data is retained for at most 48 hours and is tied
- * to an exact source-rule fingerprint, including across restarts.
- */
+/** All writes happen on the caller's Main scope. Refresh results are staged in
+ * plan order and committed once; old successful content stays visible on failure. */
 internal class DiscoveryController(
     private val scope: CoroutineScope,
     private val fetch: suspend (DiscoveryTask) -> List<Book>,
@@ -182,6 +238,9 @@ internal class DiscoveryController(
     private val fingerprints=mutableMapOf<String,String>()
     private val cache=linkedMapOf<String,RecommendationCacheEntry>()
     private val cooldown=mutableMapOf<String,Long>()
+    // Least-recently-attempted rotation across refreshes, by feed capability (not entire source).
+    private val lastAttempt=mutableMapOf<String,Long>()
+    private var attemptSequence=0L
     private var cacheLoaded=false
     private var homeVisible=true
     private var needsLoad=true
@@ -201,38 +260,35 @@ internal class DiscoveryController(
     private fun valid(row:RecommendationCacheEntry, clock:Long):Boolean =
         fingerprints[row.section.providerId]==row.fingerprint &&
             clock>=row.section.updatedAt && clock-row.section.updatedAt<=HOME_CACHE_MAX_AGE &&
-            row.section.books.isNotEmpty()
+            !row.section.searchFallback && row.section.books.any(::homeSafeBook) &&
+            !adultLabel.containsMatchIn(normalizedMetadata(row.section.title))
 
     private fun persist() {
-        val rows=cache.values.sortedByDescending { it.section.updatedAt }
-        runCatching { writeCache(encodeRecommendationCache(rows)) }
+        runCatching { writeCache(encodeRecommendationCache(cache.values.toList())) }
     }
 
     private fun publish() {
         cache.entries.removeAll { !valid(it.value,now()) }
-        sections=cache.values.sortedWith(compareBy<RecommendationCacheEntry>{it.section.searchFallback}
-                .thenByDescending{it.section.updatedAt})
-            .map { it.section.copy(loading=false,error=null) }
-            .distinctBy { it.providerId }.take(HOME_RECOMMENDATION_TARGET)
+        // Linked insertion order is retained across successful refreshes and restarts.
+        // Never sort cards by the request that happened to finish last.
+        sections=cache.values.map { it.section.copy(books=it.section.books.filter(::homeSafeBook),loading=false,error=null) }
         status = when {
             sourceSnapshot.isEmpty() -> "请先导入并启用图源。"
             sections.isEmpty() && loading -> "正在寻找可用图源…"
-            sections.isEmpty() -> "暂未取得推荐内容，请稍后刷新或搜索漫画。"
-            loading -> "正在补充可用图源内容…"
+            sections.isEmpty() -> "暂无可展示的图源推荐，试试搜索或浏览图源。"
+            loading -> "正在后台更新…"
             else -> ""
         }
     }
 
     fun sourcesChanged(providers:List<Provider>) {
-        val enabled=providers.filter { it.active }.distinctBy { it.id }
+        val enabled=providers.filter { it.active && homeSafeSource(it) }.distinctBy { it.id }
         if(enabled==sourceSnapshot && cacheLoaded)return
         val previous=sourceSnapshot.associateBy { it.id }
         val current=enabled.associateBy { it.id }
-        // Only fingerprint new or changed records; not on repeated enables or progress callbacks.
         fingerprints.keys.retainAll(current.keys)
         for(p in enabled) if(previous[p.id]?.rules != p.rules)
             fingerprints[p.id]=stableRulesFingerprint(p.rules)
-        val changed=(previous.keys+current.keys).filter { previous[it]!=current[it] }.toSet()
         sourceSnapshot=enabled
         if(!cacheLoaded){
             cacheLoaded=true
@@ -241,16 +297,14 @@ internal class DiscoveryController(
             }
         }
         cache.entries.removeAll{!valid(it.value,now())}
-        // Failure cooldowns and attempts are generation-local for an edited/removed source.
-        for(id in changed){cooldown.remove(id)}
+        cooldown.clear()
+        lastAttempt.clear()
         persist()
         needsLoad=true
         publish()
         if(homeVisible) restart(force=false,debounce=true)
     }
 
-    /** Source import and management must not launch recommendation requests. Resume only
-     * on return to Home; cancellation never clears a last-known-good row. */
     fun setHomeVisible(visible:Boolean) {
         if(homeVisible==visible)return
         homeVisible=visible
@@ -261,8 +315,8 @@ internal class DiscoveryController(
             loading=false
             publish()
             persist()
-        } else if(needsLoad || sections.isEmpty() ||
-            sections.any{now()-it.updatedAt>=HOME_CACHE_FRESH}) {
+        } else if(needsLoad || sections.any{now()-it.updatedAt>=HOME_CACHE_FRESH} ||
+            (sections.isEmpty() && sourceSnapshot.isNotEmpty())) {
             restart(force=false,debounce=true)
         }
     }
@@ -297,90 +351,81 @@ internal class DiscoveryController(
                 val plan=withContext(Dispatchers.Default){buildHomeRecommendationPlan(input,priority)}
                 ensureActive()
                 if(gen!=generation)return@launch
-                capableSources=plan.explicit.size
-                load(gen,plan,force)
+                capableSources=(plan.explicit+plan.fallback).map{it.provider.id}.distinct().size
+                val updates=load(plan,force)
+                ensureActive()
+                if(gen!=generation)return@launch
+                // Preserve surviving row order, append newly successful feeds in plan order.
+                cache.putAll(updates)
+                // Evict oldest cached rows when bounded storage is full. The remaining
+                // rows retain their original ordering, not transient completion order.
+                val keep=cache.values.sortedByDescending{it.section.updatedAt}.take(HOME_CACHE_ENTRIES).map{it.section.id}.toSet()
+                cache.keys.retainAll(keep)
             } catch(e:CancellationException){throw e}
-            catch(_:Exception){ /* keep good cache on unexpected errors */ }
+            catch(_:Exception){ /* retain last successful data */ }
             finally {
                 if(gen==generation){loading=false;publish();persist()}
             }
         }
     }
 
-    private suspend fun load(gen:Int,plan:HomeRecommendationPlan,force:Boolean) {
+    private suspend fun load(plan:HomeRecommendationPlan,force:Boolean):Map<String,RecommendationCacheEntry> {
+        val updates=linkedMapOf<String,RecommendationCacheEntry>()
         var budget=HOME_REQUEST_LIMIT
-        val attempted=mutableSetOf<String>()
+        val all=plan.explicit+plan.fallback
+        val ids=all.map{it.id}.toSet()
+        cooldown.keys.retainAll(ids);lastAttempt.keys.retainAll(ids)
         fun fresh(task:DiscoveryTask):Boolean {
             val cached=cache[task.id] ?: return false
             return valid(cached,now()) && now()-cached.section.updatedAt<HOME_CACHE_FRESH
         }
-        fun eligible(task:DiscoveryTask):Boolean {
-            val clock=now()
-            val id=task.provider.id
-            return task.id !in attempted &&
-                (cooldown[id]?.let{clock<it}!=true) &&
-                (force || !fresh(task))
-        }
-        fun explicitGood()=sections.count{!it.searchFallback}
-        // Fetch small batches, no more than three concurrent requests, stopping as soon
-        // as usable rows suffice. Reserve at least half the budget for alternate search.
-        suspend fun phase(tasks:List<DiscoveryTask>, limit:Int, target:()->Boolean) {
-            var remaining=minOf(limit,budget)
-            for (batchStart in tasks.indices step DISCOVERY_WORKERS) {
-                if(remaining<=0 || target()) break
-                // Build next eligible batch from current index; excluded tasks consume no budget.
-                val batch=tasks.drop(batchStart).take(DISCOVERY_WORKERS).filter(::eligible).take(remaining)
-                if(batch.isEmpty())continue
+        fun eligible(task:DiscoveryTask):Boolean =
+            (cooldown[task.id]?.let{now()<it}!=true) && (force || !fresh(task))
+        // Each phase is ordered by least recently attempted. Health/cache priority of
+        // the initial plan breaks ties; unhealthy capability cooldown never hides other endpoints.
+        suspend fun phase(tasks:List<DiscoveryTask>,limit:Int) {
+            val pending=tasks.filter(::eligible).sortedBy{lastAttempt[it.id] ?: -1L}.toMutableList()
+            var remaining=minOf(budget,limit)
+            while(pending.isNotEmpty() && remaining>0) {
+                currentCoroutineContext().ensureActive()
+                val batch=pending.distinctBy{it.provider.id}.take(minOf(DISCOVERY_WORKERS,remaining))
+                pending.removeAll(batch.toSet())
                 remaining-=batch.size;budget-=batch.size
-                attempted+=batch.map{it.id}
-                coroutineScope {
-                    for(task in batch) launch {
-                        val id=task.provider.id
+                for(task in batch)lastAttempt[task.id]=++attemptSequence
+                val responses=coroutineScope{
+                    batch.map{task->async{
                         try {
                             val response=withTimeoutOrNull(HOME_REQUEST_TIMEOUT){fetch(task)}
                                 ?: throw java.io.IOException("Read timed out")
-                            val books=response.filter { it.sid==id && it.title.isNotBlank() && it.url.isNotBlank() }
-                                .distinctBy { it.sid to it.url }.take(HOME_BOOK_LIMIT)
-                            ensureActive()
-                            if(gen!=generation)return@launch
-                            if(books.isNotEmpty()){
-                                val fingerprint=fingerprints[id] ?: return@launch
-                                cache[task.id]=RecommendationCacheEntry(fingerprint,
-                                    task.section().copy(title=task.rule?.title ?: "搜索结果 · 漫画",
-                                        books=books,updatedAt=now()))
-                                cooldown.remove(id)
-                                // Keep only bounded recent entries.
-                                val allowed=cache.values.sortedByDescending { it.section.updatedAt }
-                                    .take(HOME_CACHE_ENTRIES).map{it.section.id}.toSet()
-                                cache.keys.retainAll(allowed)
-                                publish()
-                            }
-                            // An empty explicit feed does not condemn its regular search endpoint.
+                            val books=response.filter{it.sid==task.provider.id&&homeSafeBook(it)}
+                                .distinctBy{it.sid to it.url}.take(HOME_BOOK_LIMIT)
+                            task to Result.success(books)
                         } catch(e:CancellationException){throw e}
-                        catch(e:Exception) {
-                            if(gen!=generation)return@launch
-                            val diagnostic=sourceDiagnostic(e.message)
-                            val hard=diagnostic=="HTTPS 证书验证失败" || diagnostic=="网站拒绝访问"
-                            cooldown[id]=now()+if(hard)HOME_HARD_FAILURE_COOLDOWN else HOME_FAILURE_COOLDOWN
-                            // Never replace an existing successful cache entry with an error.
-                        }
+                        catch(e:Exception){task to Result.failure<List<Book>>(e)}
+                    }}.awaitAll()
+                }
+                for((task,response) in responses) {
+                    val books=response.getOrNull().orEmpty()
+                    if(books.isNotEmpty()) {
+                        val fingerprint=fingerprints[task.provider.id] ?: continue
+                        updates[task.id]=RecommendationCacheEntry(fingerprint,task.section().copy(books=books,updatedAt=now()))
+                        cooldown.remove(task.id)
+                    } else {
+                        val diagnostic=sourceDiagnostic(response.exceptionOrNull()?.message)
+                        val hard=diagnostic=="HTTPS 证书验证失败" || diagnostic=="网站拒绝访问"
+                        cooldown[task.id]=now()+if(hard)HOME_HARD_FAILURE_COOLDOWN else HOME_FAILURE_COOLDOWN
                     }
                 }
+                // Cold start: publish a complete, useful snapshot quickly instead of waiting
+                // through every timeout. The next user refresh rotates through remaining feeds.
+                if(cache.isEmpty() && aggregateHomeBooks(updates.values.map{it.section}).size>=12)return
             }
         }
-        fun needsDisplayedRefresh(tasks:List<DiscoveryTask>) =
-            tasks.any { t->sections.any{it.id==t.id} && eligible(t) }
-        phase(plan.explicit,HOME_EXPLICIT_LIMIT){
-            explicitGood()>=HOME_RECOMMENDATION_TARGET && !needsDisplayedRefresh(plan.explicit)
-        }
-        val fallback=plan.fallback.filter{task->sections.none{it.providerId==task.provider.id && !it.searchFallback}}
-        // If cached rows fill Home, only refresh existing fallback rows; otherwise
-        // walk alternate sources up to the strictly bounded request budget.
-        val toRefresh=if(sections.size>=HOME_RECOMMENDATION_TARGET)
-            fallback.filter{task->sections.any{it.id==task.id}}
-            else fallback
-        phase(toRefresh,budget){
-            sections.size>=HOME_RECOMMENDATION_TARGET && !needsDisplayedRefresh(toRefresh)
-        }
+        // Keep genuine editorial/rank/update content primary. A real site browse
+        // endpoint may supplement it, but is labelled only as 站点发现.
+        phase(plan.explicit,if(plan.fallback.isEmpty())budget else HOME_EXPLICIT_LIMIT)
+        if(aggregateHomeBooks((cache.values+updates.values).map{it.section}).size<12 || cache.isNotEmpty())
+            phase(plan.fallback,budget)
+        return updates
     }
 }

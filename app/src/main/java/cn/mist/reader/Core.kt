@@ -65,13 +65,18 @@ private val providerFieldAliases=mapOf(
 private val explicitCurrentPageMarkers=setOf("-","\"\"","''")
 private val missingRuleMarkers=setOf("","\"\"","''","#","-")
 
-data class Provider(val rules: Map<String, String>, val active: Boolean = false) {
+data class Provider(val rules: Map<String, String>, val active: Boolean = false, val stableId: String? = null) {
     operator fun get(k: String):String = rules[k]?.takeIf { it.isNotBlank() }
         ?: providerFieldAliases[k].orEmpty().firstNotNullOfOrNull { rules[it]?.takeIf(String::isNotBlank) }.orEmpty()
 
     val name get() = this["bookSourceName"]
     val host get() = this["bookSourceUrl"]
-    val id get() = listOf(name, host, this["ruleSearchUrl"]).joinToString("|")
+    val remoteIdentity get() = listOf(name, host, this["ruleSearchUrl"]).joinToString("|")
+    // Subscription updates may replace a search rule. Retain the local identity only
+    // within the exact same named website; never accept arbitrary remote IDs.
+    val id get() = stableId?.takeIf { validStableSourceId(it) } ?: remoteIdentity
+    fun validStableSourceId(value: String): Boolean =
+        value.length in 1..16384 && value.startsWith("$name|$host|")
 
     /** An explicit single-page marker is a native current-catalog URL, not an invented chapter. */
     val contentUrlRule:String get() = this["ruleContentUrl"].let { raw ->
