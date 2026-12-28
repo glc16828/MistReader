@@ -144,7 +144,8 @@ internal fun importSourceBatch(text: String): SourceImportBatch {
         }
         val obj=node.asJsonObject
         val fmt=format(obj)
-        val displayName=(obj.text("bookSourceName") ?: obj.text("sourceName") ?: obj.text("name") ?: "")
+        val displayName=(obj.text("bookSourceName") ?: obj.text("sourceName") ?: obj.text("name") ?:
+            obj.obj("rules")?.text("bookSourceName") ?: obj.obj("rules")?.text("sourceName") ?: "")
             .filterNot(Char::isISOControl).take(100)
         try {
             val p= MistPluginManifest.parse(obj) ?: when(fmt) {
@@ -165,9 +166,12 @@ internal fun importSourceBatch(text: String): SourceImportBatch {
                 else -> error("未知格式或专用脚本，需手动适配")
             }
             require(p.canEnable) {
-                val searchReason=p.searchUnsupportedReason
+                val manifest=MistPluginManifest.ofProvider(p)
+                val searchReason=p.searchUnsupportedReason?.takeIf { manifest==null || SourceCapability.SEARCH in manifest.capabilities }
+                val discoverReason=if(manifest?.capabilities?.contains(SourceCapability.DISCOVER)==true)
+                    "未提供可用的推荐规则，请检查推荐地址、列表、标题与链接" else null
                 val readReason=p.readUnsupportedReason
-                listOfNotNull(searchReason,readReason?.takeUnless { it==searchReason }).joinToString("；").ifBlank { "未提供可用的目录或搜索规则" }
+                listOfNotNull(searchReason,discoverReason,readReason?.takeUnless { it==searchReason }).distinct().joinToString("；").ifBlank { "未提供可用的目录或搜索规则" }
             }
             if (p.id in accepted) {
                 duplicates++

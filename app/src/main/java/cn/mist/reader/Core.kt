@@ -686,6 +686,10 @@ private val discoveryFamilies = listOf(
         listOf("ruleFind","ruleDiscover","ruleDiscovery","ruleExplore"), DiscoveryKind.Other,"发现"),
 )
 private val discoveryUrlKeys = discoveryFamilies.flatMap { it.keys }.toSet()
+// Android uses ICU regex: both literal closing braces must be escaped, even
+// though the desktop Java Pattern tolerates bare ones. Compile once outside
+// the per-feed runCatching so a malformed pattern cannot silently discard every feed.
+private val discoverySearchPlaceholder = Regex("""(?i)searchKey|\{\{\s*key\s*\}\}""")
 private data class NamedDiscovery(val title: String, val rule: String, val kind: DiscoveryKind? = null)
 
 private fun discoveryLabel(raw: String): String = raw.trim().takeIf { label ->
@@ -783,7 +787,7 @@ internal fun discoveryFeeds(s: Provider): List<DiscoveryFeedRule> {
                 if(result.size>=16) return result
                 val address=runCatching {
                     val spec=parseRule(entry.rule)
-                    require(!Regex("(?i)searchKey|\\{\\{\\s*key\\s*}}") .containsMatchIn(spec.expression))
+                    require(!discoverySearchPlaceholder.containsMatchIn(spec.expression))
                     val resolved=searchTemplate(spec.expression,"",1)
                     require(!hasStaticCredential(resolved))
                     absolute(s.host,resolved).also { require(it.isNotBlank()) }
