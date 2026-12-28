@@ -243,8 +243,11 @@ class Main : ComponentActivity() {
                 // A reader disposal and the Home draw can occur in one frame. Reassert on
                 // the next decor frame only if the destination still isn't the reader.
                 window.decorView.postOnAnimation {
-                    if (::lib.isInitialized && lib.screen != Screen.Reader && window.decorView.isAttachedToWindow)
-                        WindowCompat.getInsetsController(window, window.decorView).show(WindowInsetsCompat.Type.systemBars())
+                    if (::lib.isInitialized && lib.screen != Screen.Reader && window.decorView.isAttachedToWindow) {
+                        // API 34+; explicitly refresh decor insets after the reader's edge-to-edge frame.
+                        window.insetsController?.show(WindowInsets.Type.systemBars())
+                        window.decorView.requestApplyInsets()
+                    }
                 }
             }
             lastBarVisibility = hide

@@ -159,24 +159,32 @@ class ImportDeviceTest {
     fun readingKeepsRealStatusBarWhileHidingNavigation() {
         ActivityScenario.launch(Main::class.java).use { activity ->
             await(activity) { it.ready }
+            await(activity) { lib -> lib.host.window.decorView.rootWindowInsets?.isVisible(android.view.WindowInsets.Type.statusBars())==true }
+            var navBefore=false
             activity.onActivity { host ->
-                host.lib.immersive = true
-                host.lib.screen = Screen.Reader
-                host.bars(force = true)
+                navBefore=host.window.decorView.rootWindowInsets?.isVisible(android.view.WindowInsets.Type.navigationBars())==true
+                host.lib.open(stories.first())
             }
+            await(activity) { it.screen==Screen.Detail && !it.busy && it.chapters.isNotEmpty() }
+            activity.onActivity{ it.lib.read(0) }
+            await(activity) { it.screen==Screen.Reader && it.pages.isNotEmpty() && !it.busy }
             await(activity) { lib ->
                 val insets = lib.host.window.decorView.rootWindowInsets
                 insets != null && insets.isVisible(android.view.WindowInsets.Type.statusBars()) &&
                     !insets.isVisible(android.view.WindowInsets.Type.navigationBars())
             }
-            activity.onActivity {
-                it.lib.screen = Screen.Home
-                it.bars(force = true)
-            }
+            activity.onActivity { it.lib.back() }
+            await(activity) { it.screen==Screen.Detail }
+            activity.onActivity { it.lib.back() }
+            await(activity) { it.screen==Screen.Home }
+            // The platform owns the navigation handle, so don't demand that an
+            // emulator with a hidden initial navigation bar suddenly paint one.
             await(activity) { lib ->
-                val insets = lib.host.window.decorView.rootWindowInsets
-                insets != null && insets.isVisible(android.view.WindowInsets.Type.statusBars()) &&
-                    insets.isVisible(android.view.WindowInsets.Type.navigationBars())
+                val window=lib.host.window
+                val insets=window.decorView.rootWindowInsets
+                insets!=null && insets.isVisible(android.view.WindowInsets.Type.statusBars()) &&
+                  window.insetsController?.systemBarsBehavior==android.view.WindowInsetsController.BEHAVIOR_DEFAULT &&
+                  (!navBefore||insets.isVisible(android.view.WindowInsets.Type.navigationBars()))
             }
         }
     }
