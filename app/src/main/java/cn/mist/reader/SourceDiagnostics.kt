@@ -50,3 +50,46 @@ internal object SourceNetworkTrace {
         sink.get()?.invoke("选择器匹配 $matched 项 · 有效 $valid 项 · 返回 $returned 项")
     }
 }
+
+/** User-visible import audit stores bounded summaries only, never source rule payloads or addresses. */
+data class SourceImportAuditEntry(val index:Int,val name:String,val format:String,val result:String,val detail:String)
+data class SourceImportAudit(val time:Long,val phase:String,val summary:String,val total:Int,
+    val entries:List<SourceImportAuditEntry>)
+
+internal fun auditText(raw:String,limit:Int):String =
+    Regex("(?i)https?://[^\\s；，]+|Bearer[ \\t]+[^\\s；，]+")
+        .replace(raw.filterNot(Char::isISOControl),"[已隐藏]").take(limit)
+
+internal fun importAudit(report:SourceImportBatch,existing:List<Provider>,time:Long,phase:String):SourceImportAudit {
+    val accepted=report.accepted.map { p ->
+        val format=p["sourceImportFormat"].ifBlank{if(p["mistPluginId"].isNotBlank())"雾漫插件" else "原生规则"}
+        SourceImportAuditEntry(report.itemIndices[p.id] ?: 0,auditText(p.name,100),auditText(format,50),
+            if(p.usable)"可导入" else "仅资料",
+            "搜索 ${if(p.searchUsable)"支持" else "无"} · 发现 ${if(p.discoveryUsable)"支持" else "无"} · 目录 ${if(p.catalogUsable)"支持" else "无"} · 画页 ${if(p.readUsable)"支持" else "无"}")
+    }
+    val rejected=report.rejected.map { i -> SourceImportAuditEntry(i.index,auditText(i.name,100),auditText(i.format,50),
+        "待适配",auditText(i.reason,220)) }
+    return SourceImportAudit(time,phase,auditText(report.summary(existing),300),report.total,
+        (accepted+rejected).sortedBy{it.index}.take(1000))
+}
+
+internal fun validatedImportAudit(raw:String?):List<SourceImportAudit> = runCatching {
+    val root=com.google.gson.JsonParser.parseString(raw ?: "[]")
+    if(!root.isJsonArray)return@runCatching emptyList()
+    root.asJsonArray.take(5).mapNotNull { node ->
+        runCatching {
+            val o=node.asJsonObject
+            val phase=o.get("phase").asString
+            if(phase !in setOf("预览","已保存","已取消","失败","订阅刷新"))return@mapNotNull null
+            val entries=o.getAsJsonArray("entries").take(1000).mapNotNull { item -> runCatching {
+                val a=item.asJsonObject
+                val result=a.get("result").asString
+                if(result !in setOf("可导入","仅资料","待适配"))null
+                else SourceImportAuditEntry(a.get("index").asInt.coerceIn(0,12000),auditText(a.get("name").asString,100),
+                    auditText(a.get("format").asString,50),result,auditText(a.get("detail").asString,220))
+            }.getOrNull() }
+            SourceImportAudit(o.get("time").asLong.coerceAtLeast(0),phase,auditText(o.get("summary").asString,300),
+                o.get("total").asInt.coerceIn(0,12000),entries)
+        }.getOrNull()
+    }
+}.getOrDefault(emptyList())

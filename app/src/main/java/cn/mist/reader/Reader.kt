@@ -88,8 +88,9 @@ fun Detail(l: Library) {
                 if (has) Icons.Rounded.Check else Icons.Rounded.Add,
                 if (has) "移出书架" else "加入书架",
             ) {
-                if (has && b.local) l.sheet = "local" else l.favorite()
+                l.favorite()
             }
+            if (b.local) Bubble(Icons.Rounded.DeleteOutline, "删除本地副本") { l.sheet = "local" }
         }
         LazyVerticalGrid(
             GridCells.Adaptive(103.dp),
@@ -249,40 +250,8 @@ fun ReaderOptions(l: Library, perBook: Boolean = false) {
     if (perBook) Option("此作品独立设置", state.independent, "仅当前作品使用独立的阅读设置") {
         enableIndependentReaderProfile(l, it)
     }
-    if (perBook) {
-        Small("屏幕方向")
-        Filters(listOf("跟随系统", "固定竖屏", "固定横屏"), p.orientation) {
-            changeReaderProfile(l) { old -> old.copy(orientation = it) }
-        }
-    }
-    Small("阅读亮度")
-    Filters(listOf("跟随系统", "手动"), if (p.light == 2) 1 else 0) {
-        changeReaderProfile(l) { old -> old.copy(light = if (it == 1) 2 else 1) }
-    }
-    if (p.light == 2) {
-        var manual by remember(p.manual) { mutableFloatStateOf(p.manual) }
-        Row(verticalAlignment=Alignment.CenterVertically) {
-            Box(Modifier.weight(1f)) {
-                LiquidSlider(manual, { manual = it; l.manual = it }, valueRange = .025f..1f,
-                    onValueChangeFinished = { changeReaderProfile(l) { old -> old.copy(manual = manual) } })
-            }
-            Text("${(manual*100).roundToInt()}%",fontSize=12.sp,modifier=Modifier.padding(start=8.dp))
-        }
-    }
-    Small("屏幕常亮")
-    Filters(listOf("自动", "始终", "关闭"), p.stayAwake) {
-        changeReaderProfile(l) { old -> old.copy(stayAwake = it) }
-    }
-    Small("阅读方式")
-    Filters(listOf("条漫滚动", "左→右翻页", "右→左翻页"), readerModeChoice(p.mode)) {
-        changeReaderProfile(l) { old -> old.copy(mode = readerModeFromChoice(it)) }
-    }
     Option("智能裁白边", p.crop, "仅裁切连续纯色边缘，保留画面内容") {
         changeReaderProfile(l) { old -> old.copy(crop = it) }
-    }
-    Small("阅读背景")
-    Filters(listOf("自动", "纯黑", "纯白"), when(p.background){0->1;1->2;else->0}) {
-        changeReaderProfile(l) { old -> old.copy(background = when(it){1->0;2->1;else->2}) }
     }
     Small("自动衔接下一话 · 缓存后两话 · 遵守系统流量节省")
     var advanced by rememberSaveable { mutableStateOf(false) }
@@ -313,13 +282,6 @@ fun ReaderDialogs(l: Library) {
                     Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    if (l.mode == 0) {
-                        Small("自动滚动")
-                        Filters(listOf("关闭", "慢速", "中速", "快速"), l.autoScroll) {
-                            l.autoScroll = it
-                            if (it > 0) dismiss()
-                        }
-                    }
                     if (l.pages.isNotEmpty() && l.part in l.chapters.indices) {
                         val marked = l.marks.any { it.book.id == b.id &&
                             chapterKey(it.chapter) == chapterKey(l.chapters[l.part]) && it.page == l.pos }
@@ -333,10 +295,13 @@ fun ReaderDialogs(l: Library) {
                     if (b.sid.isNotBlank() && !l.offlineOnly) Link("下载章节") { l.sheet = "download" }
                 }
             }
-        "reader-mode" -> Panel("阅读方式", dismiss) {
+        "reader-mode" -> Panel("横向翻页方向", dismiss) {
             val profile=readerState(l).profile
-            Filters(listOf("条漫滚动","左→右翻页","右→左翻页"),readerModeChoice(profile.mode)){
-                changeReaderProfile(l){ old -> old.copy(mode=readerModeFromChoice(it)) }
+            Filters(listOf("左→右翻页","右→左翻页"),if(profile.horizontalMode==2)1 else 0){
+                changeReaderProfile(l){ old ->
+                    val mode=it+1
+                    old.copy(mode=if(old.mode==0)0 else mode,horizontalMode=mode)
+                }
                 dismiss()
             }
         }
@@ -595,7 +560,6 @@ private fun ReaderChapterSheet(l: Library, dismiss: () -> Unit) {
                                 .clickable(enabled = accessible) {
                                     dismiss()
                                     if (!selected) {
-                                        l.autoScroll = 0
                                         l.read(index)
                                     }
                                 }.padding(horizontal = 12.dp, vertical = 13.dp),
@@ -682,8 +646,15 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
         readerSpreads(images.size, double, profile.coverSingle)
     }
     val start = remember { l.pos.coerceIn(images.indices) }
-    val startOffset = remember { if (single) 0 else l.scrollOffset.coerceAtLeast(0) }
+    val startOffset = remember {
+        if (single) 0 else readerState(l).stripAnchor
+            ?.takeIf { it.request==readRequest && it.page==start }
+            ?.offset ?: l.scrollOffset.coerceAtLeast(0)
+    }
     val list = rememberLazyListState(start, startOffset)
+    LaunchedEffect(readRequest, single) {
+        if (!single) readerState(l).stripAnchor=null
+    }
     val spreadStart = remember { spreads.indexOfFirst { start in it }.coerceAtLeast(0) }
     val pager = rememberPagerState(spreadStart) { spreads.size }
     val scope = rememberCoroutineScope()
@@ -700,7 +671,8 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
         label = "阅读背景颜色"
     )
     val fadeText = if (backColor.luminance() > .5f) Color.Black else Color.White
-    SideEffect { l.host.setReaderBarsLight(backColor.luminance() > .5f) }
+    val statusLight = readerStatusUsesDarkIcons((palettes[l.pos] ?: backColor).luminance())
+    SideEffect { l.host.setReaderBarsLight(statusLight) }
     val canPrefetch = rememberReaderPrefetchAllowed(l, profile.wifiPreload, foreground)
     var moving by remember { mutableStateOf<Job?>(null) }
     var sliding by remember { mutableStateOf<Float?>(null) }
@@ -718,7 +690,6 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
         seekGeneration++
         moving?.cancel()
         sliding = null
-        l.autoScroll = 0
         val (page, offset) = if (single) {
             val group = spreads[pager.settledPage.coerceIn(spreads.indices)]
             (l.pos.takeIf { it in group } ?: group.first()) to 0
@@ -749,7 +720,6 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
         if (advancing || l.busy || l.sheet.isNotBlank() || l.part >= l.chapters.lastIndex ||
             l.requestId != readRequest) return false
         advancing = true
-        l.autoScroll = 0
         l.read(l.part + 1)
         return true
     }
@@ -794,7 +764,6 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
         else move(if (delta < 0) -1 else images.size)
     }
     fun toggleTools() {
-        if (l.autoScroll > 0) l.autoScroll = 0
         tools = !tools
     }
     fun tapPage(x: Float, y: Float) {
@@ -840,7 +809,12 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
     DisposableEffect(bookId, chapter, single, list, pager) {
         onDispose {
             // Capture the old list/pager itself; Library may already have switched to another chapter.
-            if (!single && (l.requestId == readRequest || l.current.id != bookId ||
+            val switchedMode=l.screen==Screen.Reader && l.requestId==readRequest &&
+                l.current.id==bookId && l.chapters.getOrNull(l.part)==chapter && readerState(l).profile.mode!=profile.mode
+            if (switchedMode) {
+                // The toolbar captured the exact visible position before changing the profile.
+                // The disposed old pager/list must not overwrite the new mode's final offset.
+            } else if (!single && (l.requestId == readRequest || l.current.id != bookId ||
                     l.chapters.getOrNull(l.part) != chapter)) {
                 val (i, offset) = stripPosition()
                 storeReaderScrollFor(l, bookId, chapter, i, offset)
@@ -884,25 +858,6 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
     val latestStep by rememberUpdatedState<(Int) -> Unit> { step(it) }
     LaunchedEffect(foreground) {
         if (foreground) l.host.keys.collect { latestStep(it) }
-    }
-    LaunchedEffect(l.autoScroll, l.sheet, single, foreground) {
-        if (foreground && l.autoScroll > 0 && l.sheet.isEmpty() && !single) {
-            tools = false
-            val rate = listOf(0f, 25f, 48f, 85f)[l.autoScroll.coerceIn(0,3)] *
-                l.host.resources.displayMetrics.density
-            var t = withFrameNanos { it }
-            while (isActive) {
-                val now = withFrameNanos { it }
-                if (!list.isScrollInProgress)
-                    list.scrollBy(rate * ((now - t) / 1e9f).coerceAtMost(.06f))
-                t = now
-                if (!list.canScrollForward) {
-                    l.autoScroll = 0
-                    if(profile.flip)advanceChapter()
-                    break
-                }
-            }
-        }
     }
     // Only a real scrolling session at the trailing boundary can open the next chapter.
     // A short chapter fitting on screen, metadata refresh, or seek-to-last-page does not.
@@ -1014,6 +969,7 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
         },
         overlay = {
             CompositionLocalProvider(LocalContentColor provides Color.White) {
+                ReaderStatusVeil(statusLight)
                 Box(
                     Modifier.fillMaxSize()
                         .windowInsetsPadding(
@@ -1059,6 +1015,7 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
                     ) {
                         Glass(Modifier.widthIn(max = 580.dp).fillMaxWidth(), true, 28.dp) {
                             Column(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp)) {
+                                ReaderBrightnessControl(l, profile)
                                 Row(
                                     Modifier.fillMaxWidth().padding(horizontal = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -1076,6 +1033,7 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
                                             pageCount = images.size,
                                             modifier = Modifier.weight(1f),
                                             reduced = l.reduce,
+                                            accent=l.host.appearance.readerAccent(l.current.id),
                                             preview = { seekGeneration++; moving?.cancel(); sliding = it },
                                             commit = { target ->
                                                 val page = target.roundToInt().coerceIn(images.indices)
@@ -1117,9 +1075,9 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
                                     val options =
                                         listOf(
                                             Icons.Rounded.List to "章节",
-                                            Icons.Rounded.ChevronLeft to "上一页",
-                                            Icons.Rounded.AutoStories to "阅读方式",
-                                            Icons.Rounded.ChevronRight to "下一页",
+                                            (when(profile.orientation){1->Icons.Rounded.StayCurrentPortrait;2->Icons.Rounded.StayCurrentLandscape;else->Icons.Rounded.ScreenRotation}) to "屏幕方向",
+                                            (if(single)Icons.Rounded.SwapHoriz else Icons.Rounded.SwapVert) to "阅读方式",
+                                            (when(profile.background){0->Icons.Rounded.DarkMode;1->Icons.Rounded.LightMode;else->Icons.Rounded.Contrast}) to "阅读背景",
                                             Icons.Rounded.Tune to "设置",
                                         )
                                     options.forEachIndexed { i, (icon, label) ->
@@ -1127,22 +1085,45 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
                                             Modifier.weight(1f).heightIn(min = 48.dp)
                                                 .clip(RoundedCornerShape(18.dp))
                                                 .background(if (i == 0) Color.White.copy(.08f) else Color.Transparent)
-                                                .clickable {
-                                                    when (i) {
-                                                        0 -> { l.autoScroll = 0; l.sheet = "chapters" }
-                                                        1 -> { sliding = null; step(-1) }
-                                                        2 -> { captureVisiblePosition(); l.sheet = "reader-mode" }
-                                                        3 -> { sliding = null; step(1) }
-                                                        4 -> l.sheet = "reader"
+                                                .combinedClickable(
+                                                    role=Role.Button,
+                                                    onLongClick=if(i==2) {{
+                                                        readerFeedback(l)
+                                                        captureVisiblePosition()
+                                                        l.sheet="reader-mode"
+                                                    }} else null,
+                                                    onLongClickLabel=if(i==2)"选择横向翻页方向" else null,
+                                                    onClick={
+                                                        readerFeedback(l)
+                                                        when (i) {
+                                                            0 -> { captureVisiblePosition(); l.sheet = "chapters" }
+                                                            1 -> { captureVisiblePosition(); changeReaderProfile(l){it.cycleReaderOrientation()} }
+                                                            2 -> {
+                                                                val (page,offset)=captureVisiblePosition()
+                                                                if(!single)readerState(l).stripAnchor=ReaderStripAnchor(readRequest,page,offset)
+                                                                changeReaderProfile(l){it.toggledReadingMode()}
+                                                            }
+                                                            3 -> { changeReaderProfile(l){it.cycleReaderBackground()} }
+                                                            4 -> l.sheet = "reader"
+                                                        }
+                                                    }
+                                                )
+                                                .semantics {
+                                                    contentDescription=label
+                                                    stateDescription=when(i){
+                                                        1->listOf("跟随系统","固定竖屏","固定横屏")[profile.orientation]
+                                                        2->if(single)"左右翻页" else "上下滚动"
+                                                        3->when(profile.background){0->"纯黑";1->"纯白";else->"自动"}
+                                                        else->label
                                                     }
                                                 }
                                                 .padding(vertical = 6.dp),
                                             horizontalAlignment = Alignment.CenterHorizontally,
                                             verticalArrangement = Arrangement.Center,
                                         ) {
-                                            val tint = if (i == 0) Color(0xffffdfd1) else Color.White
+                                            val tint = if (i == 0) l.host.appearance.readerAccent(l.current.id) else Color.White
                                             Icon(icon, null, Modifier.size(22.dp), tint = tint)
-                                            Text(label, color = tint, fontSize = 11.sp, lineHeight = 15.sp)
+                                            Text(label, color = tint, fontSize = 11.sp, lineHeight = 15.sp, maxLines=1, overflow=TextOverflow.Ellipsis)
                                         }
                                     }
                                 }
@@ -1167,10 +1148,68 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
 }
 
 
+private fun readerFeedback(l:Library){
+    if(l.touch) l.host.window.decorView.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+}
+
+internal fun readerStatusUsesDarkIcons(luminance:Float):Boolean =
+    luminance.isFinite() && luminance >= .40f
+
+/** A translucent contrast wash only beneath system icons, fading directly into the art. */
+@Composable
+private fun ReaderStatusVeil(light:Boolean) {
+    val tone=if(light) Color.White else Color.Black
+    Column(Modifier.fillMaxWidth()) {
+        Spacer(Modifier.fillMaxWidth().windowInsetsTopHeight(WindowInsets.statusBars)
+            .background(tone.copy(alpha=.67f)))
+        Spacer(Modifier.fillMaxWidth().height(9.dp)
+            .background(Brush.verticalGradient(listOf(tone.copy(alpha=.67f),Color.Transparent))))
+    }
+}
+
+/** Continuous manual brightness adjustment; the automatic state follows the real OS, not a sensor. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ReaderBrightnessControl(l:Library,profile:ReaderProfile){
+    val auto=profile.light!=2
+    val awake=profile.stayAwake==1
+    var value by remember(profile.manual){mutableFloatStateOf(profile.manual)}
+    val enabledTint=l.host.appearance.readerAccent(l.current.id)
+    val disabledTint=Color.White.copy(alpha=.42f)
+    Row(Modifier.fillMaxWidth().padding(horizontal=4.dp),verticalAlignment=Alignment.CenterVertically){
+        Tool(if(awake)Icons.Rounded.Visibility else Icons.Rounded.VisibilityOff,
+            if(awake)"屏幕常亮已开启，点击关闭" else "屏幕跟随系统，点击开启常亮",
+            color=if(awake)enabledTint else disabledTint){
+            readerFeedback(l)
+            changeReaderProfile(l){it.copy(stayAwake=if(awake)0 else 1)}
+        }
+        Slider(
+            value=value,
+            onValueChange={if(!auto){value=it;l.manual=it}},
+            modifier=Modifier.weight(1f).height(40.dp).semantics{
+                contentDescription="阅读亮度"
+                stateDescription=if(auto)"跟随系统" else "${(value*100).roundToInt()}%"
+            },
+            enabled=!auto,valueRange=.025f..1f,
+            onValueChangeFinished={if(l.light==2)changeReaderProfile(l){it.copy(manual=value)}},
+            colors=SliderDefaults.colors(thumbColor=enabledTint,activeTrackColor=enabledTint,
+                inactiveTrackColor=Color.White.copy(alpha=.22f),disabledThumbColor=disabledTint,
+                disabledActiveTrackColor=disabledTint,disabledInactiveTrackColor=Color.White.copy(alpha=.13f))
+        )
+        Tool(if(auto)Icons.Rounded.BrightnessAuto else Icons.Rounded.BrightnessHigh,
+            if(auto)"亮度跟随系统，点击手动调节" else "手动亮度，点击跟随系统",
+            color=if(auto)enabledTint else Color.White){
+            readerFeedback(l)
+            changeReaderProfile(l){it.copy(light=if(auto)2 else 1,manual=value)}
+        }
+    }
+}
+
 /** A 44 dp accessible target containing only a slender, continuous warm-white rail. */
 @Composable
 private fun ReaderProgressRail(
     value: Float, pageCount: Int, modifier: Modifier = Modifier, reduced: Boolean,
+    accent:Color=Color(0xfff6e6dd),
     preview: (Float) -> Unit, commit: (Float) -> Unit, cancel: () -> Unit,
 ) {
     val enabled = pageCount > 1
@@ -1258,7 +1297,7 @@ private fun ReaderProgressRail(
             val right = (size.width - left).coerceAtLeast(left)
             val y = center.y
             val x = left + (right-left) * if (end > 0f) (drawn/end).coerceIn(0f,1f) else 0f
-            val active = Color(0xfff6e6dd)
+            val active = accent
             drawLine(Color.White.copy(alpha = .21f), Offset(left,y), Offset(right,y),
                 strokeWidth = 2.8.dp.toPx(), cap = StrokeCap.Round)
             if (enabled) {

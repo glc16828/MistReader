@@ -1,0 +1,23 @@
+package cn.mist.reader
+
+import org.junit.Test
+import org.junit.Assert.*
+
+class CoverPalette42Test {
+    @Test fun neutralCoverUsesStableFallback() {
+        assertEquals(PaletteCover,PaletteDefault)
+        assertNull(sampledCoverTone(intArrayOf(0xffffffff.toInt(),0xff101010.toInt(),0xffcccccc.toInt())))
+    }
+    @Test fun whiteGuttersDoNotDrownBlueCover() {
+        val pixels=IntArray(256){i->if(i<192)0xffffffff.toInt() else 0xff1f80bd.toInt()}
+        val tone=requireNotNull(sampledCoverTone(pixels))
+        assertTrue(tone.hue in 190f..220f)
+    }
+    @Test fun coverLabelsAndOnPrimaryContrastAcrossHues() {
+        for(hue in 0..350 step 10)for(saturation in listOf(.2f,.55f,1f))for(dark in listOf(false,true)){
+            val a=coverAccent(CoverTone(hue.toFloat(),saturation),dark)
+            assertTrue(contrastRatio(a,if(dark)0xff303030.toInt() else 0xfff8f8f8.toInt())>=4.5)
+            assertTrue(contrastRatio(a,if(dark)0xff1b1b1b.toInt() else 0xffffffff.toInt())>=4.5)
+        }
+    }
+}

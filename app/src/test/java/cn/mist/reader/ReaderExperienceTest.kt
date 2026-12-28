@@ -74,8 +74,26 @@ class ReaderProfileTest {
         assertEquals(2,p.preload);assertFalse(p.wifiPreload);assertTrue(p.chapterPreload)
         assertEquals(0,p.animation)
     }
+    @Test fun quickControlsPreserveHorizontalDirectionAndCycleOptions(){
+        val rtl=ReaderProfile(mode=2).normalized()
+        val strip=rtl.toggledReadingMode()
+        assertEquals(0,strip.mode)
+        assertEquals(2,strip.horizontalMode)
+        assertEquals(2,strip.toggledReadingMode().mode)
+        assertEquals(1,ReaderProfile().toggledReadingMode().mode)
+        assertEquals(0,ReaderProfile(orientation=2).cycleReaderOrientation().orientation)
+        assertEquals(1,ReaderProfile().cycleReaderOrientation().orientation)
+        assertEquals(2,ReaderProfile().background)
+        assertEquals(0,ReaderProfile().cycleReaderBackground().background)
+        assertEquals(1,ReaderProfile(background=0).cycleReaderBackground().background)
+        assertEquals(2,ReaderProfile(background=1).cycleReaderBackground().background)
+        assertEquals(0,ReaderProfile(stayAwake=2).normalized().stayAwake)
+        assertTrue(readerStatusUsesDarkIcons(1f))
+        assertFalse(readerStatusUsesDarkIcons(0f))
+        assertFalse(readerStatusUsesDarkIcons(Float.NaN))
+    }
     @Test fun screenAwakeAndPrefetchRespectForegroundAndNetworkPolicy() {
-        assertTrue(readerShouldStayAwake(0,true,true,false))
+        assertFalse(readerShouldStayAwake(0,true,true,false))
         assertFalse(readerShouldStayAwake(0,true,true,true))
         assertTrue(readerShouldStayAwake(1,true,false,true))
         assertFalse(readerShouldStayAwake(1,false,true,false))

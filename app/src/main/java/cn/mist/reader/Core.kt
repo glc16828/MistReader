@@ -97,7 +97,7 @@ data class Provider(val rules: Map<String, String>, val active: Boolean = false,
             val raw=if(key=="ruleContentUrl")contentUrlRule else this[key]
             if(raw.trim() in missingRuleMarkers) return "缺少必要规则：$key"
             try {
-                val spec=parseRule(raw)
+                val spec=parseRule(if(key=="ruleSearchUrl")legacySearchForm(raw)?.urlRule ?: raw else raw)
                 require(key=="ruleContentUrl" || !spec.expression.contains("@pageUrl",true)) { "当前页规则仅用于章节地址" }
                 if(key=="ruleSearchUrl") {
                     val url=searchTemplate(spec.expression,"test",1,spec.queryCharset)
@@ -106,10 +106,23 @@ data class Provider(val rules: Map<String, String>, val active: Boolean = false,
                     searchRequest(this,"test",1)
                     require(this["ruleSearchQueryMode"] in setOf("", "publicIndex")) { "搜索模式不受支持" }
                     if(this["ruleSearchQueryMode"]=="publicIndex") {
-                        require(this["ruleSearchMethod"].trim().uppercase() in setOf("","GET")) { "公开列表筛选只支持 GET" }
-                        require(query("a",1)==query("b",1) && query("a",1)==query("a",2)) { "公开列表筛选需要固定地址" }
+                        require(legacySearchForm(raw)==null && this["ruleSearchMethod"].trim().uppercase() in setOf("","GET")) { "公开列表筛选只支持 GET" }
+                        val count=publicIndexPageCount(this)
+                        val origin=host.toHttpUrlOrNull() ?:error("公开列表地址无效")
+                        val urls=(1..count).map{page->
+                            val first=query("a",page)
+                            val second=query("b",page)
+                            require(first.isNotBlank() && first==second) { "公开列表不能按关键词变更请求地址" }
+                            val u=first.toHttpUrlOrNull() ?:error("公开列表地址无效")
+                            require(u.isHttps && origin.isHttps && u.host==origin.host && u.port==origin.port && !hasStaticCredential(first)) { "公开列表需同源 HTTPS 无凭据地址" }
+                            first
+                        }
+                        require(if(count==1)query("a",2)==urls.single() else urls.distinct().size==count) { "公开列表分页声明无效" }
                     }
-                } else validateSelection(spec.expression)
+                } else {
+                    if(key in listOf("ruleSearchList","ruleChapterList")) require(!spec.expression.startsWith(NATIVE_VALUE_PREFIX,true)) { "原生值转换不支持结构化列表" }
+                    validateSelection(spec.expression)
+                }
             }catch(e:Exception) { return "$key：${e.message ?: "不支持的规则"}" }
         }
         return null
@@ -136,7 +149,7 @@ data class Provider(val rules: Map<String, String>, val active: Boolean = false,
         readCheck?.let { return it.issue }
         val issue=try {
             identityIssue() ?: if(!MistPluginManifest.permits(this,SourceCapability.CATALOG) || !MistPluginManifest.permits(this,SourceCapability.PAGES)) "此插件未提供完整原生阅读能力" else if(this["ruleBookContentDecoder"].trim() !in missingRuleMarkers)
-                "图片需要专用解码器" else ruleIssue(readKeys+listOf("ruleChapterNextUrl","ruleContentNextUrl").filter{this[it].isNotBlank()})
+                "图片需要专用解码器" else ruleIssue(readKeys+listOf("ruleChapterUrl","ruleChapterNextUrl","ruleContentNextUrl").filter{this[it].trim() !in missingRuleMarkers})
         }catch(_:Exception){"规则格式无效"}
         readCheck=CapabilityCheck(issue)
         return issue
@@ -145,7 +158,7 @@ data class Provider(val rules: Map<String, String>, val active: Boolean = false,
     val catalogUnsupportedReason:String? get() {
         catalogCheck?.let { return it.issue }
         val issue=try {
-            identityIssue() ?: if(!MistPluginManifest.permits(this,SourceCapability.CATALOG)) "此插件未提供目录能力" else ruleIssue(listOf("ruleChapterList","ruleContentUrl")+listOf("ruleChapterNextUrl").filter{this[it].isNotBlank()})
+            identityIssue() ?: if(!MistPluginManifest.permits(this,SourceCapability.CATALOG)) "此插件未提供目录能力" else ruleIssue(listOf("ruleChapterList","ruleContentUrl")+listOf("ruleChapterUrl","ruleChapterNextUrl").filter{this[it].trim() !in missingRuleMarkers})
         }catch(_:Exception){"目录规则格式无效"}
         catalogCheck=CapabilityCheck(issue)
         return issue
@@ -177,6 +190,7 @@ data class Provider(val rules: Map<String, String>, val active: Boolean = false,
                     val spec = parseRule(raw)
                     if(key!="ruleSearchUrl") validateSelection(spec.expression)
                     val notices=spec.warnings.toMutableList()
+                    if(key=="ruleSearchUrl" && legacySearchForm(raw)!=null)notices+="旧式搜索表单已映射至受限 HTTPS POST"
                     if(key=="ruleContentUrl" && this[key].trim() in explicitCurrentPageMarkers) notices += "当前页面作为章节地址"
                     if(rules[key].isNullOrBlank() && raw.isNotBlank()) notices += "使用声明式别名字段"
                     notices.takeIf { it.isNotEmpty() }?.joinToString("、")?.let { "$key：$it" }
@@ -186,7 +200,7 @@ data class Provider(val rules: Map<String, String>, val active: Boolean = false,
             }.take(8)
 
     fun query(word: String, page: Int): String = try {
-        val spec=parseRule(this["ruleSearchUrl"])
+        val spec=parseRule(legacySearchForm(this["ruleSearchUrl"])?.urlRule ?: this["ruleSearchUrl"])
         val raw=searchTemplate(spec.expression,word,page,spec.queryCharset)
         if(hasStaticCredential(raw)) "" else absolute(host,raw)
     } catch(_:Exception) { "" }
@@ -357,6 +371,7 @@ private val staticHeaderNames = mapOf(
     "accept" to "Accept",
     "accept-language" to "Accept-Language",
     "accept-encoding" to "Accept-Encoding",
+    "x-requested-with" to "X-Requested-With",
     "sec-ch-ua" to "Sec-CH-UA",
     "sec-ch-ua-mobile" to "Sec-CH-UA-Mobile",
     "sec-ch-ua-platform" to "Sec-CH-UA-Platform",
@@ -437,7 +452,7 @@ private fun objectMetadata(text: String): Map<String, String> {
     return out
 }
 
-private fun safeHeader(name: String, value: String, allowContext: Boolean = false): Pair<String,String> {
+internal fun safeHeader(name: String, value: String, allowContext: Boolean = false): Pair<String,String> {
     val canonical = staticHeaderNames[name.lowercase()]
         ?: error("不支持凭据、Cookie 或自定义请求头")
     require(value.length in 1..1024 && value.all { it.code in 32..126 }) { "请求头无效" }
@@ -448,6 +463,7 @@ private fun safeHeader(name: String, value: String, allowContext: Boolean = fals
             "Referer 必须是不含凭据的公开 HTTP(S) 或 host/thisPage"
         }
         "Accept-Encoding" -> require(value.equals("gzip",true) || value.equals("identity",true)) { "不支持该压缩请求头" }
+        "X-Requested-With" -> require(value=="XMLHttpRequest") { "不支持该请求头值" }
         "platform", "version" -> require(value.matches(Regex("[0-9A-Za-z._-]{1,32}"))) { "版本请求头无效" }
     }
     return canonical to value
@@ -463,8 +479,9 @@ private val staticHeaderAlias=Regex("(?is)^(.{1,4096}?)<js>\\s*result\\s*\\+\\s*
 
 private fun parseRule(input: String): RuleSpec {
     require(input.length <= 65536) { "规则过长" }
-    var raw=input.trim()
+    var raw=compileNativeAlias(input).trim()
     val warnings=mutableListOf<String>()
+    if(raw!=input.trim())warnings+="旧规则已转换为受限原生声明式规则"
     var queryCharset:String?=null
     legacyCharsetSuffix.find(raw)?.let { m ->
         val cs=m.groupValues[1].uppercase()
@@ -581,7 +598,7 @@ private fun searchTemplate(raw: String, word: String, page: Int, queryCharset:St
  * Arbitrary HTTP methods, operation names, credential fields, and redirects are rejected. */
 private class ApprovedSearchPost
 private class SameOriginPaging
-private val searchParameterNames = setOf("q","query","keyword","keywords","key","search","searchkey","searchword","word","text","name","title","comicname","page","p","pageno","pagenum","pageindex","pagesize","pagecount","limit","offset","start","count","size","type","category","sort","order","lang","language")
+private val searchParameterNames = setOf("q","k","query","keyword","keywords","key","search","searchkey","searchword","word","text","name","title","comicname","page","p","pageno","pagenum","pageindex","pagesize","pagecount","limit","offset","start","count","size","type","searchtype","category","sort","order","lang","language")
 private fun postSearchAddress(url:String, source:String): Boolean {
     val u=url.toHttpUrlOrNull() ?: return false
     val origin=source.toHttpUrlOrNull() ?: return false
@@ -589,15 +606,23 @@ private fun postSearchAddress(url:String, source:String): Boolean {
     if(u.queryParameterNames.any { it.lowercase() !in searchParameterNames })return false
     val segments=u.pathSegments.map { it.lowercase() }.filter(String::isNotEmpty)
     val searchEndpoints=setOf("search","query","searchcomic","comicsearch","searchbook","searchcomics","search.php","search.json")
-    val routePrefixes=setOf("api","rest","public","comic","comics","book","books","manga","catalog","mobile","web","app","open")
+    val routePrefixes=setOf("api","rest","public","comic","comics","book","books","manga","catalog","mobile","web","app","open","front","index")
     return segments.lastOrNull() in searchEndpoints && segments.dropLast(1).all { it in routePrefixes || it.matches(Regex("v[0-9]{1,3}")) }
+}
+internal fun publicIndexPageCount(s:Provider):Int {
+    val value=s["ruleSearchIndexPages"]
+    if(value.isBlank())return 1
+    require(value.matches(Regex("[1-4]"))) { "公开列表分页最多四页" }
+    return value.toInt()
 }
 internal fun searchRequest(s:Provider,word:String,page:Int,headers:Map<String,String> = emptyMap()):Request {
     val url=s.query(word,page)
     require(url.isNotBlank() && word.length<=1024) { "搜索地址或关键词无效" }
-    val method=s["ruleSearchMethod"].trim().uppercase().ifBlank{"GET"}
-    val raw=s["ruleSearchBody"].trim()
-    val type=s["ruleSearchContentType"].trim().lowercase()
+    val legacy=legacySearchForm(s["ruleSearchUrl"])
+    require(legacy==null || listOf("ruleSearchMethod","ruleSearchBody","ruleSearchContentType").all{s[it].isBlank()}) { "搜索请求声明冲突" }
+    val method=if(legacy!=null)"POST" else s["ruleSearchMethod"].trim().uppercase().ifBlank{"GET"}
+    val raw=legacy?.body ?: s["ruleSearchBody"].trim()
+    val type=if(legacy!=null)"application/x-www-form-urlencoded" else s["ruleSearchContentType"].trim().lowercase()
     val builder=Request.Builder().url(url)
     if(runCatching { safeHeader("Referer",s.host) }.isSuccess)builder.header("Referer",s.host)
     headers.forEach { (k,v)-> val (name,value)=safeHeader(k,v);if(name!="Accept-Encoding")builder.header(name,value) }
@@ -688,6 +713,9 @@ data class DiscoverySection(
     val error: String? = null,
     val updatedAt: Long = 0L,
     val searchFallback: Boolean = false,
+    val page: Int = 1,
+    val canLoadMore: Boolean = false,
+    val cached: Boolean = false,
 )
 
 internal data class DiscoveryFeedRule(
@@ -768,13 +796,13 @@ private fun namedDiscoveryRules(raw: String): List<NamedDiscovery> {
                 val title=string("title") ?: string("name") ?: string("label") ?: ""
                 val kind=(string("kind") ?: string("type"))?.let(::explicitDiscoveryKind)
                 if(url!=null) listOf(NamedDiscovery(discoveryLabel(title),url,kind))
-                else obj.entrySet().take(16).mapNotNull { (name,value)->
+                else obj.entrySet().take(32).mapNotNull { (name,value)->
                     val label=discoveryLabel(name)
                     if(label.isNotBlank() && value.isJsonPrimitive && value.asJsonPrimitive.isString)
                         NamedDiscovery(label,value.asString) else null
                 }
             }
-        }.take(16)
+        }.take(32)
     }
     // Common declarative discovery lists use newline or name::URL && name::URL.
     // Single ampersands and all ordinary query parameters remain intact.
@@ -785,7 +813,7 @@ private fun namedDiscoveryRules(raw: String): List<NamedDiscovery> {
         val title=if(pos>0) discoveryLabel(entry.substring(0,pos)) else ""
         if(title.isNotBlank()) NamedDiscovery(title,entry.substring(pos+2).trim())
         else NamedDiscovery("",entry)
-    }.take(16)
+    }.take(32)
 }
 
 private fun selectionForDiscovery(raw:String):Boolean = runCatching {
@@ -817,7 +845,7 @@ internal fun discoveryFeeds(s: Provider): List<DiscoveryFeedRule> {
             val cover=field(listOf("CoverUrl","Cover","BookCoverUrl"),s["ruleSearchCoverUrl"])
             val author=field(listOf("Author","BookAuthor"),s["ruleSearchAuthor"])
             for(entry in namedDiscoveryRules(s[key])) {
-                if(result.size>=16) return result
+                if(result.size>=32) return result
                 val address=runCatching {
                     val spec=parseRule(entry.rule)
                     require(!discoverySearchPlaceholder.containsMatchIn(spec.expression))
@@ -835,6 +863,22 @@ internal fun discoveryFeeds(s: Provider): List<DiscoveryFeedRule> {
     }
     return result
 }
+
+/** Pagination is only supported if the declared feed template generates distinct
+ * safe URLs. Never infer a next page from a URL or execute a script. */
+internal fun discoveryPageAddress(s:Provider,feed:DiscoveryFeedRule,page:Int):String? = runCatching {
+    require(page in 1..10)
+    if(page==1)return@runCatching feed.address
+    val spec=parseRule(feed.addressRule)
+    require(!discoverySearchPlaceholder.containsMatchIn(spec.expression))
+    val resolved=searchTemplate(spec.expression,"",page)
+    require(!hasStaticCredential(resolved))
+    val next=absolute(s.host,resolved).toHttpUrlOrNull()?:error("栏目分页地址无效")
+    val first=feed.address.toHttpUrlOrNull()?:error("栏目地址无效")
+    require(next.scheme==first.scheme && next.host==first.host && next.port==first.port)
+    require(next.newBuilder().fragment(null).build()!=first.newBuilder().fragment(null).build())
+    next.toString()
+}.getOrNull()
 
 /** Canonical and length-framed to prevent collisions when values contain separators. */
 internal fun stableRulesFingerprint(rules: Map<String,String>):String {
@@ -873,7 +917,7 @@ private fun replacement(rule: String): Replacement {
 }
 
 /** Keep regex replacements deliberately bounded: no lookaround, backreferences, or repeated groups. */
-private fun safeRegex(pattern: String): com.google.re2j.Pattern {
+internal fun safeRegex(pattern: String): com.google.re2j.Pattern {
     require(pattern.length in 1..160 && !pattern.contains("(?") &&
         !Regex("""\\[1-9]""").containsMatchIn(pattern) &&
         !Regex("""\)\s*[*+?\{]""").containsMatchIn(pattern) &&
@@ -956,6 +1000,11 @@ private val literalAttributeMatch=Regex("""\[\s*[A-Za-z0-9_:-]{1,64}\s*~=\s*(?:[
 
 private fun validateSelection(raw: String) {
     if (raw.isBlank() || raw.trim() in listOf("\"\"", "''")) return
+    if(raw.startsWith(NATIVE_VALUE_PREFIX,true)) {
+        val rule=parseNativeValueRule(raw)
+        if(rule.select!="@raw")validateSelection(rule.select)
+        return
+    }
     require(raw.length <= 4096 && !Provider.unsafe.containsMatchIn(raw)) { "不支持专用规则" }
     require(!raw.contains("{{") && !raw.contains("}}")) { "动态选择器需脚本" }
     require(!raw.startsWith("http", true) || !explicitMethod.containsMatchIn(raw)) { "仅支持 GET" }
@@ -1150,7 +1199,9 @@ object Rules {
         }
         var nodes=listOf(root)
         for(p in parts) {
-            val index=Regex("""\.(-?\d+)$""").find(p)
+            // Legacy chained selectors use .N to select a single index and !N to
+            // exclude that index. Work on each parent's bounded match set.
+            val index=Regex("""([.!])(-?\d{1,6})$""").find(p)
             val q=p.removeSuffix(index?.value.orEmpty())
             val css=when{
                 q.startsWith("class.") -> "."+q.drop(6).trim().replace(Regex("\\s+"),".")
@@ -1162,8 +1213,13 @@ object Rules {
             for (n in nodes) {
                 val hits=n.select(css)
                 val a=hits.filterNot{it===n}.ifEmpty{hits.toList()}
-                val i=index?.groupValues?.get(1)?.toIntOrNull()
-                val batch=if(i==null)a else listOfNotNull(a.getOrNull(if(i<0)a.size+i else i))
+                val i=index?.groupValues?.get(2)?.toIntOrNull()
+                val resolved=i?.let{if(it<0)a.size+it else it}
+                val batch=when {
+                    resolved==null->a
+                    index?.groupValues?.get(1)=="!"->a.filterIndexed{n,_->n!=resolved}
+                    else->listOfNotNull(a.getOrNull(resolved))
+                }
                 selected+=batch.take(MAX_NODES-selected.size)
                 if(selected.size>=MAX_NODES)break
             }
@@ -1175,6 +1231,16 @@ object Rules {
     fun values(node: Any, rule: String, list: Boolean = false, variables: Map<String,String> = emptyMap(), pageUrl:String=""): List<Any> {
         val spec=try{parseRule(rule)}catch(_:Exception){return emptyList()}
         val r=spec.expression
+        if(r.startsWith(NATIVE_VALUE_PREFIX,true)) {
+            if(list)return emptyList()
+            return try {
+                val native=parseNativeValueRule(r)
+                val selected=if(native.select=="@raw") {
+                    listOf(if(node is Element)node.outerHtml() else node.toString())
+                } else values(node,native.select,false,variables,pageUrl).map{it.toString()}
+                native.apply(selected)
+            } catch(_:Exception){emptyList()}
+        }
         val reversed=r.startsWith("-")
         val expr=r.removePrefix("-")
         // Full URL templates contain literal & in their query string.
@@ -1521,9 +1587,24 @@ object Network {
 
     fun search(s:Provider,q:String,page:Int):List<Book> {
         require(s.searchUsable){s.searchUnsupportedReason?:"原生搜索规则不支持"}
-        if(s["ruleSearchQueryMode"]=="publicIndex" && page>1)return emptyList()
-        val (root,base)=fetch(s.query(q,page),s.host,s,s["ruleSearchUrl"],search=q to page)
-        return searchBooks(s,root,base,q)
+        if(s["ruleSearchQueryMode"]!="publicIndex") {
+            val (root,base)=fetch(s.query(q,page),s.host,s,s["ruleSearchUrl"],search=q to page)
+            return searchBooks(s,root,base,q)
+        }
+        if(page>1)return emptyList()
+        val found=linkedMapOf<String,Book>()
+        for(index in 1..publicIndexPageCount(s)) {
+            try {
+                val (root,base)=fetch(s.query(q,index),s.host,s,s["ruleSearchUrl"],search=q to index,paging=true)
+                searchBooks(s,root,base,q).forEach{found.putIfAbsent(it.url,it)}
+            } catch(e:java.io.IOException) {
+                // Keep already verified results when a later public index page fails.
+                if(found.isEmpty() || Thread.currentThread().isInterrupted)throw e
+                break
+            }
+            if(found.size>=80)break
+        }
+        return found.values.take(80)
     }
 
     /** The publicIndex mode filters only the fixed, publicly rendered index; no search endpoint is invented. */
@@ -1568,12 +1649,13 @@ object Network {
                 comicId=vars["comic_id"].orEmpty(),
                 requestHeaders=sourceHeaders(s,feed.detail,base),variables=vars,
             )
-        }.take(24).toList().also { SourceNetworkTrace.selection(selected.size,it.size,it.size) }
+        }.take(80).toList().also { SourceNetworkTrace.selection(selected.size,it.size,it.size) }
     }
 
-    internal fun discover(s:Provider,feed:DiscoveryFeedRule):List<Book> {
+    internal fun discover(s:Provider,feed:DiscoveryFeedRule,page:Int=1):List<Book> {
         require(s.active && s.discoveryUsable) { "请先启用支持推荐栏目的图源" }
-        val (node,base)=fetch(feed.address,s.host,s,feed.addressRule)
+        val address=discoveryPageAddress(s,feed,page) ?: error("该栏目没有声明分页")
+        val (node,base)=fetch(address,s.host,s,feed.addressRule,paging=page>1)
         return discoveryBooks(s,feed,node,base)
     }
 

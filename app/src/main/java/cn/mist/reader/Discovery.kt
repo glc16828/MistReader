@@ -10,7 +10,7 @@ private const val DISCOVERY_WORKERS = 3
 private const val DISCOVERY_TTL = 20 * 60 * 1000L
 private const val DISCOVERY_ERROR_TTL = 2 * 60 * 1000L
 
-internal data class DiscoveryTask(val provider: Provider, val rule: DiscoveryFeedRule?, val query:String?=null) {
+internal data class DiscoveryTask(val provider: Provider, val rule: DiscoveryFeedRule?, val query:String?=null,val page:Int=1) {
     val id: String = rule?.id ?: stableRulesFingerprint(mapOf("fallback" to provider.id,"query" to query.orEmpty()))
     fun section() = DiscoverySection(id, provider.id, provider.name,
         rule?.title ?: "搜索发现 · ${query ?: "漫画"}", rule?.kind ?: DiscoveryKind.Other, searchFallback = rule == null)
@@ -117,9 +117,10 @@ internal fun sourceDiagnostic(message: String?): String {
  * This is metadata filtering, not image classification or an age-rating guarantee. */
 private val adultLabel=Regex("""(?i)18\s*\+|r[ -]?18|nsfw|hentai|adult[ -]?manga|成人|色情|污漫|色漫|限制级|限制級|十八禁|🔞|成人向""")
 private fun normalizedMetadata(value:String)=java.text.Normalizer.normalize(value,java.text.Normalizer.Form.NFKC)
+internal fun homeSafeSectionLabel(title:String):Boolean=!adultLabel.containsMatchIn(normalizedMetadata(title))
 internal fun homeSafeSource(p:Provider):Boolean = !adultLabel.containsMatchIn(normalizedMetadata(
     listOf(p.name,p["bookSourceGroup"],p["bookSourceType"],p["sourceRemark"]).joinToString(" ")))
-private fun homeSafeBook(book:Book):Boolean =
+internal fun homeSafeBook(book:Book):Boolean =
     book.title.isNotBlank() && book.url.isNotBlank() && book.sid.isNotBlank() && book.id !in setOf("s0","s1","s2") &&
         !adultLabel.containsMatchIn(normalizedMetadata(listOf(book.title,book.source,book.intro).joinToString(" ")))
 
@@ -210,22 +211,22 @@ internal data class RecommendationCacheEntry(
 )
 
 /** Old 3.4 keyword-search snapshots are deliberately invalidated. */
-internal fun decodeRecommendationCache(raw: String): List<RecommendationCacheEntry> {
+internal fun decodeRecommendationCache(raw: String,bookLimit:Int=HOME_BOOK_LIMIT,entryLimit:Int=HOME_CACHE_ENTRIES): List<RecommendationCacheEntry> {
     if (raw.length > 800_000) return emptyList()
     return runCatching {
         val parsed = com.google.gson.Gson().fromJson(raw,
             Array<RecommendationCacheEntry>::class.java).orEmpty()
         parsed.filter { row ->
             runCatching { row.fingerprint.length == 64 && row.section.books.isNotEmpty() &&
-                row.section.books.size <= HOME_BOOK_LIMIT && row.section.books.all(::homeSafeBook) && row.section.providerId.isNotBlank() &&
+                row.section.books.size <= bookLimit && row.section.books.all(::homeSafeBook) && row.section.providerId.isNotBlank() &&
                 (!row.section.searchFallback || row.section.title.startsWith("搜索发现 · ")) && row.section.title.isNotBlank() && row.section.kind in DiscoveryKind.entries }.getOrDefault(false)
-        }.take(HOME_CACHE_ENTRIES)
+        }.take(entryLimit)
     }.getOrDefault(emptyList())
 }
 
-internal fun encodeRecommendationCache(entries: List<RecommendationCacheEntry>): String {
-    val accepted=entries.filter{!it.section.searchFallback || it.section.title.startsWith("搜索发现 · ")}.take(HOME_CACHE_ENTRIES).map { row ->
-        row.copy(section=row.section.copy(books=row.section.books.filter(::homeSafeBook).take(HOME_BOOK_LIMIT),loading=false,error=null))
+internal fun encodeRecommendationCache(entries: List<RecommendationCacheEntry>,bookLimit:Int=HOME_BOOK_LIMIT,entryLimit:Int=HOME_CACHE_ENTRIES): String {
+    val accepted=entries.filter{!it.section.searchFallback || it.section.title.startsWith("搜索发现 · ")}.take(entryLimit).map { row ->
+        row.copy(section=row.section.copy(books=row.section.books.filter(::homeSafeBook).take(bookLimit),loading=false,error=null))
     }.filter{it.section.books.isNotEmpty()}.toMutableList()
     val gson=com.google.gson.Gson()
     while(accepted.isNotEmpty()){

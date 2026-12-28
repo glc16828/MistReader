@@ -67,7 +67,7 @@ internal fun validatedImportDiagnostics(raw:String?):SourceImportDiagnostics? = 
 private fun importRank(p:Provider):Int =
     (if(p.usable) 8 else 0) + (if(p.catalogUsable)4 else 0) +
     (if(p.searchUsable&&p.discoveryUsable)2 else 0) +
-    (if(p["sourceImportFormat"] in setOf("雾漫/异次元明文","雾漫插件",""))1 else 0)
+    (if(p["sourceImportFormat"] in setOf("雾漫/异次元明文","雾漫原生 v2","雾漫插件",""))1 else 0)
 
 private fun JsonObject.text(key: String): String? =
     get(key)?.takeIf { it.isJsonPrimitive }?.asString
@@ -88,10 +88,56 @@ private fun flatRules(o: JsonObject): MutableMap<String,String> =
  * and let the existing engine produce a specific incompatibility diagnostic. */
 private fun rejectRule(reason:String) = "@js:unsupported-import-$reason"
 private fun mapSelector(raw: String): String {
-    if (raw.contains("##") || raw.contains("{{") || Provider.unsafe.containsMatchIn(raw))
+    val normalized=compileNativeAlias(raw)
+    if (normalized.contains("{{") || Provider.unsafe.containsMatchIn(normalized))
         return rejectRule("foreign-expression")
-    // Normal CSS, XPath and supported JSONPath are already native selectors.
-    return raw
+    // Native selector replacement syntax (including bounded ##regex##replacement) is validated by Core.
+    return normalized
+}
+
+/** Canonicalize only supported legacy selector idioms, not source identities, URLs, or plugins.
+ * Untranslated expressions retain their field-specific incompatibility for static diagnostics. */
+private fun normalizeFlatRules(fields:MutableMap<String,String>):MutableMap<String,String> {
+    for(key in fields.keys.toList()) {
+        if(key.startsWith("rule") && key !in discoveryAddresses &&
+            key !in setOf("ruleSearchUrl","ruleSearchMethod","ruleSearchBody","ruleSearchContentType","ruleBookContentDecoder"))
+            fields[key]=compileNativeAlias(fields.getValue(key))
+    }
+    return fields
+}
+
+private fun requestHeaders(options:JsonObject):Map<String,String> {
+    val node=options.get("headers") ?: options.get("header") ?: return emptyMap()
+    require(!(options.has("headers")&&options.has("header")) && node.isJsonObject) { "请求头声明格式不支持" }
+    return node.asJsonObject.entrySet().associate { (key,value)->
+        require(value.isJsonPrimitive && value.asJsonPrimitive.isString){"请求头必须是固定字符串"}
+        key to value.asString
+    }
+}
+
+private fun validatedRequestOptions(fields:MutableMap<String,String>,options:JsonObject,url:String) {
+    val allowed=setOf("url","method","body","header","headers","charset")
+    require(options.keySet().all{it in allowed}) { "请求含不支持的选项" }
+    val method=options.text("method")?.uppercase() ?: "GET"
+    require(method in setOf("GET","POST")) { "请求方式不支持" }
+    val rawHeaders=requestHeaders(options)
+    val content=rawHeaders.entries.singleOrNull{it.key.equals("Content-Type",true)}?.value?.lowercase()
+    require(rawHeaders.keys.map{it.lowercase()}.distinct().size==rawHeaders.size) { "请求头重复" }
+    val headers=rawHeaders.filterKeys{!it.equals("Content-Type",true)}.map { (key,value) ->
+        // No arbitrary or credential headers; safeHeader additionally validates contexts.
+        safeHeader(key,value,true)
+    }.toMap()
+    val suffix=if(headers.isNotEmpty())"@Header:"+JsonObject().apply{headers.forEach{(key,value)->addProperty(key,value)}}.toString() else ""
+    val charset=options.nonblank("charset")?.uppercase()
+    require(charset==null || charset in setOf("UTF-8","GB18030","GBK","GB2312","BIG5","SHIFT_JIS","EUC-KR")) { "请求编码不支持" }
+    fields["ruleSearchUrl"]=url+suffix+(charset?.let{"@charset:"+it}.orEmpty())
+    fields["ruleSearchMethod"]=method
+    if(method=="POST") {
+        val body=options.get("body") ?: error("缺少声明式搜索请求体")
+        require(body.isJsonObject || body.isJsonPrimitive && body.asJsonPrimitive.isString) { "搜索请求体必须是字符串或平面对象" }
+        fields["ruleSearchBody"]=if(body.isJsonObject)body.toString()else body.asString
+        fields["ruleSearchContentType"]=content ?: if(body.isJsonObject)"application/json" else "application/x-www-form-urlencoded"
+    } else require(!options.has("body") && content==null) { "GET 请求不支持请求体" }
 }
 
 private fun convertLegado(o: JsonObject): Provider {
@@ -107,11 +153,16 @@ private fun convertLegado(o: JsonObject): Provider {
     map("ruleToc",mapOf("chapterList" to "ruleChapterList","chapterName" to "ruleChapterName","chapterUrl" to "ruleContentUrl","nextTocUrl" to "ruleChapterNextUrl"))
     map("ruleContent",mapOf("content" to "ruleBookContent","nextContentUrl" to "ruleContentNextUrl"))
     o.nonblank("searchUrl")?.let { fields["ruleSearchUrl"] = it }
-    // A comma followed by a request-options JSON object is not an ordinary URL.
-    // We intentionally leave unknown options incompatible instead of dropping controls.
+    // JSON URL options are deterministic only when all fields belong to the public search request schema.
     o.nonblank("searchUrl")?.let { raw ->
-        if (Regex(",\\s*\\{\\s*[\"']").containsMatchIn(raw))
-            fields["ruleSearchUrl"]=rejectRule("url-options")
+        val marker=Regex(""",\s*\{\s*["']""").find(raw)
+        if(marker!=null) {
+            try {
+                val options=JsonParser.parseString(raw.substring(marker.range.first+1)).asJsonObject
+                require(!options.has("url")) { "搜索地址重复" }
+                validatedRequestOptions(fields,options,raw.substring(0,marker.range.first).trim())
+            } catch(_:Exception){fields["ruleSearchUrl"]=rejectRule("url-options")}
+        }
     }
     val content=o.obj("ruleContent")
     if(content?.nonblank("imageDecode")!=null || content?.nonblank("imageDecoder")!=null)
@@ -144,22 +195,7 @@ private fun convertYida(o: JsonObject): Provider {
             fields[key]=mapSelector(fields.getValue(key))
     }
     nested.obj("ruleSearchUrl")?.let { request ->
-        val allowed=setOf("url","method","body","headers")
-        require(request.keySet().all { it in allowed }) { "益达请求含不支持的选项" }
-        val url=request.nonblank("url") ?: error("益达缺少搜索请求地址")
-        val method=request.text("method")?.uppercase() ?: "GET"
-        require(method in setOf("GET","POST")) { "益达请求方式不支持" }
-        fields["ruleSearchUrl"]=url
-        fields["ruleSearchMethod"]=method
-        val headers=request.obj("headers")
-        if(headers!=null) {
-            require(headers.keySet().all { it.equals("Content-Type",true) }) { "益达请求头需手动适配" }
-        }
-        val ct=headers?.entrySet()?.firstOrNull { it.key.equals("Content-Type",true) }?.value
-        if(method=="POST") {
-            fields["ruleSearchBody"]=request.nonblank("body") ?: error("益达缺少声明式搜索请求体")
-            fields["ruleSearchContentType"]=ct?.takeIf { it.isJsonPrimitive }?.asString ?: "application/x-www-form-urlencoded"
-        } else require(!request.has("body")) { "GET 请求不支持请求体" }
+        validatedRequestOptions(fields,request,request.nonblank("url") ?: error("益达缺少搜索请求地址"))
     }
     fields["ruleSearchUrl"]?.let { fields["ruleSearchUrl"]=it.replace("\$keyWord","{{key}}").replace("\$pageIndex","{{page}}") }
     fields["ruleSearchBody"]?.let { fields["ruleSearchBody"]=it.replace("\$keyWord","{{key}}").replace("\$pageIndex","{{page}}") }
@@ -167,7 +203,22 @@ private fun convertYida(o: JsonObject): Provider {
     return Provider(fields)
 }
 
+private fun convertNativeV2(o:JsonObject):Provider {
+    require(o.keySet()==setOf("format","version","rules") && o.get("version")?.toString()=="2") { "雾漫原生规则版本不支持" }
+    val rules=o.obj("rules") ?: error("雾漫原生规则必须是 JSON 对象")
+    require(rules.size() in 1..256 && rules.entrySet().all{(key,value)->
+        key.length in 1..100 && !key.startsWith("mistPlugin",true) &&
+            (value.isJsonPrimitive || key in discoveryAddresses && (value.isJsonArray || value.isJsonObject))
+    }) { "雾漫原生规则字段无效" }
+    val type=rules.text("bookSourceType") ?: rules.text("sourceType")
+    require(type==null || type.lowercase() in comicTypes) { "非漫画图源类型" }
+    val fields=normalizeFlatRules(flatRules(rules))
+    fields["sourceImportFormat"]="雾漫原生 v2"
+    return Provider(fields)
+}
+
 private fun format(o: JsonObject): String = when {
+    o.text("format")?.lowercase()=="mist-source" -> "雾漫原生 v2"
     o.text("format")?.lowercase()=="mistplugin" || o.has("mistPluginApiVersion") || o.has("mistPluginId") -> "雾漫插件"
     nestedLegadoKeys.any { o.get(it)?.isJsonObject==true } -> "阅读 JSON"
     o.text("format")?.lowercase() in setOf("yida","yds") || (o.has("config") && (o.has("rules") || o.has("rule"))) -> "益达 JSON"
@@ -179,7 +230,13 @@ internal fun importSourceBatch(text: String): SourceImportBatch {
     val root=runCatching { JsonParser.parseString(text) }.getOrElse {
         return SourceImportBatch(emptyList(), listOf(SourceImportIssue(1,"","未知格式","非 JSON 明文；不支持专用编码或脚本文件")),0,0,0)
     }
-    val nodes=if(root.isJsonArray)root.asJsonArray.toList() else listOf(root)
+    val nodes=if(root.isJsonArray)root.asJsonArray.toList()
+        else if(root.isJsonObject && root.asJsonObject.text("format")=="mist-source-pack") {
+            val wrapper=root.asJsonObject
+            if(wrapper.keySet()!=setOf("format","version","sources") || wrapper.get("version")?.toString()!="2" || wrapper.get("sources")?.isJsonArray!=true)
+                return SourceImportBatch(emptyList(),listOf(SourceImportIssue(1,"","雾漫原生 v2","合集版本或结构不支持")),0,0,0)
+            wrapper.getAsJsonArray("sources").toList()
+        } else listOf(root)
     require(nodes.size <= 12_000) { "图源条目超过限制" }
     val accepted=linkedMapOf<String,Provider>()
     val itemIndices=mutableMapOf<String,Int>()
@@ -197,6 +254,7 @@ internal fun importSourceBatch(text: String): SourceImportBatch {
             .filterNot(Char::isISOControl).take(100)
         try {
             val p= MistPluginManifest.parse(obj) ?: when(fmt) {
+                "雾漫原生 v2" -> convertNativeV2(obj)
                 "阅读 JSON" -> convertLegado(obj)
                 "益达 JSON" -> convertYida(obj)
                 "雾漫/异次元明文", "雾漫插件" -> {
@@ -205,7 +263,7 @@ internal fun importSourceBatch(text: String): SourceImportBatch {
                     val type=obj.text("bookSourceType") ?: obj.text("sourceType") ?: obj.text("type")
                     require(type==null || type.lowercase() in comicTypes) { "非漫画图源类型" }
                     require(obj.text("format")?.lowercase()!="mistplugin") { "插件清单格式无效" }
-                    val flat=flatRules(obj)
+                    val flat=flatRules(obj).let{if(fmt=="雾漫插件")it else normalizeFlatRules(it)}
                     val provider=Provider(flat)
                     require(Provider.keys.any { provider[it].isNotBlank() } || discoveryAddresses.any { provider[it].isNotBlank() }) { "未找到声明式漫画规则" }
                     if(!flat.containsKey("sourceImportFormat")) flat["sourceImportFormat"]=fmt

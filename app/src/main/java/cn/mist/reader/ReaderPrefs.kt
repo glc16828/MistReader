@@ -29,11 +29,13 @@ data class ReaderProfile(
     val chapterPreload: Boolean = true,
     val animation: Int = 0,
     val orientation: Int = 0,
-    val stayAwake: Int = 0, // auto, always, off
+    val stayAwake: Int = 0, // follow system, always
+    val horizontalMode: Int = 1, // preserve the chosen LTR/RTL direction when returning to strip mode
 ) {
     fun normalized() =
         copy(
             mode = readerModeChoice(mode), light = if (light == 2) 2 else 1,
+            horizontalMode = if (readerModeChoice(mode) != 0) readerModeChoice(mode) else if(horizontalMode == 2) 2 else 1,
             manual = manual.takeIf { it.isFinite() }?.coerceIn(.025f, 1f) ?: .65f,
             // Removed settings are fixed policy, even when restored from a legacy backup.
             // Existing serialized field names remain for compatibility, never as hidden toggles.
@@ -41,7 +43,7 @@ data class ReaderProfile(
             filter = 0, background = if (background in 0..2) background else 2,
             tapZones = 0, doubleTap = false, coverSingle = true,
             preload = 2, wifiPreload = false, chapterPreload = true,
-            animation = 0, orientation = orientation.coerceIn(0, 2), stayAwake = stayAwake.coerceIn(0, 2),
+            animation = 0, orientation = orientation.coerceIn(0, 2), stayAwake = if (stayAwake == 1) 1 else 0,
         )
 }
 
@@ -85,7 +87,10 @@ private fun bookProfiles(l: Library) =
         .filter { it.bookId.isNotBlank() }
         .associate { it.bookId to it.profile.normalized().copy(orientation=0) }
 
+internal data class ReaderStripAnchor(val request:Int,val page:Int,val offset:Int)
+
 class ReaderProfileState(initial: ReaderProfile) {
+    internal var stripAnchor:ReaderStripAnchor?=null
     var profile by mutableStateOf(initial)
     var bookId by mutableStateOf<String?>(null)
     var independent by mutableStateOf(false)
@@ -115,6 +120,7 @@ fun applyReaderOverrides(l: Library, bookId: String) {
     // Keep a manual screen orientation only through the active reader session, including
     // chapter changes and source switches. Leaving the reader clears it.
     val orientation=if(state.bookId!=null && l.screen==Screen.Reader)state.profile.orientation else 0
+    if (state.bookId != bookId) state.stripAnchor=null
     state.bookId = bookId
     state.independent = override != null
     state.profile = (override ?: defaults(l)).copy(orientation=orientation)
@@ -125,6 +131,7 @@ fun applyReaderOverrides(l: Library, bookId: String) {
 fun restoreReaderDefaults(l: Library) {
     val state = readerState(l)
     state.bookId = null
+    state.stripAnchor=null
     state.independent = false
     state.profile = defaults(l)
     applyProfile(l, state.profile)
@@ -136,7 +143,6 @@ fun restoreReaderDefaults(l: Library) {
 fun changeReaderProfile(l: Library, edit: (ReaderProfile) -> ReaderProfile) {
     val state = readerState(l)
     val result = edit(state.profile).normalized()
-    if (result.mode != state.profile.mode) l.autoScroll = 0
     state.profile = result
     applyProfile(l, result)
     val book = state.bookId
@@ -170,7 +176,6 @@ fun enableIndependentReaderProfile(l: Library, enabled: Boolean) {
         state.profile = defaults(l).copy(orientation=state.profile.orientation)
         applyProfile(l, state.profile)
         applyOrientation(l, state.profile)
-        l.autoScroll = 0
         l.readerPrefsChanged()
     }
 }
@@ -324,7 +329,16 @@ internal fun readerModeChoice(mode: Int): Int = when (mode) {
 internal fun readerModeFromChoice(choice: Int, adaptive: Boolean = false): Int =
     choice.takeIf { it in 0..2 } ?: 0
 
-/** Automatic keeps active content awake, Always also keeps loading and control panels awake.
- * Both relinquish the flag when the reader is not in the foreground. */
+/** Two explicit modes: follow the system, or keep the foreground reader awake. */
+@Suppress("UNUSED_PARAMETER")
 internal fun readerShouldStayAwake(mode:Int, foreground:Boolean, hasPages:Boolean, panelOpen:Boolean):Boolean =
-    foreground && when(mode) { 1 -> true; 2 -> false; else -> hasPages && !panelOpen }
+    foreground && mode == 1
+
+internal fun ReaderProfile.toggledReadingMode():ReaderProfile =
+    copy(mode=if(readerModeChoice(mode)==0)if(horizontalMode==2)2 else 1 else 0).normalized()
+
+internal fun ReaderProfile.cycleReaderOrientation():ReaderProfile =
+    copy(orientation=(orientation.coerceIn(0,2)+1)%3)
+
+internal fun ReaderProfile.cycleReaderBackground():ReaderProfile =
+    copy(background=when(background){2->0;0->1;else->2})

@@ -3,6 +3,9 @@
 package cn.mist.reader
 
 import android.animation.ValueAnimator
+import android.graphics.Bitmap
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
 import android.database.ContentObserver
 import android.provider.Settings
 import android.content.Context
@@ -19,6 +22,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.toArgb
 import androidx.core.view.*
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -38,7 +42,7 @@ class Appearance(context:Context) {
     // 0 = optical + blur, 1 = blur only, 2 = static tint.
     var quality by mutableIntStateOf(prefs.getInt("appearance_quality",0).coerceIn(0,2))
         private set
-    var palette by mutableIntStateOf(prefs.getInt("appearance_palette",0).coerceIn(0,7))
+    var palette by mutableIntStateOf(prefs.getInt("appearance_palette",PaletteDefault).coerceIn(0,PaletteMonet))
         private set
     var compactDock by mutableStateOf(prefs.getBoolean("appearance_compact",true))
         private set
@@ -49,16 +53,44 @@ class Appearance(context:Context) {
     fun selectMergedSearch(v:Boolean){mergedSearch=v;prefs.edit().putBoolean("appearance_search_merged",v).apply()}
     fun selectTheme(v:Int) { theme=v.coerceIn(0,2);prefs.edit().putInt("appearance_theme",theme).apply() }
     fun selectQuality(v:Int) {quality=v.coerceIn(0,2);prefs.edit().putInt("appearance_quality",quality).apply()}
-    fun selectPalette(v:Int) {palette=v.coerceIn(0,7);prefs.edit().putInt("appearance_palette",palette).apply()}
+    fun selectPalette(v:Int) {palette=v.coerceIn(0,PaletteMonet);prefs.edit().putInt("appearance_palette",palette).apply()}
     fun selectCompact(v:Boolean){compactDock=v;prefs.edit().putBoolean("appearance_compact",v).apply()}
     fun reload(){
         theme=prefs.getInt("appearance_theme",1).coerceIn(0,2)
         quality=prefs.getInt("appearance_quality",0).coerceIn(0,2)
-        palette=prefs.getInt("appearance_palette",0).coerceIn(0,7)
+        palette=prefs.getInt("appearance_palette",PaletteDefault).coerceIn(0,PaletteMonet)
         compactDock=prefs.getBoolean("appearance_compact",true)
         mergedSearch=prefs.getBoolean("appearance_search_merged",false)
     }
-    fun primary(dark:Boolean):Color = when(palette){
+    private val sampled=linkedMapOf<String,String>()
+    // Compose observes only the tone of the active book, not a separate image request.
+    private val tones=mutableStateMapOf<String,CoverTone>()
+    private val app=context.applicationContext
+    fun recordCover(bookId:String,model:String,drawable:Drawable) {
+        if(palette!=PaletteCover || model.isBlank() || sampled[bookId]==model)return
+        val bitmap=(drawable as? BitmapDrawable)?.bitmap ?: return
+        if(bitmap.width<2 || bitmap.height<2 || bitmap.config==Bitmap.Config.HARDWARE)return
+        // 16x16 samples from a decoded drawable; no duplicate request, downscale,
+        // disk write, or iteration over the full cover pixels.
+        val pixels=runCatching {
+            IntArray(256){i->bitmap.getPixel((bitmap.width-1)*(i%16)/15,(bitmap.height-1)*(i/16)/15)}
+        }.getOrNull()?:return
+        val tone=sampledCoverTone(pixels)
+        sampled.remove(bookId)
+        sampled[bookId]=model
+        if(tone==null)tones.remove(bookId) else tones[bookId]=tone
+        if(sampled.size>160){
+            val old=sampled.keys.firstOrNull{it!=bookId}
+            if(old!=null){sampled.remove(old);tones.remove(old)}
+        }
+    }
+    fun primary(dark:Boolean,bookId:String?=null):Color = when(palette){
+        PaletteCover -> bookId?.let{tones[it]}?.let{Color(coverAccent(it,dark))}
+            ?: if(dark) Color(0xffffa6a3) else Color(0xffa33b4d)
+        PaletteMonet -> {
+            val system=if(dark) dynamicDarkColorScheme(app) else dynamicLightColorScheme(app)
+            Color(accessibleAccent(system.primary.toArgb(),dark))
+        }
         1 -> if(dark) Color(0xff9fc5ff) else Color(0xff3a63b7)
         2 -> if(dark) Color(0xffb5cda5) else Color(0xff477d65)
         3 -> if(dark) Color(0xffcbb5ff) else Color(0xff7154b4)
@@ -69,6 +101,8 @@ class Appearance(context:Context) {
         7 -> if(dark) Color(0xffe4e4e4) else Color(0xff242424)
         else -> if(dark) Color(0xffffa6a3) else Color(0xffa33b4d)
     }
+    /** Controls on dark reader glass need the light counterpart even in light app mode. */
+    fun readerAccent(bookId:String):Color = primary(true,bookId)
 }
 
 class Main : ComponentActivity() {
@@ -131,7 +165,10 @@ class Main : ComponentActivity() {
         setContent {
             val d=when(appearance.theme){1->isSystemInDarkTheme();2->true;else->lib.dark}
             val pure=appearance.theme==2
-            val primary = appearance.primary(d)
+            // The rest of the app keeps a stable warm surface; only the active
+            // manga's detail/reader controls use its decoded cover tone.
+            val activeBook = lib.current.id.takeIf { lib.screen==Screen.Detail || lib.screen==Screen.Reader }
+            val primary = appearance.primary(d,activeBook)
             val softWhite = Color(0xfff8f8f8)
             val darkBase = if(pure) Color.Black else Color(0xff141414)
             val colors =

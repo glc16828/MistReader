@@ -25,6 +25,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalView
+import android.view.HapticFeedbackConstants
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -40,7 +42,6 @@ private const val ProjectUrl = "https://github.com/glc16828/MistReader"
 private data class SettingsDestination(val key:String,val title:String,val icon:ImageVector)
 private val settingsDestinations=listOf(
     SettingsDestination("appearance","外观与导航",Icons.Rounded.Palette),
-    SettingsDestination("reading","阅读设置",Icons.Rounded.AutoStories),
     SettingsDestination("shelf","收藏与记录",Icons.Rounded.Bookmarks),
     SettingsDestination("storage","存储空间",Icons.Rounded.Storage),
     SettingsDestination("privacy","备份与恢复",Icons.Rounded.Shield),
@@ -72,8 +73,9 @@ private fun SettingsIcon(icon:ImageVector){
 @Composable
 private fun SettingsRow(title:String,icon:ImageVector,value:String?=null,sub:String?=null,
     enabled:Boolean=true,dropdown:Boolean=false,click:()->Unit){
+    val view=LocalView.current
     Row(Modifier.fillMaxWidth().heightIn(min=56.dp)
-        .clip(RoundedCornerShape(14.dp)).clickable(enabled=enabled,onClick=click)
+        .clip(RoundedCornerShape(14.dp)).clickable(enabled=enabled){view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);click()}
         .padding(horizontal=8.dp,vertical=9.dp),
         verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(13.dp)){
         SettingsIcon(icon)
@@ -92,8 +94,12 @@ private fun SettingsRow(title:String,icon:ImageVector,value:String?=null,sub:Str
 @Composable
 private fun SettingsToggle(title:String,icon:ImageVector,checked:Boolean,sub:String?=null,change:(Boolean)->Unit){
     val interaction=remember{MutableInteractionSource()}
+    val view=LocalView.current
     Row(Modifier.fillMaxWidth().heightIn(min=56.dp).clip(RoundedCornerShape(14.dp))
-        .toggleable(checked,interactionSource=interaction,indication=null,role=Role.Switch,onValueChange=change)
+        .toggleable(checked,interactionSource=interaction,indication=null,role=Role.Switch,onValueChange={
+            if(it!=checked)view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            change(it)
+        })
         .padding(horizontal=8.dp,vertical=9.dp),verticalAlignment=Alignment.CenterVertically,
         horizontalArrangement=Arrangement.spacedBy(13.dp)){
         SettingsIcon(icon)
@@ -108,6 +114,7 @@ private fun SettingsToggle(title:String,icon:ImageVector,checked:Boolean,sub:Str
 @Composable
 private fun ChoiceRow(title:String,icon:ImageVector,options:List<String>,selected:Int,
                       sub:String?=null,colors:List<Color>?=null,choose:(Int)->Unit){
+    val view=LocalView.current
     var open by remember{mutableStateOf(false)}
     Box {
         SettingsRow(title,icon,options.getOrNull(selected),sub,dropdown=true){open=true}
@@ -116,18 +123,19 @@ private fun ChoiceRow(title:String,icon:ImageVector,options:List<String>,selecte
                 val color=colors?.getOrNull(index)
                 DropdownMenuItem(text={
                     Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)){
-                        if(color!=null)Box(Modifier.size(18.dp).clip(RoundedCornerShape(6.dp)).background(color))
+                        if(color!=null&&color!=Color.Unspecified)Box(Modifier.size(18.dp).clip(RoundedCornerShape(6.dp)).background(color))
                         Text(label)
                     }
-                },onClick={open=false;choose(index)},
+                },onClick={open=false;if(index!=selected){view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);choose(index)}},
                     trailingIcon={if(index==selected)Icon(Icons.Rounded.Check,"当前选择",tint=accent,modifier=Modifier.size(18.dp))})
             }
         }
     }
 }
 
-private val paletteNames=listOf("暖雾","静蓝","松绿","烟紫","杏茶","雾青","玫瑰","墨黑")
-private val paletteColors=listOf(Color(0xffa33b4d),Color(0xff3a63b7),Color(0xff477d65),Color(0xff7154b4),
+private val paletteIds=listOf(PaletteMonet,PaletteCover)+(0..7).toList()
+private val paletteNames=listOf("跟随系统 · 莫奈","封面取色","暖雾","静蓝","松绿","烟紫","杏茶","雾青","玫瑰","墨黑")
+private val paletteColors=listOf(Color.Unspecified,Color.Unspecified,Color(0xffa33b4d),Color(0xff3a63b7),Color(0xff477d65),Color(0xff7154b4),
     Color(0xff925621),Color(0xff216f77),Color(0xff9b476b),Color(0xff242424))
 
 @Composable
@@ -140,17 +148,6 @@ private fun openProjectPage(l:Library,url:String){
         .onFailure{l.notify("没有可打开链接的浏览器")}
 }
 
-@Composable
-private fun ReadingDefaults(l:Library){
-    val p=readerState(l).profile
-    SettingsGroup("阅读"){
-        ChoiceRow("阅读方式",Icons.Rounded.AutoStories,listOf("上下滚动","从左向右","从右向左"),p.mode){
-            changeReaderProfile(l){old->old.copy(mode=it)}
-        }
-    }
-    SettingsNote("亮度、屏幕方向、裁白边等选项都可以在阅读器中调整。")
-}
-
 private fun bytesText(l:Library,n:Long)=android.text.format.Formatter.formatFileSize(l.host,n)
 
 @Composable
@@ -160,7 +157,7 @@ private fun StorageSettings(l:Library){
     var refresh by remember{mutableIntStateOf(0)}
     var clearing by remember{mutableStateOf(false)}
     var confirm by remember{mutableStateOf<TemporaryCacheKind?>(null)}
-    LaunchedEffect(refresh,l.saved.map{it.folder},l.queue.map{it.id},l.shelf.filter{it.local}.map{it.id}){
+    LaunchedEffect(refresh,l.saved.map{it.folder},l.queue.map{it.id},l.localCopies.map{it.id}){
         storage=storageBreakdown(l)
     }
     val data=storage
@@ -182,7 +179,7 @@ private fun StorageSettings(l:Library){
         SettingsRow("离线下载",Icons.Rounded.Download,data?.let{bytesText(l,it.downloadBytes)},
             "已保存 ${l.saved.size} 个章节"){l.go(Screen.Downloads)}
         SettingsDivider()
-        SettingsRow("本地漫画",Icons.Rounded.Folder,data?.let{bytesText(l,it.localBytes)},"在收藏中管理本地作品"){l.go(Screen.Shelf)}
+        SettingsRow("本地漫画",Icons.Rounded.Folder,data?.let{bytesText(l,it.localBytes)},"查看已导入的本地副本"){l.sheet="local-library"}
         SettingsDivider()
         SettingsToggle("仅 Wi-Fi 下载",Icons.Rounded.Wifi,l.wifiOnly,change=l::changeWifiOnly)
     }
@@ -269,7 +266,7 @@ fun Settings(l:Library){
             }
         }
     }
-    LaunchedEffect(section){if(section!="privacy")preview=null}
+    LaunchedEffect(section){if(section=="reading")section="";if(section!="privacy")preview=null}
     Column(Modifier.fillMaxSize()){
         if(section.isEmpty()) Header(l,"设置")
         else {
@@ -286,13 +283,13 @@ fun Settings(l:Library){
             when(section){
                 ""->{
                     SettingsGroup("偏好"){
-                        settingsDestinations.take(3).forEachIndexed{index,dest->
+                        settingsDestinations.take(2).forEachIndexed{index,dest->
                             if(index>0)SettingsDivider()
                             SettingsRow(dest.title,dest.icon){section=dest.key}
                         }
                     }
                     SettingsGroup("数据管理"){
-                        settingsDestinations.drop(3).dropLast(1).forEachIndexed{index,dest->
+                        settingsDestinations.drop(2).dropLast(1).forEachIndexed{index,dest->
                             if(index>0)SettingsDivider()
                             SettingsRow(dest.title,dest.icon){section=dest.key}
                         }
@@ -319,7 +316,8 @@ fun Settings(l:Library){
                             }
                         }
                         SettingsDivider()
-                        ChoiceRow("主题色",Icons.Rounded.Palette,paletteNames,look.palette,colors=paletteColors,choose=look::selectPalette)
+                        ChoiceRow("主题色",Icons.Rounded.Palette,paletteNames,paletteIds.indexOf(look.palette),
+                            sub="封面取色仅作用于作品详情与阅读器",colors=paletteColors){look.selectPalette(paletteIds[it])}
                     }
                     SettingsGroup("底部导航"){
                         SettingsToggle("固定底部导航",Icons.Rounded.ViewDay,!look.compactDock,"关闭后随滑动收起"){look.selectCompact(!it)}
@@ -334,7 +332,6 @@ fun Settings(l:Library){
                     }
                     SettingsNote("触感反馈和减少动态效果遵循系统设置。")
                 }
-                "reading"->ReadingDefaults(l)
                 "shelf"->{
                     SettingsGroup{
                         ChoiceRow("收藏排序",Icons.Rounded.Sort,listOf("最近收藏","最近阅读","漫画名称"),l.shelfSort){

@@ -1,6 +1,7 @@
 package cn.mist.reader
 
 import android.os.Build
+import android.view.HapticFeedbackConstants
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
@@ -188,7 +189,7 @@ fun Glass(
     val tint =
         if (reader) Color(0xff111017).copy(alpha = if (effect == null) .78f else if(shader==null) .56f else .25f)
         else (if(panel) colors.surface else if(dark) colors.surfaceVariant else colors.surface).copy(
-            alpha=if(panel) .91f else if(effect==null) .88f else if(lifted) .17f else if(dark) .23f else .42f
+            alpha=if(panel) .91f else if(effect==null) .88f else if(lifted) .35f else if(dark) .46f else .65f
         )
     Box(
         mod.shadow(if(lifted) 12.dp else if(panel) 1.dp else 5.dp, shape, clip=false,
@@ -263,8 +264,15 @@ fun LiquidSwitch(checked:Boolean, change:(Boolean)->Unit, enabled:Boolean=true, 
     var drag by remember{mutableStateOf<Float?>(null)}
     var x by remember{mutableFloatStateOf(if(checked)1f else 0f)}
     val target=if(checked)1f else 0f
+    val view=androidx.compose.ui.platform.LocalView.current
     val latestChange by rememberUpdatedState(change)
     val latestChecked by rememberUpdatedState(checked)
+    val commit:(Boolean)->Unit={value->
+        if(value!=latestChecked){
+            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            latestChange(value)
+        }
+    }
     // Seed the spring at the exact displayed position after a drag. There is
     // no secondary lagging animation to switch back to when the finger lifts.
     LaunchedEffect(target,drag!=null,reduced){
@@ -283,7 +291,7 @@ fun LiquidSwitch(checked:Boolean, change:(Boolean)->Unit, enabled:Boolean=true, 
                 detectHorizontalDragGestures(
                     onDragStart={drag=x},
                     onDragCancel={drag=null},
-                    onDragEnd={val result=x>.5f;if(result!=latestChecked)latestChange(result);drag=null}
+                    onDragEnd={val result=x>.5f;commit(result);drag=null}
                 ){event,delta->
                     event.consume()
                     x=(x+delta/(size.width*(22f/56f)).coerceAtLeast(1f)).coerceIn(0f,1f)
@@ -292,7 +300,7 @@ fun LiquidSwitch(checked:Boolean, change:(Boolean)->Unit, enabled:Boolean=true, 
             } else Modifier)
             .then(if(interactive) Modifier.toggleable(
                 value=checked,enabled=enabled,role=Role.Switch,interactionSource=interaction,indication=null,
-                onValueChange=change
+                onValueChange=commit
             ) else Modifier),
         contentAlignment=Alignment.CenterStart,
     ) {
@@ -411,7 +419,11 @@ fun Dock(l: Library, mod: Modifier, compaction: Float = 0f) {
             val middleWidth=(maxWidth-leftWidth-rightWidth-firstGap-lastGap).coerceAtLeast(0.dp)
             Glass(Modifier.align(Alignment.CenterStart).width(leftWidth).height(64.dp+(button-64.dp)*p),radius=34.dp){
                 if(p<.38f){
-                    Box(Modifier.matchParentSize().graphicsLayer{alpha=(1f-p/.38f).coerceIn(0f,1f)}){
+                    // Do not squeeze Chinese labels into shrinking tab cells.
+                    // Keep expanded geometry, fade and clip as the outer capsule shrinks.
+                    Box(Modifier.wrapContentWidth(Alignment.Start,unbounded=true)
+                        .requiredWidth(expandedWidth).fillMaxHeight()
+                        .graphicsLayer{alpha=(1f-p/.38f).coerceIn(0f,1f)}){
                         ExpandedDockTabs(l,merged)
                     }
                 }else{
@@ -432,6 +444,7 @@ fun Dock(l: Library, mod: Modifier, compaction: Float = 0f) {
                     if(p>.48f&&middleWidth>=64.dp){
                         Row(Modifier.fillMaxSize().graphicsLayer{alpha=((p-.48f)/.42f).coerceIn(0f,1f)}
                             .clip(CircleShape).clickable{
+                                if(l.touch)l.host.window.decorView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                                 if(spot==null)l.go(Screen.Shelf)
                                 else l.open(spot.book,true)
                             }.padding(horizontal=10.dp),
@@ -456,7 +469,10 @@ fun Dock(l: Library, mod: Modifier, compaction: Float = 0f) {
                 }
             }
             if(rightWidth>1.dp)Glass(Modifier.align(Alignment.CenterEnd).width(rightWidth).height(button),radius=31.dp){
-                if(rightWidth>=44.dp)Tool(Icons.Rounded.Search,"搜索",Modifier.align(Alignment.Center)){l.go(Screen.Search)}
+                if(rightWidth>=44.dp)Tool(Icons.Rounded.Search,"搜索",Modifier.align(Alignment.Center)){
+                    if(l.touch)l.host.window.decorView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    l.go(Screen.Search)
+                }
             }
         }
     }

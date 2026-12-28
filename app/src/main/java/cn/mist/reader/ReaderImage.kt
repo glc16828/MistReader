@@ -336,7 +336,6 @@ internal fun ReaderPage(
                         }) { Text("此页加载失败 · 重试") }
                         if(onlinePage && l.current.sid.isNotBlank() && !l.busy) Link("换源") {
                             if(onSwitchSource!=null)onSwitchSource() else {
-                                l.autoScroll=0
                                 l.sheet="alternatives"
                                 l.findAlternatives(l.current)
                             }
@@ -357,8 +356,10 @@ internal fun ReaderPage(
                     onSuccess = {
                         loading = false
                         autoAttempt = 0
-                        if(it.result.dataSource==coil.decode.DataSource.NETWORK)
-                            checkProof?.let { (sourceId,fingerprint)-> l.markSourcePageDecoded(sourceId,fingerprint) }
+                        checkProof?.let { (sourceId,fingerprint)->
+                            l.markSourcePageDecoded(sourceId,fingerprint,
+                                fromNetwork=it.result.dataSource==coil.decode.DataSource.NETWORK)
+                        }
                         if (freshMount) onFresh()
                         val d = it.result.drawable
                         val r = if (d.intrinsicWidth > 0 && d.intrinsicHeight > 0)
@@ -369,7 +370,7 @@ internal fun ReaderPage(
                             oldWide = true
                             half = if (readerRtl(profile.mode)) 2 else 1
                         }
-                        if (profile.background == 2) averageEdge(d)?.let(color)
+                        averageEdge(d)?.let(color)
                     },
                     onError = { loading = false; failed = true }
                 )

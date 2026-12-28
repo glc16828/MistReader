@@ -175,6 +175,8 @@ internal class SourceAccessException(val state: SourcePageResult) : IllegalState
 internal interface NativeSourceBackend {
     fun search(p: Provider, query: String, page: Int): List<Book>
     fun discover(p: Provider, feed: DiscoveryFeedRule): List<Book>
+    fun discoverPage(p:Provider,feed:DiscoveryFeedRule,page:Int):List<Book> =
+        if(page==1) discover(p,feed) else emptyList()
     fun catalog(p: Provider, b: Book): Pair<Book, List<Chapter>>
     fun pages(p: Provider, b: Book, c: Chapter): SourcePageResult
     fun accountStatus(p: Provider): SourceAccountStatus = SourceAccountStatus.Unsupported
@@ -185,6 +187,7 @@ internal interface NativeSourceBackend {
 private object LegacyNetworkBackend : NativeSourceBackend {
     override fun search(p: Provider, query: String, page: Int) = Network.search(p, query, page)
     override fun discover(p: Provider, feed: DiscoveryFeedRule) = Network.discover(p, feed)
+    override fun discoverPage(p:Provider,feed:DiscoveryFeedRule,page:Int) = Network.discover(p,feed,page)
     override fun catalog(p: Provider, b: Book) = Network.catalog(p, b)
     override fun pages(p: Provider, b: Book, c: Chapter) = SourcePageResult.Pages(Network.pages(p, b, c))
 }
@@ -206,11 +209,12 @@ internal class SourceDispatcher(private val backend: NativeSourceBackend) {
         return backend.search(source, query, page).onEach { identity(source, it) }
     }
 
-    fun discover(p: Provider, feed: DiscoveryFeedRule, allowDisabled: Boolean = false): List<Book> {
+    fun discover(p: Provider, feed: DiscoveryFeedRule, allowDisabled: Boolean = false, page:Int=1): List<Book> {
         val source = gate(p, SourceCapability.DISCOVER, allowDisabled)
         // Only feeds actually advertised by this source may be dispatched, not arbitrary endpoints.
         require(feed in discoveryFeeds(source)) { "该发现列表不属于当前图源" }
-        return backend.discover(source, feed).onEach { identity(source, it) }
+        require(discoveryPageAddress(source,feed,page)!=null) { "该栏目没有声明分页" }
+        return backend.discoverPage(source, feed,page).onEach { identity(source, it) }
     }
 
     fun catalog(p: Provider, b: Book, allowDisabled: Boolean = false): Pair<Book, List<Chapter>> {
@@ -251,8 +255,8 @@ internal object SourceRouter {
 
     fun search(p: Provider, query: String, page: Int, allowDisabled: Boolean = false) =
         dispatcher.search(p, query, page, allowDisabled)
-    fun discover(p: Provider, feed: DiscoveryFeedRule, allowDisabled: Boolean = false) =
-        dispatcher.discover(p, feed, allowDisabled)
+    fun discover(p: Provider, feed: DiscoveryFeedRule, allowDisabled: Boolean = false,page:Int=1) =
+        dispatcher.discover(p, feed, allowDisabled,page)
     fun catalog(p: Provider, b: Book, allowDisabled: Boolean = false) =
         dispatcher.catalog(p, b, allowDisabled)
     fun pages(p: Provider, b: Book, c: Chapter, allowDisabled: Boolean = false) =

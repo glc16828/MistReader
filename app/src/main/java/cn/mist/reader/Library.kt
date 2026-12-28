@@ -82,43 +82,39 @@ class Library(val host: Main, val scope: CoroutineScope) {
         private set
     private var previewSubscriptionAddress: String? = null
     private val recommendationPrefs = host.getSharedPreferences("recommendation_cache", Context.MODE_PRIVATE)
-    private val discovery = DiscoveryController(scope, fetch = { task ->
-        // Real declared feeds take priority; bounded real searches are separately labeled.
+    private val discovery = SelectedDiscoveryController(scope, fetch = { task ->
         network {
-            if(task.rule!=null) SourceRouter.discover(task.provider,task.rule)
+            if(task.rule!=null) SourceRouter.discover(task.provider,task.rule,page=task.page)
             else task.query?.let{SourceRouter.search(task.provider,it,1)} ?: emptyList()
         }
-    }, readCache={ recommendationPrefs.getString("home_rows_41",null)
-            ?: encodeRecommendationCache(decodeRecommendationCache(recommendationPrefs.getString("good_rows","[]") ?: "[]")
-                .filter{!it.section.searchFallback}) },
-        writeCache={ value -> recommendationPrefs.edit().putString("home_rows_41",value).apply() },
+    }, readCache={ recommendationPrefs.getString("home_rows_42",null)
+            ?: recommendationPrefs.getString("home_rows_41","[]") ?: "[]" },
+        writeCache={ value -> recommendationPrefs.edit().putString("home_rows_42",value).apply() },
+        readChoice={ recommendationPrefs.getString("home_source_42","") ?: "" },
+        writeChoice={ recommendationPrefs.edit().putString("home_source_42",it).apply() },
         healthPriority={ id -> when(sourceInfo[id]?.status) {
             "正常" -> 10
             "失败" -> -10
             "待检查" -> -2
             else -> 0
         } })
-    /** Exact enabled, native-compatible rules only. Previously read works supplement
-     * insufficient remote feed data as an explicitly labeled local history section. */
+    val discoverySources:List<Provider> get()=discovery.choices
+    val discoverySelectedId:String get()=discovery.selectedId
+    fun selectDiscoverySource(id:String)=discovery.choose(id)
     val discoverySections:List<DiscoverySection> get(){
         val live=discovery.sections
-        if(aggregateHomeBooks(live).size>=12 || !ready)return live
-        val byId=providers.associateBy{it.id}
-        fun localRows(books:Sequence<Book>,label:String,searchFallback:Boolean):List<DiscoverySection>{
-            val compatible=mutableMapOf<String,Boolean>()
-            val known=books.filter{b->compatible.getOrPut(b.sid){
-                byId[b.sid]?.let{it.active && it.readUsable && homeSafeSource(it)}==true
-            }}.mapNotNull(::normalizedComicBook).distinctBy{it.sid to it.url}.take(12).toList()
-            return known.groupBy{it.sid}.map{(sid,candidates)->
-                DiscoverySection(stableRulesFingerprint(mapOf("local" to sid,"label" to label)),sid,byId.getValue(sid).name,
-                    label,DiscoveryKind.Other,candidates,searchFallback=searchFallback)
-            }
-        }
-        val searched=if(incognito)emptyList() else localRows(results.asSequence(),"搜索发现 · 本次搜索",true)
-        val recent=if(incognito)emptyList() else localRows(history.asSequence().map{it.book},"最近浏览",false)
-        return live+searched+recent
+        val sid=discovery.selectedId
+        if(sid.isEmpty()||incognito||!ready||aggregateHomeBooks(live).size>=8)return live
+        val p=discovery.choices.firstOrNull{it.id==sid}?:return live
+        val already=live.flatMap{it.books}.map{it.url}.toSet()
+        val known=history.asSequence().map{it.book}.filter{it.sid==sid&&it.url !in already}
+            .mapNotNull(::normalizedComicBook).distinctBy{it.url}.take(12).toList()
+        if(known.isEmpty())return live
+        return live+DiscoverySection(stableRulesFingerprint(mapOf("local" to sid)),sid,p.name,
+            "最近浏览",DiscoveryKind.Other,known)
     }
     val discoveryLoading:Boolean get()=discovery.loading
+    val discoveryLoadingSection:String? get()=discovery.loadingSection
     val discoveryCapableSources:Int get()=discovery.capableSources
     val discoveryStatus:String get()=discovery.status
     val discoveryHasMore:Boolean get()=discovery.hasMore
@@ -126,6 +122,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
     internal val discoveryDiagnostics:Map<String,List<HomeFeedDiagnostic>> get()=discovery.diagnostics
     fun retryDiscovery(providerId:String)=discovery.retry(providerId)
     fun loadMoreDiscovery()=discovery.loadMore()
+    fun loadMoreDiscovery(sectionId:String)=discovery.loadMore(sectionId)
     private fun onDiscoverySourcesChanged() {
         if(ready) {
             // Synchronize providers before exposing Home; no stale snapshot restart.
@@ -137,6 +134,9 @@ class Library(val host: Main, val scope: CoroutineScope) {
     private val chapterFingerprints=LinkedHashMap<String,Pair<Map<String,String>,String>>()
     private var sourceTestJob: Job? = null
     private var sourceTestGeneration = 0
+    private var sourceTestCompleted by mutableStateOf(false)
+    var sourceTestCompletion by mutableIntStateOf(0)
+        private set
     private var sourceTestPendingIds = mutableSetOf<String>()
     private var sourceRulesById = emptyMap<String, Map<String,String>>()
     private var sourceWriteJob: Job? = null
@@ -146,7 +146,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
     var sourceReasons by mutableStateOf<Map<String, String?>>(emptyMap())
         private set
     val failedSourceIds: Set<String>
-        get() = sourceInfo.filterValues { it.tone == SourceHealthTone.Red }.keys
+        get() = if(testingSources || !sourceTestCompleted)emptySet() else sourceInfo.filterValues { it.status == "失败" }.keys
             .intersect(batchReportedIds).intersect(providers.map { it.id }.toSet())
     var sourceTestDone by mutableIntStateOf(0)
         private set
@@ -181,6 +181,9 @@ class Library(val host: Main, val scope: CoroutineScope) {
         private set
     var lastImportDiagnostics by mutableStateOf(validatedImportDiagnostics(prefs.getString("lastSourceImportDiagnostics",null)))
         private set
+    var sourceImportAudit by mutableStateOf(validatedImportAudit(prefs.getString("sourceImportAudit42",null)))
+        private set
+    private var importAuditPreviewTime:Long?=null
     var sourceInfo by mutableStateOf<Map<String, SourceHealth>>(emptyMap())
         private set
     var testingSources by mutableStateOf(false)
@@ -249,6 +252,14 @@ class Library(val host: Main, val scope: CoroutineScope) {
     var shelf by mutableStateOf(decode<Book>(prefs.getString("shelf", "[]")!!))
     var history by mutableStateOf(decode<Spot>(prefs.getString("recent", "[]")!!))
     var marks by mutableStateOf(decode<Spot>(prefs.getString("marks", "[]")!!))
+    // Unlike history, removed local books are not capped at 100 entries. Keep
+    // their original metadata and media reachable even after unfavoriting.
+    private var retainedLocalBooks by mutableStateOf(decode<Book>(prefs.getString("retainedLocalBooks","[]")!!))
+    val localCopies:List<Book> get() =
+        (shelf+retainedLocalBooks+history.map{it.book}+marks.map{it.book})
+            .filter{it.local&&it.id.matches(Regex("[0-9]+"))&&it.pages?.isNotEmpty()==true}
+            .distinctBy{it.id}
+    private var deletingLocalCopy=false
     var saved by mutableStateOf(decode<Saved>(prefs.getString("saved", "[]")!!))
     var providers by mutableStateOf<List<Provider>>(emptyList())
     var ready by mutableStateOf(false)
@@ -287,7 +298,6 @@ class Library(val host: Main, val scope: CoroutineScope) {
     var shelfFilter by mutableIntStateOf(0)
     var shelfTerm by mutableStateOf("")
     var shelfOrder by mutableIntStateOf(0)
-    var autoScroll by mutableIntStateOf(0)
 
     init {
         prefs.registerOnSharedPreferenceChangeListener(settingsListener)
@@ -445,30 +455,35 @@ class Library(val host: Main, val scope: CoroutineScope) {
         if(sourceRulesById[provider.id]!=provider.rules)return
         val previous=retainedSourceHealth[provider.id]
         val fingerprint=stableRulesFingerprint(provider.rules)
-        // Never let an older background check downgrade a newer successful actual read.
-        if(previous?.fingerprint==fingerprint && previous.checkedAt>startedAt &&
-            previous.tone==SourceHealthTone.Green && health.tone!=SourceHealthTone.Green)return
-        val next=health.copy(fingerprint=fingerprint,checkedAt=System.currentTimeMillis(),detail=health.detail.take(300))
+        val now=System.currentTimeMillis()
+        val next=mergeSourceHealth(previous,health.copy(fingerprint=fingerprint),now,if(startedAt==0L)now else startedAt)
         retainedSourceHealth=retainedSourceHealth+(provider.id to next)
         sourceInfo=sourceInfo+(provider.id to next)
         saveSourceHealth()
     }
 
-    /** Proof belongs to the exact rules that produced chapter metadata, not the currently
-     * selected source after a possible asynchronous rule edit. Reader invokes this only
-     * for a successful Coil NETWORK decode. */
+    /** Proof is tied to the exact rules producing reader metadata, including cached images. */
     fun readerSourceProofFor(path:String):Pair<String,String>? =
         readerSourceProof?.takeIf { !incognito && !offlineOnly && screen==Screen.Reader &&
             current.sid==it.first && path.startsWith("/img?") && path in pages }
 
-    fun markSourcePageDecoded(sourceId:String,fingerprint:String) {
+    fun markSourcePageDecoded(sourceId:String,fingerprint:String,fromNetwork:Boolean=true) {
         if(incognito || offlineOnly || screen!=Screen.Reader || current.sid!=sourceId)return
         val p=providers.firstOrNull { it.id==sourceId && it.active } ?: return
         if(chapterCacheSourceFingerprint(current)!=fingerprint)return
         val existing=sourceInfo[sourceId]
-        if(existing?.tone==SourceHealthTone.Green && existing.fingerprint==fingerprint &&
-            System.currentTimeMillis()-existing.checkedAt<24*60*60*1000L)return
-        publishSourceHealth(p,SourceHealth("正常","实际阅读 · 网络图片已解码"))
+        val now=System.currentTimeMillis()
+        if(!fromNetwork) {
+            if(existing?.fingerprint==fingerprint && now-existing.lastCachedAt<60*60*1000L)return
+            val next=mergeCachedSourceHealth(existing,fingerprint,now)
+            retainedSourceHealth=retainedSourceHealth+(sourceId to next)
+            sourceInfo=sourceInfo+(sourceId to next)
+            saveSourceHealth()
+            return
+        }
+        if(existing?.tone==SourceHealthTone.Green && existing.fingerprint==fingerprint && now-existing.checkedAt<10*60*1000L)return
+        publishSourceHealth(p,SourceHealth("正常","实际阅读 · 网络图片已解码",
+            stages=listOf(SourceHealthStage("阅读","通过","实际网络图片解码成功"))))
     }
 
     // Validate only changed rule records, not every enable/disable tap.
@@ -1034,7 +1049,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
                             "mode" -> if(v.isNumber) editor.putInt(key, v.asInt.coerceIn(0, 7))
                             "light" -> if(v.isNumber) editor.putInt(key,if(v.asInt==2)2 else 1)
                             "appearance_theme","appearance_quality" -> if(v.isNumber) editor.putInt(key,v.asInt.coerceIn(0,2))
-                            "appearance_palette" -> if(v.isNumber) editor.putInt(key,v.asInt.coerceIn(0,7))
+                            "appearance_palette" -> if(v.isNumber) editor.putInt(key,v.asInt.coerceIn(0,PaletteMonet))
                             "reader.profile","reader.bookProfiles","reader.scrolls","reader.ratios" ->
                                 if(v.isString) safeReaderSetting(key,v.asString)?.let { editor.putString(key,it) }
                             "searchConcurrency" -> if(v.isNumber) editor.putInt(key,v.asInt.coerceIn(2,8))
@@ -1122,26 +1137,71 @@ class Library(val host: Main, val scope: CoroutineScope) {
         if(ready) keep("recent",history)
     }
 
-    fun favorite() {
-        val b = current
-        if (shelf.any { it.id == b.id }) {
-            shelf = shelf.filterNot { it.id == b.id }
-            if (b.local) {
-                if (b.id.matches(Regex("[0-9]+")))
-                    scope.launch(Dispatchers.IO) { File(files, b.id).deleteRecursively() }
-                history = history.filterNot { it.book.id == b.id }
-                keep("recent", history)
-                marks = marks.filterNot { it.book.id == b.id }
-                keep("marks", marks)
-                results = results.filterNot { it.id == b.id }
-                back()
-            }
-            notify("已移出书架")
-        } else {
-            shelf = listOf(b) + shelf
-            notify("已加入书架")
+    /** Removing a favorite affects membership only; local media and history remain accessible. */
+    fun removeFavorites(ids:Set<String>) {
+        if(ids.isEmpty())return
+        val removed=shelf.filter{it.id in ids}
+        if(removed.isEmpty())return
+        retainedLocalBooks=(removed.filter{it.local}+retainedLocalBooks).distinctBy{it.id}
+        shelf=shelf.filterNot{it.id in ids}
+        val books=shelf; val local=retainedLocalBooks
+        scope.launch(writes+NonCancellable){
+            // Write the two indices atomically. Otherwise process death between
+            // the writes could orphan an imported manga with no history yet.
+            val ok=prefs.edit().putString("retainedLocalBooks",gson.toJson(local))
+                .putString("shelf",gson.toJson(books)).commit()
+            if(!ok)withContext(Dispatchers.Main){notify("收藏保存失败，请检查存储空间")}
         }
-        keep("shelf", shelf)
+        scheduleBackup()
+    }
+
+    fun favorite() {
+        val b=current
+        if(shelf.any{it.id==b.id}) {
+            removeFavorites(setOf(b.id))
+            notify("已移出收藏")
+        }else{
+            shelf=listOf(b)+shelf
+            keep("shelf",shelf)
+            notify("已加入收藏")
+        }
+    }
+
+    /** Only used by the dedicated, confirmed delete-local-copy action. */
+    fun deleteLocalCopy() {
+        val b=current
+        if(!b.local || !b.id.matches(Regex("[0-9]+")) || deletingLocalCopy)return
+        deletingLocalCopy=true
+        scope.launch {
+            try{
+                val removed=withContext(Dispatchers.IO){
+                    val dir=File(files,b.id)
+                    // Owned import dir, not an original SAF file or arbitrary path.
+                    dir.canonicalFile.parentFile==files.canonicalFile &&
+                        !java.nio.file.Files.isSymbolicLink(dir.toPath()) &&
+                        (!dir.exists()||dir.deleteRecursively())
+                }
+                if(!removed){notify("本地副本删除失败");return@launch}
+                shelf=shelf.filterNot{it.id==b.id}
+                retainedLocalBooks=retainedLocalBooks.filterNot{it.id==b.id}
+                history=history.filterNot{it.book.id==b.id}
+                marks=marks.filterNot{it.book.id==b.id}
+                results=results.filterNot{it.id==b.id}
+                val collection=shelf; val local=retainedLocalBooks;val recent=history; val bookmarks=marks
+                historySaveJob?.cancel()
+                withContext(writes+NonCancellable){
+                    prefs.edit().putString("shelf",gson.toJson(collection))
+                        .putString("retainedLocalBooks",gson.toJson(local))
+                        .putString("recent",gson.toJson(recent))
+                        .putString("marks",gson.toJson(bookmarks)).commit()
+                }
+                scheduleBackup()
+                if(current.id==b.id && screen==Screen.Detail)back()
+                notify("已删除应用内副本")
+            }catch(e:CancellationException){throw e}
+            catch(_:Exception){notify("本地副本删除失败")}
+            finally{deletingLocalCopy=false}
+        }
     }
 
     fun mark() {
@@ -1169,7 +1229,6 @@ class Library(val host: Main, val scope: CoroutineScope) {
         screen = dest
         if(ready) discovery.setHomeVisible(dest==Screen.Home)
         lastBack = 0
-        autoScroll = 0
     }
 
     fun go(dest: Screen) {
@@ -1463,10 +1522,43 @@ class Library(val host: Main, val scope: CoroutineScope) {
         prefs.edit().putString("lastSourceImportDiagnostics",gson.toJson(diagnostic)).apply()
     }
 
+    private fun rememberImportAudit(report:SourceImportBatch?,phase:String,existing:List<Provider> = providers,message:String = "") {
+        val time=importAuditPreviewTime ?: System.currentTimeMillis()
+        val previous=sourceImportAudit.firstOrNull{it.time==time}
+        val audit=if(report!=null)importAudit(report,existing,time,phase).let{if(message.isBlank())it else it.copy(summary=(it.summary+"；"+message).take(300))}
+            else previous?.copy(phase=phase,summary=if(message.isBlank())previous.summary else message.take(300))
+                ?: SourceImportAudit(time,phase,message.take(300),0,emptyList())
+        sourceImportAudit=(listOf(audit)+sourceImportAudit.filter{it.time!=time}).take(5)
+        prefs.edit().putString("sourceImportAudit42",gson.toJson(sourceImportAudit)).apply()
+        importAuditPreviewTime=if(phase=="预览")time else null
+    }
+
+    fun exportSourceAudit(uri:Uri) {
+        val imports=sourceImportAudit
+        val checks=providers.mapNotNull { p->sourceInfo[p.id]?.let { h->
+            // Source names already visible to the user; never export rules, IDs, URLs, keywords or book metadata.
+            fun redact(stages:List<SourceHealthStage>)=stages.map{stage->stage.copy(detail=auditText(stage.detail,150))}
+            mapOf("name" to auditText(p.name,100),"status" to h.status,"detail" to auditText(h.detail,300),"checkedAt" to h.checkedAt,
+                "lastVerifiedAt" to h.lastVerifiedAt,"lastCachedAt" to h.lastCachedAt,"stages" to redact(h.stages),
+                "attempts" to h.attempts.map{a->a.copy(detail=auditText(a.detail,300),stages=redact(a.stages))})
+        } }
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    requireNotNull(host.contentResolver.openOutputStream(uri,"wt")) { "无法创建报告文件" }.use {
+                        it.writer().use { w->gson.toJson(mapOf("imports" to imports,"checks" to checks),w) }
+                    }
+                }
+                notify("已导出图源诊断报告")
+            }catch(e:CancellationException){throw e}
+            catch(_:Exception){notify("报告导出失败")}
+        }
+    }
+
     private suspend fun commitImported(report: SourceImportBatch, address: String? = null) {
         val old = providers
         val data = report.accepted
-        if(data.isEmpty())rememberImportDiagnostics(report,old)
+        if(data.isEmpty()){rememberImportDiagnostics(report,old);rememberImportAudit(report,"失败",old)}
         require(data.isNotEmpty()) { "没有兼容图源，已跳过 ${report.rejected.size} 条" }
         val safeAddress = address?.let(::safeSubscriptionAddress)
         val previous = subscriptions.firstOrNull { it.url == safeAddress }
@@ -1492,6 +1584,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
         }
         importSummary = report.summary(old)
         rememberImportDiagnostics(report,old)
+        rememberImportAudit(report,"已保存",old)
         previewSources = emptyList()
         previewImportReport = null
         rawPreviewImportReport = null
@@ -1510,7 +1603,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
         scope.launch {
             try { val raw=readSourceInput(uri,address); commitImported(withContext(Dispatchers.Default){raw.nativeOnly()}, address.takeIf { uri==null }) }
             catch (e: CancellationException) { throw e }
-            catch (e: Exception) { notify("导入失败：${sourceDiagnostic(e.message)}") }
+            catch (e: Exception) { rememberImportAudit(null,"失败",message=sourceDiagnostic(e.message));notify("导入失败：${sourceDiagnostic(e.message)}") }
             finally { importing = false }
         }
     }
@@ -1533,9 +1626,10 @@ class Library(val host: Main, val scope: CoroutineScope) {
                 previewImportReport = report
                 previewSubscriptionAddress=address.takeIf { uri==null }
                 importSummary = report.summary(providers)
-                if(report.accepted.isEmpty())rememberImportDiagnostics(report,providers)
+                rememberImportDiagnostics(report,providers)
+                rememberImportAudit(report,"预览")
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { notify("导入预览失败：${sourceDiagnostic(e.message)}") }
+            catch (e: Exception) { rememberImportAudit(null,"失败",message=sourceDiagnostic(e.message));notify("导入预览失败：${sourceDiagnostic(e.message)}") }
             finally { importing=false }
         }
     }
@@ -1548,7 +1642,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
         scope.launch {
             try { commitImported(report,address) }
             catch (e: CancellationException) { throw e }
-            catch (e: Exception) { notify("图源保存失败：${sourceDiagnostic(e.message)}") }
+            catch (e: Exception) { rememberImportAudit(report,"失败",message=sourceDiagnostic(e.message));notify("图源保存失败：${sourceDiagnostic(e.message)}") }
             finally { importing=false }
         }
     }
@@ -1561,9 +1655,11 @@ class Library(val host: Main, val scope: CoroutineScope) {
         previewSources=report.accepted
         previewImportReport=report
         importSummary=report.summary(providers)
+        rememberImportAudit(report,"预览")
     }
 
     fun cancelSourceImport() {
+        if(importAuditPreviewTime!=null)rememberImportAudit(previewImportReport,"已取消")
         previewSources=emptyList();previewImportReport=null;rawPreviewImportReport=null
         importKeepMetadataOnly=false;previewSubscriptionAddress=null;importSummary=""
     }
@@ -1585,6 +1681,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
                 val allowedMetadata=providers.filter { !it.usable }.map { it.remoteIdentity }.toSet()
                 val report=readSourceInput(null,record.url).nativeOnly(allowedMetadata)
                 rememberImportDiagnostics(report,providers)
+                rememberImportAudit(report,"订阅刷新")
                 val incoming=report.accepted
                 require(incoming.isNotEmpty()) { "没有兼容图源" }
                 var planned: SubscriptionPlan?=null
@@ -1638,6 +1735,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
         if (items.isEmpty() || !ready) return
         sourceTestJob?.cancel()
         val generation=++sourceTestGeneration
+        sourceTestCompleted=false
         val selected=items.distinctBy { it.id }.filter { sourceRulesById[it.id]==it.rules }
         val staticFailures=selected.filter { sourceReasons[it.id]!=null }
         val candidates=selected.filterNot { it in staticFailures }
@@ -1647,15 +1745,21 @@ class Library(val host: Main, val scope: CoroutineScope) {
         sourceTestTotal=selected.size
         for(p in staticFailures)publishSourceHealth(p,SourceHealth("原生待适配",sourceReasons[p.id].orEmpty()),System.currentTimeMillis())
         testingSources=candidates.isNotEmpty()
-        if(candidates.isEmpty())return
+        if(candidates.isEmpty()){sourceTestCompleted=true;sourceTestCompletion++;return}
+        val samples=if(incognito)emptyMap() else history.filter{spot->
+            val previous=sourceInfo[spot.book.sid]
+            val rules=sourceRulesById[spot.book.sid]
+            previous!=null&&rules!=null&&previous.fingerprint==stableRulesFingerprint(rules)&&
+                (previous.lastVerifiedAt>0||previous.lastCachedAt>0||previous.status=="正常")
+        }.distinctBy{it.book.sid}.associate{it.book.sid to it.book}
         val backend=object:SourceHealthBackend {
-            override suspend fun search(source:Provider,query:String)=network { SourceRouter.search(source,query,1,allowDisabled=true) }
-            override suspend fun discover(source:Provider,feed:DiscoveryFeedRule)=network { SourceRouter.discover(source,feed,allowDisabled=true) }
-            override suspend fun catalog(source:Provider,book:Book)=network { SourceRouter.catalog(source,book,allowDisabled=true) }
-            override suspend fun pages(source:Provider,book:Book,chapter:Chapter)=network { SourceRouter.pages(source,book,chapter,allowDisabled=true) }
+            override suspend fun search(source:Provider,query:String)=boundedSourceHealthIO { SourceRouter.search(source,query,1,allowDisabled=true) }
+            override suspend fun discover(source:Provider,feed:DiscoveryFeedRule)=boundedSourceHealthIO { SourceRouter.discover(source,feed,allowDisabled=true) }
+            override suspend fun catalog(source:Provider,book:Book)=boundedSourceHealthIO { SourceRouter.catalog(source,book,allowDisabled=true) }
+            override suspend fun pages(source:Provider,book:Book,chapter:Chapter)=boundedSourceHealthIO { SourceRouter.pages(source,book,chapter,allowDisabled=true) }
             override suspend fun decode(path:String) {
-                val bytes=network { Network.imageBytesForProbe(path) }
-                withContext(Dispatchers.Default) { decodeHealthProbeImage(bytes) }
+                val bytes=boundedSourceHealthIO { Network.imageBytesForProbe(path) }
+                boundedSourceHealthIO { decodeHealthProbeImage(bytes) }
             }
         }
         sourceTestJob=scope.launch {
@@ -1669,7 +1773,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
                                 val p=iterator.next()
                                 val started=System.currentTimeMillis()
                                 if(sourceRulesById[p.id]==p.rules) {
-                                    val health=try { probeSourceHealth(p,word,backend) }
+                                    val health=try { probeSourceHealth(p,word,backend,preferredBook=samples[p.id]) }
                                     catch(e:CancellationException){throw e}
                                     catch(e:Exception){SourceHealth("待检查",sourceDiagnostic(e.message),System.currentTimeMillis()-started)}
                                     if(generation!=sourceTestGeneration)return@launch
@@ -1682,12 +1786,20 @@ class Library(val host: Main, val scope: CoroutineScope) {
                         }
                     }
                 }
-            } finally { if(generation==sourceTestGeneration)testingSources=false }
+            } finally {
+                if(generation==sourceTestGeneration) {
+                    testingSources=false
+                    sourceTestPendingIds.clear()
+                    if(sourceTestDone==sourceTestTotal){sourceTestCompleted=true;sourceTestCompletion++}
+                }
+            }
         }
     }
 
     fun cancelSourceTests() {
         sourceTestGeneration++
+        sourceTestCompleted=false
+        batchReportedIds=emptySet()
         sourceTestJob?.cancel()
         sourceTestPendingIds.clear()
         testingSources=false

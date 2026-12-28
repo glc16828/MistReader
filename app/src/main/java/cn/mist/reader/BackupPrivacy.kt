@@ -29,7 +29,7 @@ internal fun portableText(value:String):Boolean {
 
 private val ruleFields = setOf(
     "bookSourceName","bookSourceUrl","sourceName","sourceUrl","bookSourceType","sourceType","sourceImportFormat",
-    "bookSourceGroup","sourceRemark","checkKeyWord","sourceTestKeyword","ruleTestKeyword","testKeyword","httpUserAgent","ruleSearchQueryMode",
+    "bookSourceGroup","sourceRemark","checkKeyWord","sourceTestKeyword","ruleTestKeyword","testKeyword","httpUserAgent","ruleSearchQueryMode","ruleSearchIndexPages",
     "ruleSearchUrl","searchUrl","ruleSearchMethod","ruleSearchBody","ruleSearchContentType","ruleSearchList",
     "ruleSearchBookList","searchList","ruleSearchName","ruleSearchBookName","searchName","ruleSearchNoteUrl",
     "ruleSearchBookUrl","ruleSearchDetailUrl","searchBookUrl","ruleSearchCoverUrl","ruleSearchBookCoverUrl","searchCoverUrl",

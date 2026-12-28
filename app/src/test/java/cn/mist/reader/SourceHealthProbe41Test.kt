@@ -116,4 +116,49 @@ class SourceHealthProbe41Test {
         val allowed=report.accepted.filterNot { it.usable }.map { it.remoteIdentity }.toSet()
         assertEquals(2,report.nativeOnly(allowed).accepted.size)
     }
+    @Test fun timedOutSourceRetainsCompletedStages()=runBlocking {
+        val backend=object:SourceHealthBackend by Backend(){
+            override suspend fun catalog(source:Provider,book:Book):Pair<Book,List<Chapter>> {
+                kotlinx.coroutines.delay(1000)
+                return book to emptyList()
+            }
+        }
+        val result=probeSourceHealth(full,"",backend,{},timeoutMs=80)
+        assertEquals(SourceHealthTone.Yellow,result.tone)
+        assertTrue(result.detail.contains("超时"))
+        assertTrue(result.stages.any{it.label=="搜索"&&it.outcome=="通过"})
+        assertEquals("目录",result.stages.last().label)
+    }
+
+    @Test fun cacheEvidenceNeverOverridesRecentLiveFailure() {
+        val verified=SourceHealth("正常","有效",fingerprint="fp",checkedAt=100,lastVerifiedAt=100)
+        val timeout=SourceHealth("待检查","连接超时",fingerprint="fp",stages=listOf(SourceHealthStage("图片","未确认","连接超时")))
+        val merged=mergeSourceHealth(verified,timeout,200,150)
+        assertEquals(SourceHealthTone.Yellow,merged.tone)
+        assertEquals(100L,merged.lastVerifiedAt)
+        val cached=mergeCachedSourceHealth(merged,"fp",250)
+        assertEquals(merged.detail,cached.detail)
+        assertEquals(250L,cached.lastCachedAt)
+        assertEquals(100L,cached.lastVerifiedAt)
+        assertEquals(200L,cached.checkedAt)
+        val raw=Gson().toJson(mapOf(full.id to cached.copy(fingerprint=stableRulesFingerprint(full.rules))))
+        assertEquals(cached.copy(fingerprint=stableRulesFingerprint(full.rules)),validatedSourceHealth(raw,listOf(full))[full.id])
+    }
+
+    @Test fun priorSampleAndImportAuditKeepEvidenceWithoutUrls()=runBlocking {
+        val backend=Backend()
+        val preferred=Book("known","曾阅读",sid=full.id,url="https://fixture.invalid/known")
+        val result=probeSourceHealth(full,"",backend,{},preferredBook=preferred)
+        assertEquals(SourceHealthTone.Green,result.tone)
+        assertEquals(listOf("catalog","pages","decode"),backend.calls)
+        assertTrue(result.stages.any{it.label=="样本"})
+        val invalid=full.rules+mapOf("bookSourceName" to "https://secret.invalid","bookSourceUrl" to "http://127.0.0.1")
+        val report=importSourceBatch(Gson().toJson(listOf(full.rules,invalid))).nativeOnly()
+        val audit=importAudit(report,emptyList(),100,"预览")
+        assertEquals(2,audit.entries.size)
+        assertEquals(1,audit.entries.count{it.result=="待适配"})
+        val raw=Gson().toJson(listOf(audit))
+        assertFalse(raw.contains("secret.invalid"))
+        assertEquals(listOf(audit),validatedImportAudit(raw))
+    }
 }

@@ -54,6 +54,9 @@ fun chapterKey(chapter: Chapter) = chapter.url.ifBlank { chapter.name }
 data class SourceHealth(
     val status: String, val detail: String = "", val ms: Long = 0,
     val fingerprint:String = "", val checkedAt:Long = 0,
+    val lastVerifiedAt:Long = 0, val lastCachedAt:Long = 0,
+    val stages:List<SourceHealthStage> = emptyList(),
+    val attempts:List<SourceHealthAttempt> = emptyList(),
 ) {
     val tone:SourceHealthTone get()=when(status) {
         "正常" -> SourceHealthTone.Green
