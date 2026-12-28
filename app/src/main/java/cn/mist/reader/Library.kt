@@ -1508,7 +1508,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
         val address = sourceText.trim()
         importing = true
         scope.launch {
-            try { commitImported(readSourceInput(uri, address).nativeOnly(), address.takeIf { uri==null }) }
+            try { val raw=readSourceInput(uri,address); commitImported(withContext(Dispatchers.Default){raw.nativeOnly()}, address.takeIf { uri==null }) }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) { notify("导入失败：${sourceDiagnostic(e.message)}") }
             finally { importing = false }
@@ -1528,7 +1528,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
             try {
                 val raw = readSourceInput(uri, address)
                 rawPreviewImportReport=raw
-                val report=raw.nativeOnly()
+                val report=withContext(Dispatchers.Default){raw.nativeOnly()}
                 previewSources = report.accepted
                 previewImportReport = report
                 previewSubscriptionAddress=address.takeIf { uri==null }
@@ -1553,7 +1553,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
         }
     }
 
-    fun setImportKeepMetadataOnly(keep:Boolean) {
+    fun changeImportKeepMetadataOnly(keep:Boolean) {
         if(importing || sourcesSaving)return
         val raw=rawPreviewImportReport ?: return
         importKeepMetadataOnly=keep

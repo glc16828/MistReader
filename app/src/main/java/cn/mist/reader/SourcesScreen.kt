@@ -334,7 +334,7 @@ fun Sources(l: Library, onSelectionModeChanged: (Boolean)->Unit = {}) {
                 Text("可保存 ${report.accepted.size} 项 · 其中插件 $plugins 项",fontSize=13.sp)
                 if(l.importMetadataOnlyCount>0) {
                     ListMenuRow(if(l.importKeepMetadataOnly)"仅保留原生可读图源" else "高级：保留 ${l.importMetadataOnlyCount} 个仅资料图源"){
-                        l.setImportKeepMetadataOnly(!l.importKeepMetadataOnly)
+                        l.changeImportKeepMetadataOnly(!l.importKeepMetadataOnly)
                     }
                 }
                 if(report.catalogOnly>0 || report.searchOnly>0)
