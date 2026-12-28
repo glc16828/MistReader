@@ -88,7 +88,12 @@ fun Small(s: String) {
 
 @Composable
 fun Link(text: String, action: () -> Unit) {
-    TextButton(onClick = action) { Text(text, maxLines = 1) }
+    val feedback=FeedbackEnabled.current
+    val view=androidx.compose.ui.platform.LocalView.current
+    TextButton(onClick={
+        if(feedback)view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+        action()
+    }){Text(text,maxLines=1)}
 }
 
 @Composable
@@ -117,13 +122,18 @@ fun TileRow(
     val interaction=remember{MutableInteractionSource()}
     val pressed by interaction.collectIsPressedAsState()
     val reduced=ReduceMotion.current
+    val feedback=FeedbackEnabled.current
+    val view=androidx.compose.ui.platform.LocalView.current
     val scale by animateFloatAsState(if(pressed&&!reduced).98f else 1f,
         if(reduced)snap()else spring(.95f,550f),label="设置入口")
     Row(
         Modifier.fillMaxWidth().graphicsLayer{scaleX=scale;scaleY=scale}
             .clip(RoundedCornerShape(17.dp))
             .background(if(pressed)accent.copy(.07f) else Color.Transparent)
-            .clickable(interactionSource=interaction,indication=null,onClick=click)
+            .clickable(interactionSource=interaction,indication=null){
+                if(feedback)view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                click()
+            }
             .padding(horizontal=12.dp,vertical=13.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(13.dp),
@@ -302,12 +312,10 @@ fun Header(l: Library, title: String) {
             fontSize = 32.sp,
             letterSpacing = (-1.1).sp,
         )
-        if (page == Screen.Home) {
-            Bubble(Icons.Rounded.History, "阅读历史") { l.go(Screen.History) }
-        }
-        if (page == Screen.Shelf) {
-            Bubble(Icons.Rounded.Download, "离线下载") { l.go(Screen.Downloads) }
-            Bubble(Icons.Rounded.Add, "添加漫画") { l.sheet = "import" }
+        if(page==Screen.Shelf){
+            Bubble(Icons.Rounded.History,"阅读历史"){l.go(Screen.History)}
+            Bubble(Icons.Rounded.Sort,"收藏排序"){l.sheet="shelf-sort"}
+            Bubble(Icons.Rounded.Add,"添加漫画"){l.sheet="shelf-add"}
         }
         if (page == Screen.Discover) {
             Bubble(Icons.Rounded.Layers, "图源") { l.go(Screen.Sources) }
@@ -333,16 +341,32 @@ fun Home(l: Library) {
     val nativeRows=remember(sections,selectedId,l.providers){
         val direct=sections.filter{!it.searchFallback&&it.title!="最近浏览"}.flatMap{it.books}.map{it.url}.toSet()
         sections.filter{it.providerId==selectedId}.map{section->
-            val books=section.books.filter{l.nativeResultAvailable(it)&&it.sid==selectedId&&
+            val books=section.books.mapNotNull(::normalizedComicBook).filter{homeSafeBook(it)&&l.nativeResultAvailable(it)&&it.sid==selectedId&&
                 (!section.searchFallback||it.url !in direct)}.distinctBy{it.url}
             section.copy(books=books)
         }.filter{it.books.isNotEmpty()}
     }
     var picker by rememberSaveable { mutableStateOf(false) }
     var expanded by remember(selectedId){mutableStateOf(emptySet<String>())}
-    val updated=remember(sections){sections.maxOfOrNull{it.updatedAt}?.takeIf{it>0}?.let{
-        java.text.SimpleDateFormat("MM-dd HH:mm",java.util.Locale.ROOT).format(java.util.Date(it))}}
+    val preview=LocalNavigationPreview.current
     val column=key(selectedId){rememberLazyListState()}
+    val pageTargets=nativeRows.filter{it.id in expanded&&it.canLoadMore}
+        .associate{"page-end-"+it.id to it.id}
+    LaunchedEffect(l.sourceInfo,preview){if(!preview)l.refreshDiscoveryHealth()}
+    // One vertical observer owns the visible footer and each expanded section's
+    // end marker. The controller serializes requests and latches failed pages.
+    LaunchedEffect(column,selectedId,pageTargets,preview){
+        if(!preview)snapshotFlow{
+            if(l.discoveryLoading)null else {
+                val visible=column.layoutInfo.visibleItemsInfo.map{it.key}
+                visible.firstNotNullOfOrNull{(it as? String)?.let(pageTargets::get)?.takeUnless{it in l.discoveryFailedSections}}
+                    ?: "more-sections".takeIf{l.discoveryHasMore&&it in visible}
+            }
+        }.collectLatest{target->
+            if(target=="more-sections")l.loadMoreDiscovery()
+            else if(target!=null)l.loadMoreDiscovery(target)
+        }
+    }
     androidx.compose.material3.pulltorefresh.PullToRefreshBox(
         isRefreshing=l.discoveryLoading&&feed.isNotEmpty()&&l.discoveryLoadingSection==null,
         onRefresh={l.refreshDiscovery()},modifier=Modifier.fillMaxSize()){
@@ -366,24 +390,13 @@ fun Home(l: Library) {
                     if(featured.isNotEmpty())item(key="featured-carousel"){
                         HomeFeatureCarousel(l,featured)
                     }
-                    item(key="update-status"){
-                        Row(inset.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
-                            Column(Modifier.weight(1f)){
-                                Small(if(l.discoveryLoading)"正在后台更新" else updated?.let{"上次更新 $it"}?:"已加载")
-                                if(sections.any{it.cached}) Small("含缓存内容 · 下拉刷新")
-                            }
-                            IconButton(onClick={l.refreshDiscovery()},enabled=!l.discoveryLoading){
-                                Icon(Icons.Rounded.Refresh,"刷新推荐")
-                            }
-                        }
-                    }
                     for(section in nativeRows){
                         val open=section.id in expanded
                         val entries=section.books.map{b->HomeFeedBook(section.id+"|"+b.url,b,emptyList(),section.kind,
                             section.searchFallback,section.title=="最近浏览")}
                         item(key="heading-"+section.id){
                             Row(inset.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
-                                Text(section.title,Modifier.weight(1f),fontWeight=FontWeight.Bold,fontSize=21.sp,
+                                Text(cleanSectionTitle(section.title),Modifier.weight(1f),fontWeight=FontWeight.Bold,fontSize=21.sp,
                                     maxLines=2,overflow=TextOverflow.Ellipsis)
                                 TextButton(onClick={expanded=if(open)expanded-section.id else expanded+section.id}){
                                     Text(if(open)"收起" else "查看更多")
@@ -397,26 +410,21 @@ fun Home(l: Library) {
                                     repeat(3-row.size){Spacer(Modifier.weight(1f))}
                                 }
                             }
-                            if(section.canLoadMore)item(key="more-"+section.id){
-                                Box(Modifier.fillMaxWidth(),contentAlignment=Alignment.Center){
-                                    TextButton(onClick={l.loadMoreDiscovery(section.id)},enabled=!l.discoveryLoading){
-                                        Text(if(l.discoveryLoadingSection==section.id)"正在加载…" else "加载更多")
-                                    }
-                                }
+                            if(section.canLoadMore)item(key="page-end-"+section.id){
+                                FeedPageIndicator(
+                                    failed=section.id in l.discoveryFailedSections,
+                                    loading=l.discoveryLoadingSection==section.id)
                             }
                         }else item(key="rail-"+section.id){
-                            LazyRow(contentPadding=PaddingValues(horizontal=19.dp),
-                                horizontalArrangement=Arrangement.spacedBy(11.dp)){
-                                items(entries,key={it.key}){entry->
-                                    Box(Modifier.width(124.dp)){HomeFeedCard(l,entry)}
-                                }
-                            }
+                            HomeRail(l,section,entries,column,preview)
                         }
                     }
-                    if(l.discoveryHasMore)item(key="more-sections"){
-                        Box(Modifier.fillMaxWidth(),contentAlignment=Alignment.Center){
-                            TextButton(onClick={l.loadMoreDiscovery()},enabled=!l.discoveryLoading){Text("加载更多栏目")}
-                        }
+                    item(key="more-sections"){
+                        if(!l.discoveryHasMore&&!l.discoveryLoading&&l.discoveryFailedSections.isEmpty())
+                            Box(Modifier.fillMaxWidth().padding(vertical=12.dp),contentAlignment=Alignment.Center){Small("到底了～")}
+                        else FeedPageIndicator(
+                            failed=!l.discoveryHasMore&&l.discoveryFailedSections.isNotEmpty(),
+                            loading=l.discoveryLoading&&l.discoveryLoadingSection==null)
                     }
                 }
                 l.discoveryLoading->item(key="loading"){RecommendationSkeleton()}
@@ -428,9 +436,9 @@ fun Home(l: Library) {
                         Link("切换图源"){picker=true}
                         Link("搜索漫画"){l.go(Screen.Search)}
                     }
-                    if(l.discoveryHasMore)Link("加载更多栏目"){l.loadMoreDiscovery()}
                 }
             }
+            if(feed.isEmpty()&&l.discoveryHasMore)item(key="more-sections"){FeedPageIndicator(false,l.discoveryLoading)}
         }
     }
     if(picker&&!LocalNavigationPreview.current)Panel("切换推荐图源",{picker=false}){
@@ -445,10 +453,47 @@ fun Home(l: Library) {
                 }.padding(horizontal=12.dp,vertical=9.dp),verticalAlignment=Alignment.CenterVertically){
                     Column(Modifier.weight(1f)){
                         Line(p.name,p.id==selectedId)
-                        Small(if(p.discoveryUsable)"支持推荐栏目" else "支持搜索发现")
+                        Small(if(l.sourceInfo[p.id]?.status in setOf("失败","仅预览","需要授权","原生待适配"))
+                            "阅读能力待确认 · 可手动浏览" else if(p.discoveryUsable)"支持推荐栏目" else "支持搜索发现")
                     }
                     if(p.id==selectedId)Icon(Icons.Rounded.Check,"当前图源",tint=accent)
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FeedPageIndicator(failed:Boolean,loading:Boolean){
+    Box(Modifier.fillMaxWidth().heightIn(min=8.dp),contentAlignment=Alignment.Center){
+        if(loading)CircularProgressIndicator(Modifier.padding(6.dp).size(18.dp),strokeWidth=2.dp)
+        else if(failed)Small("加载暂未完成 · 下拉刷新")
+    }
+}
+
+@Composable
+private fun HomeRail(l:Library,section:DiscoverySection,entries:List<HomeFeedBook>,column:LazyListState,preview:Boolean){
+    val rowState=rememberLazyListState()
+    val rowKey="rail-"+section.id
+    LaunchedEffect(rowState,column,section.id,section.page,section.canLoadMore,entries.size,preview){
+        if(!preview&&section.canLoadMore)snapshotFlow{
+            val visible=rowState.layoutInfo.visibleItemsInfo
+            val count=entries.size
+            !l.discoveryLoading&&section.id !in l.discoveryFailedSections&&
+                column.layoutInfo.visibleItemsInfo.any{it.key==rowKey}&&
+                count>0&&visible.isNotEmpty()&&
+                visible.last().index>=count-2&&
+                (rowState.firstVisibleItemIndex>0||rowState.firstVisibleItemScrollOffset>0||count<=visible.size)
+        }.collectLatest{nearEnd->if(nearEnd)l.loadMoreDiscovery(section.id)}
+    }
+    LazyRow(state=rowState,contentPadding=PaddingValues(horizontal=19.dp),
+        horizontalArrangement=Arrangement.spacedBy(11.dp)){
+        items(entries,key={it.key}){entry->
+            Box(Modifier.width(124.dp)){HomeFeedCard(l,entry)}
+        }
+        if(l.discoveryLoadingSection==section.id)item(key="rail-loading"){
+            Box(Modifier.width(36.dp).height(150.dp),contentAlignment=Alignment.Center){
+                CircularProgressIndicator(Modifier.size(18.dp),strokeWidth=2.dp)
             }
         }
     }
@@ -459,22 +504,9 @@ private fun HomeHeader(l:Library,name:String?,pick:()->Unit){
     Row(inset.fillMaxWidth().padding(top=13.dp,bottom=8.dp),verticalAlignment=Alignment.CenterVertically,
         horizontalArrangement=Arrangement.spacedBy(8.dp)){
         Text("推荐",Modifier.weight(1f),fontSize=32.sp,fontWeight=FontWeight.Bold,letterSpacing=(-1.1).sp)
-        Glass(radius=28.dp,mod=Modifier.height(50.dp),panel=true){
-            Row(Modifier.padding(horizontal=6.dp),verticalAlignment=Alignment.CenterVertically){
-                Row(Modifier.height(48.dp).clip(RoundedCornerShape(24.dp)).clickable{
-                    if(l.touch)l.host.window.decorView.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
-                    pick()
-                }.padding(horizontal=8.dp).semantics{contentDescription="切换推荐图源"},
-                    verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(4.dp)){
-                    Icon(Icons.Rounded.Layers,null,tint=accent,modifier=Modifier.size(20.dp))
-                    Text(name?:"选源",fontSize=13.sp,maxLines=1,overflow=TextOverflow.Ellipsis,modifier=Modifier.widthIn(max=89.dp))
-                    Icon(Icons.Rounded.KeyboardArrowDown,null,tint=mute,modifier=Modifier.size(18.dp))
-                }
-                Box(Modifier.height(21.dp).width(1.dp).background(mute.copy(alpha=.18f)))
-                IconButton(onClick={l.go(Screen.History)}){
-                    Icon(Icons.Rounded.History,"阅读历史")
-                }
-            }
+        Bubble(Icons.Rounded.Layers,if(name==null)"切换推荐图源" else "切换推荐图源，当前：$name"){
+            if(l.touch)l.host.window.decorView.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+            pick()
         }
     }
 }
@@ -631,6 +663,7 @@ fun Discover(l:Library){ Sources(l) }
 @Composable
 fun Filters(labels: List<String>, index: Int, onChange: (Int) -> Unit) {
     val view=androidx.compose.ui.platform.LocalView.current
+    val feedback=FeedbackEnabled.current
     LazyRow(horizontalArrangement=Arrangement.spacedBy(7.dp),contentPadding=PaddingValues(vertical=3.dp)) {
         itemsIndexed(labels){i,name->
             val selected=i==index
@@ -641,7 +674,7 @@ fun Filters(labels: List<String>, index: Int, onChange: (Int) -> Unit) {
             val bg by animateColorAsState(if(selected) accent.copy(.16f) else MaterialTheme.colorScheme.surfaceVariant.copy(.72f),if(reduced)snap()else tween(180),label="分段颜色")
             Box(Modifier.graphicsLayer{scaleX=scale;scaleY=scale}.clip(CircleShape).background(bg)
                 .border(if(selected)1.dp else 0.dp,if(selected)accent.copy(.38f) else Color.Transparent,CircleShape)
-                .clickable(interactionSource=interaction,indication=null){if(i!=index)view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK);onChange(i)}
+                .clickable(interactionSource=interaction,indication=null){if(feedback&&i!=index)view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK);onChange(i)}
                 .heightIn(min=38.dp).padding(horizontal=15.dp,vertical=10.dp),contentAlignment=Alignment.Center){
                 Text(name,color=if(selected)accent else MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines=1,fontSize=13.sp,fontWeight=if(selected)FontWeight.SemiBold else FontWeight.Normal)
@@ -653,6 +686,7 @@ fun Filters(labels: List<String>, index: Int, onChange: (Int) -> Unit) {
 val gridCols = GridCells.Adaptive(99.dp)
 
 /** Single-tap browsing, long-press management. All actions affect the current selection only. */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun Shelf(l: Library,onSelectionModeChanged:(Boolean)->Unit={}) {
     val stored=l.shelf.filter(::realBook)
@@ -666,6 +700,7 @@ fun Shelf(l: Library,onSelectionModeChanged:(Boolean)->Unit={}) {
     var removing by remember{mutableStateOf(false)}
     var editingCover by remember{mutableStateOf<Book?>(null)}
     var pendingCover by remember { mutableStateOf<Book?>(null) }
+    var showUpdateFailures by remember{mutableStateOf(false)}
     val pickCover=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){uri->
         val b=pendingCover
         pendingCover=null
@@ -700,13 +735,17 @@ fun Shelf(l: Library,onSelectionModeChanged:(Boolean)->Unit={}) {
                 }
             }else Header(l,"收藏")
             if(l.updating){
-                Column(inset.fillMaxWidth().padding(bottom=9.dp),verticalArrangement=Arrangement.spacedBy(5.dp)){
-                    Small("检查更新 · ${l.shelfUpdateDone} / ${l.shelfUpdateTotal}")
-                    LinearProgressIndicator(
-                        progress={l.shelfUpdateDone.toFloat()/l.shelfUpdateTotal.coerceAtLeast(1)},
-                        modifier=Modifier.fillMaxWidth().height(3.dp).clip(CircleShape))
+                Box(inset.fillMaxWidth().padding(bottom=7.dp)){Small("检查更新 · ${l.shelfUpdateDone} / ${l.shelfUpdateTotal}")}
+            }else if(!selecting&&books.any{it.id in l.shelfUpdateFailures}){
+                Row(inset.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                    Small("${books.count{it.id in l.shelfUpdateFailures}} 部更新失败")
+                    Spacer(Modifier.weight(1f))
+                    Link("详情"){showUpdateFailures=true}
                 }
             }
+            androidx.compose.material3.pulltorefresh.PullToRefreshBox(
+                isRefreshing=l.updating&&!selecting, onRefresh={if(!selecting&&!preview){touchFeedback();l.updateShelf()}},
+                modifier=Modifier.fillMaxSize()){
             if(books.isEmpty()){
                 EmptyLibraryArt(Icons.Rounded.FavoriteBorder,"为喜欢的故事留个位置",
                     "收藏后的漫画会整齐地排列在这里。","浏览图源"){l.go(Screen.Sources)}
@@ -752,6 +791,10 @@ fun Shelf(l: Library,onSelectionModeChanged:(Boolean)->Unit={}) {
                                     .padding(6.dp).clip(CircleShape).background(accent).padding(horizontal=7.dp,vertical=4.dp)
                                     .semantics{contentDescription="$unread 话新章节待阅读"})
                         }
+                        if(!selecting&&b.id in l.shelfUpdateFailures)
+                            Text("更新失败",color=MaterialTheme.colorScheme.onError,fontSize=10.sp,
+                                modifier=Modifier.align(Alignment.TopStart).padding(5.dp).clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.error).padding(horizontal=5.dp,vertical=3.dp))
                     }
                     // Reserve two rows at every font scale for consistent baselines.
                     Text(b.title,fontSize=13.sp,fontWeight=FontWeight.Medium,lineHeight=18.sp,
@@ -759,6 +802,7 @@ fun Shelf(l: Library,onSelectionModeChanged:(Boolean)->Unit={}) {
                         modifier=Modifier.fillMaxWidth().padding(horizontal=2.dp))
                     }
                 }
+            }
             }
         }
         if(selecting&&!preview)Glass(Modifier.align(Alignment.BottomCenter).padding(horizontal=18.dp,vertical=9.dp)
@@ -780,6 +824,16 @@ fun Shelf(l: Library,onSelectionModeChanged:(Boolean)->Unit={}) {
                 }
             }
         }
+    }
+    if(showUpdateFailures&&!preview)Panel("更新失败",{showUpdateFailures=false}){
+        LazyColumn(Modifier.heightIn(max=410.dp)){
+            items(books.filter{it.id in l.shelfUpdateFailures},key={it.id}){b->
+                Column(Modifier.fillMaxWidth().padding(vertical=8.dp)){
+                    Line(b.title,true);Text(l.shelfUpdateFailures[b.id].orEmpty(),color=mute,fontSize=12.sp)
+                }
+            }
+        }
+        Hint("收藏与已有进度已保留。可在作品详情中更换图源，或下拉重新检查。")
     }
     if(removing&&selecting&&!preview)Panel("移出 ${validSelection.size} 部收藏？",{removing=false}){
         Text("仅移出收藏列表，阅读历史、书签、下载章节及本地漫画都会保留。",
@@ -834,7 +888,7 @@ fun History(l: Library) {
                     Modifier.fillMaxWidth()
                         .clip(rounded)
                         .background(card)
-                        .clickable { route?.select(morphKey,r.book);l.open(r.book, true) }
+                        .clickable { route?.select(morphKey,r.book);l.openFromSpot(r) }
                         .padding(10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -851,8 +905,7 @@ fun History(l: Library) {
                             )
                     }
                     Tool(Icons.Rounded.Close, "删除记录") {
-                        l.history = l.history - r
-                        l.keep("recent", l.history)
+                        l.removeHistory(setOf(r.book.id))
                     }
                 }
             }
@@ -988,6 +1041,9 @@ fun Panel(title: String, close: () -> Unit, body: @Composable ColumnScope.() -> 
         containerColor = MaterialTheme.colorScheme.surface.copy(.98f),
         tonalElevation = 0.dp,
     ) {
+        val feedback=FeedbackEnabled.current
+        val localView=androidx.compose.ui.platform.LocalView.current
+        SideEffect{localView.isHapticFeedbackEnabled=feedback}
         StaticGlass {
         Column(inset.fillMaxWidth().navigationBarsPadding().imePadding().padding(bottom = 20.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1021,8 +1077,24 @@ fun Dialogs(l: Library) {
     val close = { l.sheet = "" }
     when (val sheet = l.sheet) {
         "" -> Unit
+        "shelf-sort"->Panel("收藏排序",close){
+            listOf("最近收藏","最近阅读","漫画名称").forEachIndexed{i,title->
+                Row(Modifier.fillMaxWidth().heightIn(min=48.dp).clip(rounded).clickable{
+                    if(l.touch)l.host.window.decorView.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                    l.changeShelfSort(i);close()
+                }.padding(horizontal=10.dp),verticalAlignment=Alignment.CenterVertically){
+                    Text(title,Modifier.weight(1f))
+                    if(i==l.shelfSort)Icon(Icons.Rounded.Check,"当前排序",tint=accent)
+                }
+            }
+        }
+        "shelf-add"->Panel("添加漫画",close){
+            TileRow("本地导入","漫画文件、文件夹或图片",Icons.Rounded.FolderOpen){l.sheet="import"}
+            TileRow("链接收藏","识别已启用图源的作品链接",Icons.Rounded.Link){l.sheet="link-favorite"}
+        }
+        "link-favorite"->LinkedFavoritePanel(l,close)
         "import" ->
-            Panel("添加漫画", close) {
+            Panel("本地导入", close) {
                 TileRow("导入漫画文件", "ZIP、CBZ、PDF 或图片 EPUB", Icons.Rounded.FolderOpen) {
                     close()
                     zip.launch(arrayOf("*/*"))
@@ -1032,8 +1104,6 @@ fun Dialogs(l: Library) {
                     close()
                     photos.launch(arrayOf("image/*"))
                 }
-                TileRow("本地漫画","管理已导入的本地副本",Icons.Rounded.Folder){l.sheet="local-library"}
-                TileRow("在线图源", "从链接或文件导入", Icons.Rounded.Layers) { l.go(Screen.Sources) }
             }
         "local-library" -> Panel("本地漫画",close) {
             val copies=l.localCopies
@@ -1070,10 +1140,7 @@ fun Dialogs(l: Library) {
                     Link("确定") {
                         close()
                         when (sheet) {
-                            "history" -> {
-                                l.history = emptyList()
-                                l.keep("recent", l.history)
-                            }
+                            "history" -> l.clearHistory()
                             "clearSources" -> l.persistSources(emptyList())
                             "clearSaved" -> l.erase(l.saved)
                             "local" -> l.deleteLocalCopy()
@@ -1087,6 +1154,65 @@ fun Dialogs(l: Library) {
             )
         }
         else -> ReaderDialogs(l)
+    }
+    if(l.sheet.isEmpty())l.favoritePrompt?.let{book->
+        Panel("喜欢这个故事吗？",{l.confirmFavoritePrompt(false)}){
+            Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)){
+                Cover(l,book,Modifier.size(52.dp,72.dp).clip(rounded))
+                Text(book.title,Modifier.weight(1f),maxLines=2,overflow=TextOverflow.Ellipsis)
+            }
+            Hint("收藏后可在书架继续阅读。")
+            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End){
+                Link("暂不收藏"){l.confirmFavoritePrompt(false)}
+                Button(onClick={l.confirmFavoritePrompt(true)}){Text("加入收藏")}
+            }
+        }
+    }
+}
+
+@Composable
+private fun LinkedFavoritePanel(l:Library,close:()->Unit){
+    var address by remember{mutableStateOf("")}
+    var hint by remember{mutableStateOf("")}
+    var problem by remember{mutableStateOf("")}
+    var busy by remember{mutableStateOf(false)}
+    var matches by remember{mutableStateOf<List<Book>>(emptyList())}
+    var selected by remember{mutableStateOf<Book?>(null)}
+    val scope=rememberCoroutineScope()
+    Panel("链接收藏",close){
+        OutlinedTextField(address,{address=it;matches=emptyList();selected=null;problem=""},enabled=!busy,
+            label={Text("漫画作品链接")},singleLine=true,modifier=Modifier.fillMaxWidth())
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(hint,{hint=it;matches=emptyList();selected=null;problem=""},enabled=!busy,
+            label={Text("漫画名称（首次识别时填写）")},singleLine=true,modifier=Modifier.fillMaxWidth())
+        Hint("仅识别已启用图源的真实作品；不会导入图源或打开浏览器。")
+        if(problem.isNotBlank())Text(problem,color=MaterialTheme.colorScheme.error,fontSize=13.sp)
+        if(busy)LinearProgressIndicator(Modifier.fillMaxWidth())
+        if(matches.isEmpty())Button(enabled=!busy&&address.isNotBlank(),onClick={
+            busy=true;problem=""
+            scope.launch{
+                try{
+                    matches=l.resolveLinkedFavorites(address,hint)
+                    selected=matches.singleOrNull()
+                    if(matches.isEmpty())problem="未匹配该作品链接，请核对漫画名或从搜索打开收藏。"
+                }catch(e:CancellationException){throw e}
+                catch(e:Exception){problem=e.message.orEmpty().ifBlank{"链接识别失败"}}
+                finally{busy=false}
+            }
+        }){Text("识别作品")}
+        else {
+            LazyColumn(Modifier.heightIn(max=230.dp)){
+                items(matches,key={it.sid+"|"+it.url}){book->
+                    Row(Modifier.fillMaxWidth().clip(rounded).clickable{selected=book}.padding(8.dp),
+                        verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                        Cover(l,book,Modifier.size(44.dp,58.dp).clip(RoundedCornerShape(8.dp)))
+                        Column(Modifier.weight(1f)){Line(book.title,true);Small(book.source)}
+                        if(selected==book)Icon(Icons.Rounded.Check,"已选择",tint=accent)
+                    }
+                }
+            }
+            Button(enabled=selected!=null,onClick={selected?.let{if(l.addLinkedFavorite(it))close()}}){Text("确认收藏")}
+        }
     }
 }
 
@@ -1213,7 +1339,7 @@ fun Root(l: Library) {
                 Box(Modifier.fillMaxSize()){
                     if(page in rootTabs&&!dockHidden)Dock(l,Modifier.align(Alignment.BottomCenter),
                         if(compact&&canCollapse)1f else 0f)
-                    if(l.importing||l.sourcesSaving)LinearProgressIndicator(
+                    if(page!=Screen.Sources&&(l.importing||l.sourcesSaving))LinearProgressIndicator(
                         Modifier.align(Alignment.TopCenter).statusBarsPadding().fillMaxWidth())
                     CoverMorph(l,coverRoute,Modifier.matchParentSize())
                     AnchoredGlassMenu(glassMenu,Modifier.matchParentSize())

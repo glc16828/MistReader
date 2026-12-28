@@ -22,6 +22,8 @@ internal class SelectedDiscoveryController(
     private val readChoice:()->String={""},
     private val writeChoice:(String)->Unit={},
     private val healthPriority:(String)->Int={0},
+    private val readManualChoice:()->Boolean={true},
+    private val writeManualChoice:(Boolean)->Unit={},
 ) {
     private val cache=linkedMapOf<String,RecommendationCacheEntry>()
     private val currentSession=mutableSetOf<String>()
@@ -29,11 +31,17 @@ internal class SelectedDiscoveryController(
     private val fingerprints=mutableMapOf<String,String>()
     private val records=linkedMapOf<String,Pair<String,HomeFeedDiagnostic>>()
     private var initialized=false
+    private var manualChoice=false
     private var homeVisible=true
     private var needsLoad=true
     private var generation=0
     private var job:Job?=null
     private var runningTarget:String?=null
+    /** Do not turn transport errors into EOF, or retry endlessly under a near-end observer.
+     * A deliberate pull refresh/retry clears this latch. */
+    var failedSections by mutableStateOf<Set<String>>(emptySet())
+        private set
+    val hasFailures get()=failedSections.isNotEmpty()
 
     var choices by mutableStateOf<List<Provider>>(emptyList())
         private set
@@ -89,7 +97,7 @@ internal class SelectedDiscoveryController(
     }
     fun sourcesChanged(providers:List<Provider>){
         val enabled=providers.filter{it.active&&it.readUsable&&homeSafeSource(it)&&(it.discoveryUsable||it.searchUsable)}.distinctBy{it.id}
-        if(initialized&&enabled==choices)return
+        if(initialized&&enabled==choices){healthChanged();return}
         val fresh=enabled.associate{it.id to stableRulesFingerprint(it.rules)}
         val changed=(fingerprints.keys+fresh.keys).filter{fingerprints[it]!=fresh[it]}.toSet()
         fingerprints.clear();fingerprints.putAll(fresh);choices=enabled
@@ -97,27 +105,46 @@ internal class SelectedDiscoveryController(
         if(!initialized){
             initialized=true
             selectedId=runCatching(readChoice).getOrDefault("")
+            manualChoice=selectedId.isNotBlank()&&runCatching(readManualChoice).getOrDefault(true)
             decodeRecommendationCache(runCatching(readCache).getOrDefault("[]"),SELECTED_SECTION_BOOKS,SELECTED_CACHE_ROWS)
                 .filter(::valid).forEach{cache[it.section.id]=it}
         }
         cache.entries.removeAll{!valid(it.value)}
         currentSession.retainAll(cache.keys)
-        if(selected()==null){
-            selectedId=enabled.sortedWith(compareByDescending<Provider>{it.discoveryUsable}
-                .thenByDescending{healthPriority(it.id)}).firstOrNull()?.id.orEmpty()
-            runCatching{writeChoice(selectedId)}
+        if(selected()==null||!manualChoice&&healthPriority(selectedId)<=-10){
+            // Explicit/restored choices remain usable; an automatically chosen source
+            // must not be one with a confirmed unreadable result.
+            selectedId=defaultChoice()
+            manualChoice=false
+            persistChoice()
         }
-        attempted.clear();needsLoad=true
+        attempted.clear();failedSections=emptySet();needsLoad=true
         cancel()
         publish();persist()
         if(homeVisible)startInitial()
     }
-    fun choose(id:String){
-        if(id==selectedId||choices.none{it.id==id})return
-        cancel();selectedId=id;attempted.clear();needsLoad=true
-        runCatching{writeChoice(id)}
-        publish();persist()
+    private fun defaultChoice():String=choices.filter{healthPriority(it.id)>-10}
+        .sortedWith(compareByDescending<Provider>{healthPriority(it.id)}
+            .thenByDescending{it.discoveryUsable}).firstOrNull()?.id.orEmpty()
+    private fun persistChoice(){
+        runCatching{writeChoice(selectedId);writeManualChoice(manualChoice)}
+    }
+    private fun switchTo(id:String){
+        if(id==selectedId){persistChoice();return}
+        cancel();selectedId=id;attempted.clear();failedSections=emptySet();needsLoad=true
+        persistChoice();publish();persist()
         if(homeVisible)startInitial()
+    }
+    fun choose(id:String){
+        if(choices.none{it.id==id})return
+        manualChoice=true
+        switchTo(id)
+    }
+    /** Re-evaluate only the automatic initial choice, never an explicit selection. */
+    fun healthChanged(){
+        if(!initialized||manualChoice)return
+        if(selectedId.isBlank()||healthPriority(selectedId)<=-10)
+            switchTo(defaultChoice())
     }
     fun setHomeVisible(visible:Boolean){
         if(homeVisible==visible)return
@@ -145,11 +172,11 @@ internal class SelectedDiscoveryController(
             if(task.provider.id==selectedId)attempted+=id
             return
         }
-        if(task.provider.id==selectedId)attempted+=id
         try{
             val result=withTimeoutOrNull(SELECTED_REQUEST_TIMEOUT){fetch(task)}
                 ?: throw java.io.IOException("Read timed out")
             ensureGeneration(gen)
+            if(task.provider.id==selectedId){attempted+=id;failedSections=failedSections-id}
             val all=result.mapNotNull(::normalizedComicBook).filter{homeSafeBook(it)&&it.sid==task.provider.id}
                 .distinctBy{it.sid to it.url}
             val old=if(task.page>1)prior?.section?.books.orEmpty() else emptyList()
@@ -171,6 +198,7 @@ internal class SelectedDiscoveryController(
         }catch(e:CancellationException){throw e}
         catch(e:Exception){
             ensureGeneration(gen)
+            if(task.provider.id==selectedId){attempted+=id;failedSections=failedSections+id}
             if(task.page==1)currentSession.remove(id)
             diagnostic(task,sourceDiagnostic(e.message))
         }
@@ -207,11 +235,13 @@ internal class SelectedDiscoveryController(
     }
     fun refresh(){
         if(!homeVisible||loading)return
+        attempted.clear();failedSections=emptySet()
         startInitial(true)
     }
     /** Explicit diagnostics retry also works off Home, without changing the visible choice. */
     fun retry(providerId:String){
         val p=choices.firstOrNull{it.id==providerId}?:return
+        if(providerId==selectedId){attempted.clear();failedSections=emptySet()}
         launchFor(p){gen->firstBatch(p,gen,true)}
     }
     fun loadMore(){
@@ -224,6 +254,7 @@ internal class SelectedDiscoveryController(
     fun loadMore(sectionId:String){
         val p=selected()?:return
         if(!homeVisible||loading)return
+        if(sectionId in failedSections)return
         val section=sections.firstOrNull{it.id==sectionId&&it.canLoadMore}?:return
         val task=tasks(p).firstOrNull{it.id==sectionId}?:return
         val page=section.page.coerceAtLeast(1)+1

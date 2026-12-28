@@ -13,7 +13,7 @@ private const val DISCOVERY_ERROR_TTL = 2 * 60 * 1000L
 internal data class DiscoveryTask(val provider: Provider, val rule: DiscoveryFeedRule?, val query:String?=null,val page:Int=1) {
     val id: String = rule?.id ?: stableRulesFingerprint(mapOf("fallback" to provider.id,"query" to query.orEmpty()))
     fun section() = DiscoverySection(id, provider.id, provider.name,
-        rule?.title ?: "搜索发现 · ${query ?: "漫画"}", rule?.kind ?: DiscoveryKind.Other, searchFallback = rule == null)
+        rule?.title?.let(::cleanSectionTitle) ?: "搜索发现 · ${query ?: "漫画"}", rule?.kind ?: DiscoveryKind.Other, searchFallback = rule == null)
 }
 
 internal data class DiscoveryPlan(val tasks: List<DiscoveryTask>, val capableSources: Int, val totalSections: Int)
@@ -117,11 +117,18 @@ internal fun sourceDiagnostic(message: String?): String {
  * This is metadata filtering, not image classification or an age-rating guarantee. */
 private val adultLabel=Regex("""(?i)18\s*\+|r[ -]?18|nsfw|hentai|adult[ -]?manga|成人|色情|污漫|色漫|限制级|限制級|十八禁|🔞|成人向""")
 private fun normalizedMetadata(value:String)=java.text.Normalizer.normalize(value,java.text.Normalizer.Form.NFKC)
-internal fun homeSafeSectionLabel(title:String):Boolean=!adultLabel.containsMatchIn(normalizedMetadata(title))
+/** Source labels may include a purely decorative leading bullet. */
+internal fun cleanSectionTitle(title:String):String =
+    displayComicText(title).replace(Regex("^[○◯〇●◎◉•·]+\\s*"), "").trim()
+private val unresolvedTemplate = Regex("""\{\{[^{}]{1,128}\}\}|%7b%7b[^?#]{1,256}%7d%7d""",RegexOption.IGNORE_CASE)
+private fun hasUnresolvedTemplate(value:String)=unresolvedTemplate.containsMatchIn(value)
+internal fun homeSafeSectionLabel(title:String):Boolean=
+    cleanSectionTitle(title).isNotBlank() && !hasUnresolvedTemplate(title) &&
+        !adultLabel.containsMatchIn(normalizedMetadata(title))
 internal fun homeSafeSource(p:Provider):Boolean = !adultLabel.containsMatchIn(normalizedMetadata(
     listOf(p.name,p["bookSourceGroup"],p["bookSourceType"],p["sourceRemark"]).joinToString(" ")))
 internal fun homeSafeBook(book:Book):Boolean =
-    book.title.isNotBlank() && book.url.isNotBlank() && book.sid.isNotBlank() && book.id !in setOf("s0","s1","s2") &&
+    normalizedComicBook(book)!=null && book.url.isNotBlank() && book.sid.isNotBlank() && book.id !in setOf("s0","s1","s2") &&
         !adultLabel.containsMatchIn(normalizedMetadata(listOf(book.title,book.source,book.intro).joinToString(" ")))
 
 internal data class HomeFeedBook(val key:String, val book:Book, val alternatives:List<Book>, val kind:DiscoveryKind, val searchFallback:Boolean=false, val localCatalog:Boolean=false)
@@ -136,8 +143,12 @@ internal fun displayComicText(raw:String):String {
 private val navigationTitle=Regex("(?i)^(首页|上一页|下一页|上一话|下一话|更多|加载更多|查看更多|点击阅读|立即阅读|开始阅读|返回|最新章节|章节列表|目录|漫画列表|登录|注册|next|previous|home|more|第[0-9一二三四五六七八九十百零]+[话章回集])$")
 internal fun normalizedComicBook(book:Book):Book? {
     val title=displayComicText(book.title)
-    if(title.isBlank() || navigationTitle.matches(title) || title.startsWith("http://",true) || title.startsWith("https://",true)) return null
-    return book.copy(title=title,author=displayComicText(book.author),intro=displayComicText(book.intro))
+    if(title.isBlank() || navigationTitle.matches(title) || hasUnresolvedTemplate(title) ||
+        title.startsWith("http://",true) || title.startsWith("https://",true)) return null
+    if(!book.local && book.pages==null && book.sid.isNotBlank() &&
+        (hasUnresolvedTemplate(book.url) || absolute("",book.url).isBlank())) return null
+    return book.copy(title=title,author=displayComicText(book.author),intro=displayComicText(book.intro),
+        cover=book.cover.takeUnless(::hasUnresolvedTemplate).orEmpty())
 }
 internal fun searchGroups(input:List<Book>):List<List<Book>> {
     val groups=linkedMapOf<String,MutableList<Book>>()
@@ -218,15 +229,19 @@ internal fun decodeRecommendationCache(raw: String,bookLimit:Int=HOME_BOOK_LIMIT
             Array<RecommendationCacheEntry>::class.java).orEmpty()
         parsed.filter { row ->
             runCatching { row.fingerprint.length == 64 && row.section.books.isNotEmpty() &&
-                row.section.books.size <= bookLimit && row.section.books.all(::homeSafeBook) && row.section.providerId.isNotBlank() &&
-                (!row.section.searchFallback || row.section.title.startsWith("搜索发现 · ")) && row.section.title.isNotBlank() && row.section.kind in DiscoveryKind.entries }.getOrDefault(false)
+                row.section.books.size <= bookLimit && row.section.providerId.isNotBlank() &&
+                (!row.section.searchFallback || row.section.title.startsWith("搜索发现 · ")) && homeSafeSectionLabel(row.section.title) && row.section.kind in DiscoveryKind.entries }.getOrDefault(false)
+        }.mapNotNull { row ->
+            val books=row.section.books.mapNotNull(::normalizedComicBook).filter(::homeSafeBook)
+                .distinctBy { it.sid to it.url }
+            if(books.isEmpty())null else row.copy(section=row.section.copy(books=books,title=cleanSectionTitle(row.section.title)))
         }.take(entryLimit)
     }.getOrDefault(emptyList())
 }
 
 internal fun encodeRecommendationCache(entries: List<RecommendationCacheEntry>,bookLimit:Int=HOME_BOOK_LIMIT,entryLimit:Int=HOME_CACHE_ENTRIES): String {
     val accepted=entries.filter{!it.section.searchFallback || it.section.title.startsWith("搜索发现 · ")}.take(entryLimit).map { row ->
-        row.copy(section=row.section.copy(books=row.section.books.filter(::homeSafeBook).take(bookLimit),loading=false,error=null))
+        row.copy(section=row.section.copy(books=row.section.books.mapNotNull(::normalizedComicBook).filter(::homeSafeBook).distinctBy{it.sid to it.url}.take(bookLimit),title=cleanSectionTitle(row.section.title),loading=false,error=null))
     }.filter{it.section.books.isNotEmpty()}.toMutableList()
     val gson=com.google.gson.Gson()
     while(accepted.isNotEmpty()){

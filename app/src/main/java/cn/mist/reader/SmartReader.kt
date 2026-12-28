@@ -5,8 +5,8 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * Cross-source matching deliberately keeps punctuation and version markers. Relax only
- * Unicode width, case and repeated whitespace; never substring/fuzzy-match comic names.
+ * Exact identity is deliberately conservative. More permissive normalization only
+ * contributes candidates for explicit user review; it never authorizes migration.
  */
 internal fun sourceIdentity(value: String): String =
     Normalizer.normalize(value.trim(), Normalizer.Form.NFKC)
@@ -14,17 +14,44 @@ internal fun sourceIdentity(value: String): String =
 
 internal enum class AlternativeMatch { Confirmed, Unverified, Different }
 
+private val unknownAuthor = setOf("", "未知", "佚名", "匿名", "unknown", "anonymous", "-", "n/a")
+private fun candidateTitle(value:String):String =
+    sourceIdentity(value).replace(Regex("""[\p{P}\p{Z}\s]"""),"")
+
+private val editionNote=Regex("""[（(【\[]\s*(?:漫画|中文版|简体版|繁体版|彩色版|完整版|连载版)\s*[）)】\]]\s*$""")
+internal fun alternativeQuery(title:String):String =
+    sourceIdentity(title).replace(editionNote,"").trim()
+
+/** Confirmed requires exact title and known, equal author. Same-title or conservative
+ * title variants with differing/incomplete author are candidates, not established identity.
+ * An unrelated search result is manually selectable but cannot import old progress. */
 internal fun alternativeMatch(original: Book, candidate: Book): AlternativeMatch {
     if (original.sid.isBlank() || candidate.sid.isBlank() || original.sid == candidate.sid ||
         original.id == candidate.id || sourceIdentity(original.title).isBlank() ||
-        sourceIdentity(original.title) != sourceIdentity(candidate.title)) return AlternativeMatch.Different
+        sourceIdentity(candidate.title).isBlank()) return AlternativeMatch.Different
+    val title = sourceIdentity(original.title)
+    val other = sourceIdentity(candidate.title)
     val a = sourceIdentity(original.author)
     val b = sourceIdentity(candidate.author)
-    // Missing author metadata must never be presented as a verified link.
-    val unknown = setOf("", "未知", "佚名", "unknown", "-", "n/a")
-    if (a in unknown || b in unknown) return AlternativeMatch.Unverified
-    return if (a == b) AlternativeMatch.Confirmed else AlternativeMatch.Different
+    if(title==other && a !in unknownAuthor && b !in unknownAuthor && a==b) return AlternativeMatch.Confirmed
+    if(title==other) return AlternativeMatch.Unverified
+    val x=candidateTitle(alternativeQuery(title)); val y=candidateTitle(alternativeQuery(other))
+    if(x.isNotEmpty() && x==y) return AlternativeMatch.Unverified
+    // Only a long contained title with same known author is a plausible alias.
+    // Numeric edition/volume differences must not become an exact match.
+    if(minOf(x.length,y.length)>=4 && (x.contains(y)||y.contains(x)) &&
+        a !in unknownAuthor && a==b) return AlternativeMatch.Unverified
+    return AlternativeMatch.Different
 }
+
+internal fun dockSpotEligible(spot:Spot, onlineIds:Set<String>, localReadable:(Spot)->Boolean):Boolean =
+    spot.page>=0 && spot.total>0 &&
+        (spot.book.id !in setOf("s0","s1","s2") || spot.book.local || spot.book.sid.isNotBlank()) &&
+        (spot.book.sid in onlineIds || localReadable(spot))
+
+internal fun sessionDockSpot(history:List<Spot>, incognito:Boolean, session:Spot?,
+    eligible:(Spot)->Boolean):Spot? =
+    if(incognito) session?.takeIf(eligible) else history.sortedByDescending { it.time }.firstOrNull(eligible)
 
 /** All accepted chapters are exact labels. Only an entirely numeric chapter label may normalize
  * formatting (e.g. 第 001 话 and 第1话); specials, decimals and subtitles remain distinct. */
@@ -58,7 +85,7 @@ internal fun switchedReaderPosition(page: Int, offset: Int, oldCount: Int, newCo
 internal const val AlternativeBatchSize = 12
 internal const val AlternativeParallelism = 3
 
-/** Repeated explicit retries fairly advance through the remaining enabled sources.
+/** Every bounded batch advances fairly through the remaining enabled sources.
  * Health may affect initial ordering but never permanently excludes a source. */
 internal fun nextAlternativeBatch(ids: List<String>, attempted: Set<String>): List<String> =
     ids.distinct().filterNot { it in attempted }.take(AlternativeBatchSize)

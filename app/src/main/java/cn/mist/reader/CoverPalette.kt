@@ -4,7 +4,22 @@ import kotlin.math.*
 
 internal const val PaletteCover = 8
 internal const val PaletteMonet = 9
-internal const val PaletteDefault = PaletteCover
+internal const val PaletteCustom = 10
+internal const val PaletteDefault = 7
+internal val DefaultCustomColor=0xffa33b4d.toInt()
+
+/** Old named presets become editable custom colors, not unrelated reset colors. */
+internal fun paletteSelection(raw:Int,stored:Int=DefaultCustomColor):Pair<Int,Int> {
+    val former=listOf(0xffa33b4d,0xff3a63b7,0xff477d65,0xff7154b4,0xff925621,0xff216f77,0xff9b476b)
+    return when(raw){
+        in 0..6 -> PaletteCustom to former[raw].toInt()
+        PaletteCover -> PaletteCover to stored
+        PaletteCustom -> PaletteCustom to (stored or 0xff000000.toInt())
+        else -> PaletteDefault to stored
+    }
+}
+internal fun parseCustomAccent(value:String):Int? = value.trim().removePrefix("#")
+    .takeIf{it.matches(Regex("[0-9a-fA-F]{6}"))}?.toIntOrNull(16)?.or(0xff000000.toInt())
 
 internal data class CoverTone(val hue:Float,val saturation:Float)
 

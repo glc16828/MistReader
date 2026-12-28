@@ -15,6 +15,9 @@ import android.view.*
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.*
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.LocalOverscrollConfiguration
@@ -23,6 +26,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalView
+import coil.request.ImageRequest
+import coil.request.SuccessResult
 import androidx.core.view.*
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -33,6 +39,9 @@ import coil.disk.DiskCache
 import java.io.File
 import kotlinx.coroutines.flow.MutableSharedFlow
 
+/** UI feedback and reduced motion are app preferences constrained by system accessibility. */
+val FeedbackEnabled=staticCompositionLocalOf{true}
+
 /** Only presentation preferences; reader and library use their existing persistence. */
 class Appearance(context:Context) {
     private val prefs=context.getSharedPreferences("display",Context.MODE_PRIVATE)
@@ -42,7 +51,10 @@ class Appearance(context:Context) {
     // 0 = optical + blur, 1 = blur only, 2 = static tint.
     var quality by mutableIntStateOf(prefs.getInt("appearance_quality",0).coerceIn(0,2))
         private set
-    var palette by mutableIntStateOf(prefs.getInt("appearance_palette",PaletteDefault).coerceIn(0,PaletteMonet))
+    private fun readPalette()=paletteSelection(prefs.getInt("appearance_palette",PaletteDefault),prefs.getInt("appearance_customColor",DefaultCustomColor))
+    var palette by mutableIntStateOf(readPalette().first)
+        private set
+    var customColor by mutableIntStateOf(readPalette().second)
         private set
     var compactDock by mutableStateOf(prefs.getBoolean("appearance_compact",true))
         private set
@@ -53,19 +65,20 @@ class Appearance(context:Context) {
     fun selectMergedSearch(v:Boolean){mergedSearch=v;prefs.edit().putBoolean("appearance_search_merged",v).apply()}
     fun selectTheme(v:Int) { theme=v.coerceIn(0,2);prefs.edit().putInt("appearance_theme",theme).apply() }
     fun selectQuality(v:Int) {quality=v.coerceIn(0,2);prefs.edit().putInt("appearance_quality",quality).apply()}
-    fun selectPalette(v:Int) {palette=v.coerceIn(0,PaletteMonet);prefs.edit().putInt("appearance_palette",palette).apply()}
+    fun selectPalette(v:Int) {val normalized=paletteSelection(v,customColor);palette=normalized.first;customColor=normalized.second;prefs.edit().putInt("appearance_palette",palette).putInt("appearance_customColor",customColor).apply()}
+    fun selectCustomColor(color:Int) {customColor=color or 0xff000000.toInt();palette=PaletteCustom;prefs.edit().putInt("appearance_palette",palette).putInt("appearance_customColor",customColor).apply()}
     fun selectCompact(v:Boolean){compactDock=v;prefs.edit().putBoolean("appearance_compact",v).apply()}
     fun reload(){
         theme=prefs.getInt("appearance_theme",1).coerceIn(0,2)
         quality=prefs.getInt("appearance_quality",0).coerceIn(0,2)
-        palette=prefs.getInt("appearance_palette",PaletteDefault).coerceIn(0,PaletteMonet)
+        readPalette().let{palette=it.first;customColor=it.second}
         compactDock=prefs.getBoolean("appearance_compact",true)
         mergedSearch=prefs.getBoolean("appearance_search_merged",false)
     }
     private val sampled=linkedMapOf<String,String>()
     // Compose observes only the tone of the active book, not a separate image request.
     private val tones=mutableStateMapOf<String,CoverTone>()
-    private val app=context.applicationContext
+    fun hasCoverSample(bookId:String,model:String):Boolean = sampled[bookId]==model
     fun recordCover(bookId:String,model:String,drawable:Drawable) {
         if(palette!=PaletteCover || model.isBlank() || sampled[bookId]==model)return
         val bitmap=(drawable as? BitmapDrawable)?.bitmap ?: return
@@ -87,19 +100,8 @@ class Appearance(context:Context) {
     fun primary(dark:Boolean,bookId:String?=null):Color = when(palette){
         PaletteCover -> bookId?.let{tones[it]}?.let{Color(coverAccent(it,dark))}
             ?: if(dark) Color(0xffffa6a3) else Color(0xffa33b4d)
-        PaletteMonet -> {
-            val system=if(dark) dynamicDarkColorScheme(app) else dynamicLightColorScheme(app)
-            Color(accessibleAccent(system.primary.toArgb(),dark))
-        }
-        1 -> if(dark) Color(0xff9fc5ff) else Color(0xff3a63b7)
-        2 -> if(dark) Color(0xffb5cda5) else Color(0xff477d65)
-        3 -> if(dark) Color(0xffcbb5ff) else Color(0xff7154b4)
-        4 -> if(dark) Color(0xffffce9a) else Color(0xff925621)
-        5 -> if(dark) Color(0xff91d1d6) else Color(0xff216f77)
-        6 -> if(dark) Color(0xfff1b4cf) else Color(0xff9b476b)
-        // Black accent is independent of the light/dark background mode.
-        7 -> if(dark) Color(0xffe4e4e4) else Color(0xff242424)
-        else -> if(dark) Color(0xffffa6a3) else Color(0xffa33b4d)
+        PaletteCustom -> Color(accessibleAccent(customColor,dark))
+        else -> if(dark) Color(0xffe4e4e4) else Color(0xff242424)
     }
     /** Controls on dark reader glass need the light counterpart even in light app mode. */
     fun readerAccent(bookId:String):Color = primary(true,bookId)
@@ -113,6 +115,7 @@ class Main : ComponentActivity() {
     private var displayDark=false
     private var readerBarsLight: Boolean? = null
     private var lastBarVisibility: Boolean? = null
+    private var lastStatusVisibility: Boolean? = null
     private var lastBarLight: Boolean? = null
     private var lastKeepAwake: Boolean? = null
     private var systemReducedMotion by mutableStateOf(!ValueAnimator.areAnimatorsEnabled())
@@ -135,6 +138,8 @@ class Main : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        window.isStatusBarContrastEnforced=false
+        window.statusBarColor=android.graphics.Color.TRANSPARENT
         installDiagnostics()
         appearance=Appearance(this)
         val appContext=applicationContext
@@ -157,18 +162,39 @@ class Main : ComponentActivity() {
                     else add(GifDecoder.Factory())
                 }
                 .build()
-        lib = Library(this, lifecycleScope)
+        lib = Library(this, lifecycleScope, savedInstanceState==null)
         contentResolver.registerContentObserver(Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE), false, motionObserver)
         systemReducedMotion = !ValueAnimator.areAnimatorsEnabled()
-        lib.reduce=systemReducedMotion
-        lib.touch=true
+        lib.reduce=systemReducedMotion||lib.reduceMotionPreference
         setContent {
             val d=when(appearance.theme){1->isSystemInDarkTheme();2->true;else->lib.dark}
             val pure=appearance.theme==2
-            // The rest of the app keeps a stable warm surface; only the active
-            // manga's detail/reader controls use its decoded cover tone.
-            val activeBook = lib.current.id.takeIf { lib.screen==Screen.Detail || lib.screen==Screen.Reader }
-            val primary = appearance.primary(d,activeBook)
+            val reduced=systemReducedMotion||lib.reduceMotionPreference
+            val activeBook=if(lib.screen==Screen.Detail||lib.screen==Screen.Reader)lib.current.takeIf{lib.nativeResultAvailable(it)} else null
+            val rows=lib.discoverySections
+            val recentBook=lib.dockSpot?.book?.takeIf{!lib.incognito&&it.cover.isNotBlank()}
+            val heroBook=remember(rows,lib.discoverySelectedId,lib.providers,lib.saved){
+                aggregateHomeBooks(rows).asSequence()
+                    .filter{it.book.sid==lib.discoverySelectedId&&lib.nativeResultAvailable(it.book)&&it.book.cover.isNotBlank()}
+                    .sortedBy{if(it.localCatalog)3 else if(it.searchFallback)2 else if(it.kind==DiscoveryKind.Recommendation)0 else 1}
+                    .firstOrNull()?.book
+            }
+            val tintBook=activeBook?.takeIf{it.cover.isNotBlank()||customCoverFile(lib,it.id)!=null}?:recentBook?:heroBook
+            // Decode a single selected cover, only if it is not already sampled.
+            // No remote request in incognito, and never fetch artwork for a removed source.
+            val tintPath=tintBook?.cover.orEmpty()
+            val tintCustom=tintBook?.let{customCoverFile(lib,it.id)}
+            LaunchedEffect(appearance.palette,tintBook?.id,tintPath,tintCustom,lib.ready,lib.incognito) {
+                val b=tintBook ?: return@LaunchedEffect
+                val model=tintCustom?.name?:tintPath
+                if(appearance.palette!=PaletteCover || !lib.ready||lib.incognito||appearance.hasCoverSample(b.id,model))return@LaunchedEffect
+                if(tintCustom==null&&!tintPath.startsWith("/img?")&&!tintPath.startsWith("/local/"))return@LaunchedEffect
+                if(tintCustom==null&&tintPath.startsWith("/img?")&&b.sid.isNotBlank()&&lib.providers.none{it.id==b.sid&&it.active})return@LaunchedEffect
+                val req=if(tintCustom!=null)ImageRequest.Builder(this@Main).data(tintCustom).allowHardware(false).build() else request(lib,tintPath)
+                val result=images.execute(req) as? SuccessResult
+                if(result!=null)appearance.recordCover(b.id,model,result.drawable)
+            }
+            val primary by animateColorAsState(appearance.primary(d,tintBook?.id),if(reduced)snap()else tween(240),label="主题色")
             val softWhite = Color(0xfff8f8f8)
             val darkBase = if(pure) Color.Black else Color(0xff141414)
             val colors =
@@ -209,15 +235,18 @@ class Main : ComponentActivity() {
                         onSurfaceVariant = Color(0xff646464),
                         outline=Color(0xff929292), outlineVariant=Color(0xffdddddd),
                     )
+            val composeView=LocalView.current
             SideEffect {
-                if(lib.reduce!=systemReducedMotion) lib.reduce=systemReducedMotion
-                if(!lib.touch) lib.touch=true // View.performHapticFeedback still respects the system setting.
+                composeView.isHapticFeedbackEnabled=lib.touch
+                if(lib.reduce!=reduced) lib.reduce=reduced
+                window.decorView.isHapticFeedbackEnabled=lib.touch
+                // Standard feedback never bypasses the OS setting.
                 if(displayDark!=d) {displayDark=d;bars()}
                 if(appearance.theme!=0 && lib.dark!=d) lib.dark=d
             }
             // Android's default stretch effect can redraw captured glass layers on every
             // edge frame. Keep ordinary page/navigation motion, but remove edge stretch.
-            CompositionLocalProvider(ReduceMotion provides systemReducedMotion, LocalOverscrollConfiguration provides null) {
+            CompositionLocalProvider(ReduceMotion provides reduced, FeedbackEnabled provides lib.touch, LocalOverscrollConfiguration provides null) {
                 MaterialTheme(colorScheme = colors) { Root(lib) }
             }
         }
@@ -229,7 +258,7 @@ class Main : ComponentActivity() {
             if (event.action == KeyEvent.ACTION_UP && capturedVolumeKeys.remove(key)) return true
             if (event.action == KeyEvent.ACTION_DOWN) {
                 if (key in capturedVolumeKeys) return true
-                if (::lib.isInitialized && lib.screen == Screen.Reader && lib.volume &&
+                if (::lib.isInitialized && lib.screen == Screen.Reader && lib.readerVolumePaging &&
                     lib.sheet.isEmpty() && !lib.busy && lib.error.isEmpty() &&
                     lib.pages.isNotEmpty() && keys.subscriptionCount.value > 0 &&
                     event.repeatCount == 0 &&
@@ -267,11 +296,13 @@ class Main : ComponentActivity() {
             lastBarLight = lightIconsBackground
         }
         val hide = read
-        if (force || lastBarVisibility != hide) {
+        val statusVisible=!read||lib.readerShowStatusBar
+        if (force || lastBarVisibility != hide || lastStatusVisibility != statusVisible) {
             // Reader stays edge-to-edge but keeps the real status bar (time, signal, battery).
             if (hide) {
                 controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                controller.show(WindowInsetsCompat.Type.statusBars())
+                if(statusVisible)controller.show(WindowInsetsCompat.Type.statusBars())
+                else controller.hide(WindowInsetsCompat.Type.statusBars())
                 controller.hide(WindowInsetsCompat.Type.navigationBars())
             } else {
                 // Leave transient immersive behavior before restoring both system bars.
@@ -288,6 +319,7 @@ class Main : ComponentActivity() {
                 }
             }
             lastBarVisibility = hide
+            lastStatusVisibility = statusVisible
         }
         if (Build.VERSION.SDK_INT >= 28) {
             val attrs = window.attributes
@@ -297,7 +329,7 @@ class Main : ComponentActivity() {
                 window.attributes = attrs
             }
         }
-        val keep = read && lib.awake
+        val keep = read && lib.readerAlwaysOn
         if (force || lastKeepAwake != keep) {
             if (keep) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -317,6 +349,7 @@ class Main : ComponentActivity() {
         if (::lib.isInitialized) {
             flushReaderProgress(lib)
             lib.flushHistory()
+            if(isFinishing)lib.endReadingSession()
         }
         super.onStop()
     }

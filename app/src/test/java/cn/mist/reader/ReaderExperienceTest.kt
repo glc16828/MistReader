@@ -92,6 +92,23 @@ class ReaderProfileTest {
         assertFalse(readerStatusUsesDarkIcons(0f))
         assertFalse(readerStatusUsesDarkIcons(Float.NaN))
     }
+    @Test fun globalOptionsOverrideRemovedIndependentSettings(){
+        val p=ReaderProfile(crop=false,volume=true,stayAwake=1).withGlobalReaderOptions(true,false,false)
+        assertTrue(p.crop);assertFalse(p.volume);assertEquals(0,p.stayAwake)
+        val updated=p.withGlobalReaderOptions(false,true,true)
+        assertFalse(updated.crop);assertTrue(updated.volume);assertEquals(1,updated.stayAwake)
+        assertEquals(0,updated.mode)
+    }
+    @Test fun brightnessRailIsContinuousAndBoundedAndStatusIconsHaveHysteresis(){
+        assertEquals(.025f,readerBrightnessValue(-100f,200f,10f),.0001f)
+        assertEquals(.5125f,readerBrightnessValue(100f,200f,10f),.0001f)
+        assertEquals(1f,readerBrightnessValue(999f,200f,10f),.0001f)
+        assertEquals(.65f,readerBrightnessValue(Float.NaN,200f,10f),.0001f)
+        assertEquals(.65f,readerBrightnessValue(1f,0f,10f),.0001f)
+        assertTrue(readerStatusHysteresis(.18f,true));assertFalse(readerStatusHysteresis(.18f,false))
+        assertTrue(readerStatusHysteresis(.9f,false));assertFalse(readerStatusHysteresis(.1f,true))
+        assertTrue(readerStatusHysteresis(Float.NaN,true))
+    }
     @Test fun screenAwakeAndPrefetchRespectForegroundAndNetworkPolicy() {
         assertFalse(readerShouldStayAwake(0,true,true,false))
         assertFalse(readerShouldStayAwake(0,true,true,true))

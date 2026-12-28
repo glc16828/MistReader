@@ -210,6 +210,8 @@ internal fun ReaderPage(
     // A successful forced mount writes fresh cache data. Keep that mount's policy stable and let
     // a later mount use the newly warmed cache rather than repeatedly refetching the same page.
     val freshMount = remember(path, l.requestId) { forceRefresh }
+    val mountedRequest=remember(path,l.requestId){l.requestId}
+    val mountedBook=remember(path,l.requestId){l.current.id}
     val checkProof = remember(path,l.requestId) { l.readerSourceProofFor(path) }
     val model = remember(path, profile.crop, profile.wide, profile.background, paged, half, retry, l.incognito, l.offlineOnly, freshMount) {
         readerImageRequest(l, path, profile, paged, half, retry, forceRefresh = freshMount)
@@ -356,9 +358,11 @@ internal fun ReaderPage(
                     onSuccess = {
                         loading = false
                         autoAttempt = 0
+                        if(l.screen==Screen.Reader && l.requestId==mountedRequest && l.current.id==mountedBook)l.noteActualReading()
                         checkProof?.let { (sourceId,fingerprint)->
                             l.markSourcePageDecoded(sourceId,fingerprint,
-                                fromNetwork=it.result.dataSource==coil.decode.DataSource.NETWORK)
+                                fromNetwork=it.result.dataSource==coil.decode.DataSource.NETWORK,
+                                width=it.result.drawable.intrinsicWidth,height=it.result.drawable.intrinsicHeight)
                         }
                         if (freshMount) onFresh()
                         val d = it.result.drawable

@@ -13,8 +13,10 @@ class SelectedDiscoveryTest {
         "ruleContentUrl" to "a@href","ruleBookContent" to "img@src","ruleFindUrl" to feeds),true)
     private fun rows(task:DiscoveryTask,count:Int=18)=List(count){n->
         val id="${task.provider.id}-${task.id}-${task.page}-$n"
-        Book(id,"合成漫画 $n",task.provider.name,"https://fixture.invalid/$id.png",
-            sid=task.provider.id,url="https://fixture.invalid/$id")
+        // The identity embeds source rules (including {{key}}); a real work URL doesn't.
+        val path=stableRulesFingerprint(mapOf("id" to id))
+        Book(id,"合成漫画 $n",task.provider.name,"https://fixture.invalid/$path.png",
+            sid=task.provider.id,url="https://fixture.invalid/$path")
     }
     private suspend fun finish(c:SelectedDiscoveryController)=withTimeout(5000){while(c.loading)delay(5)}
 

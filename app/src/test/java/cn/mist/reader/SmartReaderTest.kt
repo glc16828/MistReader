@@ -9,12 +9,29 @@ class SmartReaderTest {
         Book("b",title,sid="two",author=author)
     @Test fun confirmsOnlyTitleAndAuthorIdentity() {
         assertEquals(AlternativeMatch.Confirmed,alternativeMatch(original,other("雾漫:远行 １","作者 a")))
-        assertEquals(AlternativeMatch.Different,alternativeMatch(original,other("雾漫远行 1")))
+        assertEquals(AlternativeMatch.Unverified,alternativeMatch(original,other("雾漫远行 1")))
         assertEquals(AlternativeMatch.Different,alternativeMatch(original,other("雾漫：远行 2")))
-        assertEquals(AlternativeMatch.Different,alternativeMatch(original,other(author="作者 B")))
+        assertEquals(AlternativeMatch.Unverified,alternativeMatch(original,other(author="作者 B")))
         assertEquals(AlternativeMatch.Different,alternativeMatch(original,other().copy(sid="one")))
         assertEquals(AlternativeMatch.Unverified,alternativeMatch(original,other(author="")))
         assertEquals(AlternativeMatch.Unverified,alternativeMatch(original,other(author="未知")))
+        assertEquals(AlternativeMatch.Unverified,alternativeMatch(original,other("雾漫：远行 1（漫画）")))
+        assertEquals(AlternativeMatch.Different,alternativeMatch(original,other("另一本完全不同的漫画")))
+        assertEquals(sourceIdentity(original.title),alternativeQuery("雾漫：远行 1（漫画）"))
+    }
+    @Test fun dockIgnoresUnavailableSourceAndDoesNotRevealOrdinaryHistoryInPrivacyMode(){
+        val older=Spot(original,Chapter("第三话","https://one.invalid/3"),3,20,1L)
+        val deleted=Spot(other(),Chapter("第四话","https://two.invalid/4"),2,15,2L)
+        val anonymous=Spot(Book("s0","演示"),Chapter("全一话"),0,3,3L)
+        val records=listOf(deleted,anonymous,older)
+        val eligible:(Spot)->Boolean={dockSpotEligible(it,setOf("one")){false}}
+        assertEquals(older,sessionDockSpot(records,false,null,eligible))
+        assertNull(sessionDockSpot(records,true,null,eligible))
+        assertEquals(older,sessionDockSpot(emptyList(),true,older,eligible))
+        assertNull(sessionDockSpot(records,true,deleted,eligible))
+        // Offline copies of the exact old chapter may remain usable after source removal.
+        assertEquals(deleted,sessionDockSpot(records,false,null){dockSpotEligible(it,emptySet()){s->s==deleted}})
+        assertFalse(dockSpotEligible(anonymous,emptySet()){true})
     }
     @Test fun chaptersUseUniqueNamesNotIndexes() {
         val one=Chapter("第 01 话","https://one.invalid/1")

@@ -14,6 +14,10 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
 class RulesTest {
+    @Test fun unresolvedTemplateUrlIsNotNavigable() {
+        assertEquals("",absolute("https://fixture.invalid","/comic/{{name}}"))
+    }
+
     @Test
     fun unlimitedProviders() {
         val all =
@@ -60,6 +64,7 @@ class RulesTest {
 @Config(sdk = [34], qualifiers = "w390dp-h844dp-xhdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class NativeTest {
+
     @get:Rule val ui = createAndroidComposeRule<Main>()
 
     private fun shot(name: String) {
@@ -261,40 +266,45 @@ class NativeTest {
         ui.runOnIdle { ui.activity.lib.back() }
         ui.onNodeWithText("设置").performClick()
         ui.onNodeWithText("属于你的雾漫").assertDoesNotExist()
-        // Reader controls are in the reader instead of an empty duplicate settings page.
-        ui.onNodeWithText("阅读设置").assertDoesNotExist()
+        // Global preferences appear together; no duplicate per-comic controls.
         ui.onNodeWithText("阅读方式").assertDoesNotExist()
         ui.onNodeWithText("阅读亮度").assertDoesNotExist()
         shot("settings")
-        ui.onNodeWithText("外观与导航").performClick()
-        ui.runOnIdle { assertEquals(1,ui.activity.appearance.theme) }
-        ui.onNodeWithText("轻触反馈").assertDoesNotExist()
-        ui.onNodeWithText("减少动态效果").assertDoesNotExist()
-        ui.onNodeWithText("外观模式").performClick()
-        ui.onNodeWithText("深色",substring=false).performClick()
+        ui.runOnIdle {
+            assertEquals(1,ui.activity.appearance.theme)
+            assertEquals(PaletteDefault,ui.activity.appearance.palette)
+            assertTrue(ui.activity.lib.touch)
+            assertFalse(ui.activity.lib.reduceMotionPreference)
+            assertFalse(ui.activity.lib.resumeOnStartup)
+            assertTrue(ui.activity.lib.remindFavorite)
+            assertFalse(ui.activity.lib.readerAlwaysOn)
+            assertFalse(ui.activity.lib.incognito)
+            assertTrue(ui.activity.lib.readerShowStatusBar)
+            assertTrue(ui.activity.lib.readerAutoCrop)
+            assertFalse(ui.activity.lib.readerVolumePaging)
+        }
+        ui.onNodeWithText("触感反馈").assertExists()
+        ui.onNodeWithText("减弱动态效果").assertExists()
+        ui.onNodeWithText("主题模式").performClick()
+        ui.onAllNodesWithText("深色",substring=false).onLast().performClick()
         ui.runOnIdle { assertTrue(ui.activity.lib.dark) }
         shot("appearance-dark")
-        ui.onNodeWithText("外观模式").performClick()
-        ui.onNodeWithText("浅色",substring=false).performClick()
+        ui.onNodeWithText("主题模式").performClick()
+        ui.onAllNodesWithText("浅色",substring=false).onLast().performClick()
         ui.onNodeWithText("主题色").performClick()
-        ui.onNodeWithText("跟随系统 · 莫奈").performClick()
-        ui.runOnIdle { assertEquals(PaletteMonet, ui.activity.appearance.palette) }
-        ui.onNodeWithText("主题色").performClick()
-        ui.onNodeWithText("封面取色").performClick()
+        ui.onAllNodesWithText("封面取色").onLast().performClick()
         ui.runOnIdle { assertEquals(PaletteCover, ui.activity.appearance.palette) }
         ui.onNodeWithText("主题色").performClick()
-        ui.onNodeWithText("杏茶").performClick()
-        ui.runOnIdle { assertEquals(4, ui.activity.appearance.palette) }
-        ui.onNodeWithText("主题色").performClick()
-        ui.onNodeWithText("墨黑").performClick()
+        ui.onAllNodesWithText("默认",substring=false).onLast().performClick()
         ui.runOnIdle {
-            assertEquals(7, ui.activity.appearance.palette)
+            assertEquals(PaletteDefault, ui.activity.appearance.palette)
             assertFalse(ui.activity.lib.dark)
             assertEquals(androidx.compose.ui.graphics.Color(0xff242424), ui.activity.appearance.primary(false))
+            ui.activity.appearance.selectCustomColor(0xff925621.toInt())
+            assertEquals(PaletteCustom,ui.activity.appearance.palette)
+            assertEquals(0xff925621.toInt(),ui.activity.appearance.customColor)
+            ui.activity.appearance.selectPalette(PaletteDefault)
         }
-        ui.onNodeWithText("主题色").performClick()
-        ui.onNodeWithText("暖雾").performClick()
-        ui.onNodeWithContentDescription("返回设置").performClick()
         // Sources is now a root tab, not a duplicated Settings subpage.
         ui.onNodeWithText("图源管理").assertDoesNotExist()
         repeat(2) {
@@ -302,7 +312,7 @@ class NativeTest {
             ui.runOnIdle { assertEquals(Screen.Sources,ui.activity.lib.screen);ui.activity.lib.back() }
             ui.runOnIdle { assertEquals(Screen.Home,ui.activity.lib.screen) }
             ui.onNodeWithText("设置").performClick()
-            ui.onNodeWithText("外观与导航").assertExists()
+            ui.onNodeWithText("主题模式").assertExists()
         }
         ui.onNodeWithText("雾漫").assertExists()
         ui.onNodeWithText("检查更新").assertExists()
@@ -311,7 +321,7 @@ class NativeTest {
         ui.runOnIdle { ui.activity.lib.back() }
         shot("home")
         // Built-in artwork is a local test fixture, no longer presented on recommendation home.
-        ui.runOnIdle { ui.activity.lib.open(stories.first { it.title == "鲸落云端" }) }
+        ui.runOnIdle { ui.activity.lib.changeReadingPreference("remindFavorite",false);ui.activity.lib.open(stories.first { it.title == "鲸落云端" }) }
         ui.onNodeWithText("开始阅读").assertExists()
         shot("detail")
         ui.onNodeWithText("开始阅读").performClick()
@@ -332,10 +342,16 @@ class NativeTest {
         ui.onNodeWithContentDescription("阅读亮度").assertIsEnabled()
         ui.onNodeWithContentDescription("手动亮度，点击跟随系统").performClick()
         ui.onNodeWithContentDescription("阅读亮度").assertIsNotEnabled()
-        ui.onNodeWithContentDescription("屏幕跟随系统，点击开启常亮").performClick()
-        ui.runOnIdle { assertEquals(1,readerState(ui.activity.lib).profile.stayAwake) }
-        ui.onNodeWithContentDescription("屏幕常亮已开启，点击关闭").performClick()
-        ui.onNodeWithText("阅读方式").performClick()
+        ui.onNodeWithContentDescription("屏幕方向").assertExists()
+        ui.onNodeWithContentDescription("下载").assertExists()
+        ui.onNodeWithContentDescription("阅读设置").performClick()
+        ui.onNodeWithText("阅读时保持屏幕常亮").assertExists()
+        ui.runOnIdle { ui.activity.lib.changeReadingPreference("readerAlwaysOn",true) }
+        ui.waitForIdle()
+        ui.runOnIdle { assertTrue(ui.activity.lib.readerAlwaysOn) }
+        ui.runOnIdle { ui.activity.lib.changeReadingPreference("readerAlwaysOn",false) }
+        ui.onNodeWithContentDescription("关闭").performClick()
+        ui.onNodeWithText("方式").performClick()
         ui.waitForIdle()
         ui.runOnIdle { assertEquals(1,readerState(ui.activity.lib).profile.mode) }
         ui.onNodeWithText("上一页").assertDoesNotExist()
@@ -343,17 +359,17 @@ class NativeTest {
         ui.onNodeWithContentDescription("阅读进度").performSemanticsAction(
             androidx.compose.ui.semantics.SemanticsActions.SetProgress) { it(1f) }
         ui.waitUntil(5000) { ui.activity.lib.pos == 1 }
-        ui.onNodeWithText("阅读方式").performClick()
+        ui.onNodeWithText("方式").performClick()
         ui.waitForIdle()
         ui.runOnIdle { assertEquals(0,readerState(ui.activity.lib).profile.mode); assertEquals(1,ui.activity.lib.pos) }
-        ui.onNodeWithText("阅读方式").performClick()
+        ui.onNodeWithText("方式").performClick()
         ui.waitForIdle()
         ui.runOnIdle { assertEquals(1,readerState(ui.activity.lib).profile.mode); assertEquals(1,ui.activity.lib.pos) }
-        ui.onNodeWithText("阅读背景").performClick()
+        ui.onNodeWithText("背景").performClick()
         ui.runOnIdle { assertEquals(0,readerState(ui.activity.lib).profile.background) }
-        ui.onNodeWithText("阅读背景").performClick()
+        ui.onNodeWithText("背景").performClick()
         ui.runOnIdle { assertEquals(1,readerState(ui.activity.lib).profile.background) }
-        ui.onNodeWithText("阅读背景").performClick()
+        ui.onNodeWithText("背景").performClick()
         ui.runOnIdle { assertEquals(2,readerState(ui.activity.lib).profile.background) }
         ui.onNodeWithContentDescription("刷新").performClick()
         ui.waitUntil(5000) { !ui.activity.lib.busy && ui.activity.lib.pages.size == 4 }

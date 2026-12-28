@@ -121,6 +121,18 @@ private fun nativeRule(select:String,op:String,vararg fields:Pair<String,String>
  */
 private val jsonRootAlias=Regex("""(?is)^@js:\s*JSON\.parse\(\s*result\s*\)\s*;?$""")
 private val lowercaseRootAlias=Regex("""(?is)^<js>\s*JSON\.parse\(\s*result\s*\)\s*;?\s*</js>$""")
+private val parsedFieldAlias=Regex("""(?is)^(.{1,1024}?)@js:\s*JSON\.parse\(\s*result\s*\)\s*;?$""")
+private val reverseNodesAlias=Regex("""(?is)^(.{1,1024}?)@js:\s*result\.reverse\(\s*\)\s*;?$""")
+private val sliceNodesAlias=Regex("""(?is)^(.{1,1024}?)@js:\s*result\.slice\(\s*0\s*,\s*([1-9][0-9]{0,3})\s*\)\s*;?$""")
+private fun structuredAlias(prefix:String,select:String,vararg args:Pair<String,Any>):String =
+    prefix+JsonObject().apply {
+        addProperty("select",select)
+        for ((key,value) in args) when(value) {
+            is String -> addProperty(key,value)
+            is Boolean -> addProperty(key,value)
+            is Number -> addProperty(key,value)
+        }
+    }.toString()
 private val literalAffix=Regex("""(?s)^(.{1,2048}?)\s*@js:\s*(?:(["'])([^"'\\\r\n]{0,512})\2\s*\+\s*)?result(?:\s*\+\s*(["'])([^"'\\\r\n]{0,512})\4)?\s*;?$""",RegexOption.IGNORE_CASE)
 private val literalReplace=Regex("""(?is)^(.{1,2048}?)\s*@js:\s*result\.replace\(\s*(["'])([^"'\\\r\n]{1,160})\2\s*,\s*(["'])([^"'\\\r\n]{0,512})\4\s*\)\s*;?$""")
 // A bare literal substring predicate is not a script execution primitive.
@@ -170,6 +182,9 @@ internal fun compileNativeAlias(input:String):String {
     val converted=when {
         jsonRootAlias.matches(expression)||lowercaseRootAlias.matches(expression) -> "@json:$"
         else -> {
+            val parsed=parsedFieldAlias.matchEntire(expression)
+            val reversed=reverseNodesAlias.matchEntire(expression)
+            val sliced=sliceNodesAlias.matchEntire(expression)
             val affix=literalAffix.matchEntire(expression)
             val replace=literalReplace.matchEntire(expression)
             val trim=trimAlias.matchEntire(expression)
@@ -178,6 +193,13 @@ internal fun compileNativeAlias(input:String):String {
             val imageLoop=imageLoopAlias.matchEntire(expression)
             val capture=captureLoopAlias.matchEntire(expression)
             when {
+                // JSON.parse of an already selected JSON string is inert parsing, not code.
+                parsed!=null -> checkedSelector(parsed.groupValues[1])?.takeIf { it.startsWith('$') }
+                    ?.let { structuredAlias(DATA_RULE_PREFIX,it,"path" to "$") }
+                reversed!=null -> checkedSelector(reversed.groupValues[1])
+                    ?.let { structuredAlias(NODES_RULE_PREFIX,it,"reverse" to true) }
+                sliced!=null -> checkedSelector(sliced.groupValues[1])?.takeIf { sliced.groupValues[2].toInt()<=4000 }
+                    ?.let { structuredAlias(NODES_RULE_PREFIX,it,"limit" to sliced.groupValues[2].toInt()) }
                 affix!=null -> checkedSelector(affix.groupValues[1])?.let {
                     val prefix=affix.groupValues[3];val suffix=affix.groupValues[5]
                     if(prefix.isBlank()&&suffix.isBlank())it else nativeRule(it,"affix","prefix" to prefix,"suffix" to suffix)
@@ -199,6 +221,7 @@ internal fun compileNativeAlias(input:String):String {
         }
     } ?: return normalized
     if(converted.startsWith(NATIVE_VALUE_PREFIX,true) && runCatching{parseNativeValueRule(converted)}.isFailure)return normalized
+    if(structuredRulePrefix(converted) && runCatching{parseStructuredSelection(converted)}.isFailure)return normalized
     return converted+metadata
 }
 

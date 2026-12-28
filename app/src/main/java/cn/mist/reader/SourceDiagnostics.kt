@@ -7,6 +7,8 @@ import java.net.UnknownHostException
 import java.text.Normalizer
 import java.util.Locale
 import javax.net.ssl.SSLException
+import com.google.gson.JsonElement
+import org.jsoup.nodes.Element
 
 internal fun normalizeIndexText(text:String):String =
     Normalizer.normalize(text.take(1024), Normalizer.Form.NFKC)
@@ -51,13 +53,62 @@ internal object SourceNetworkTrace {
     }
 }
 
+/** Inspect only explicit, chapter-scoped notices. Generic VIP ads, navigation,
+ * login buttons, entire text of a work, and hidden elements are not access evidence.
+ * Reading rules must never use these signals to seek another hidden endpoint. */
+private val chapterLockedNotice=Regex("(?i)^(?:(?:本|当前|此)(?:章节|话|章|集)|该章节|this (?:chapter|episode))[^。！!；;]{0,30}(?:付费|需购买|需要购买|购买后|待解锁|需解锁|锁定|付費|購買|解鎖|requires (?:payment|purchase)|paid chapter)|^(?:购买本(?:章节|话)|购买当前(?:章节|话)|解锁本(?:章节|话)|付费后(?:可|继续)?阅读|purchase this (?:chapter|episode)|unlock this (?:chapter|episode))")
+private val chapterLoginNotice=Regex("(?i)^(?:(?:本|当前|此)(?:章节|话|章|集)|该章节|this (?:chapter|episode))[^。！!；;]{0,25}(?:需登录|需要登录|登录后|需登入|requires sign.in|requires login)|^(?:请登录后(?:阅读|观看)本(?:章节|话)|登录后(?:阅读|观看)本(?:章节|话)|sign in to read this (?:chapter|episode))")
+
+internal fun detectSourcePageRestriction(node:Any):SourcePageResult? {
+    fun classify(raw:String):SourcePageResult? {
+        val text=raw.trim().replace(Regex("\\s+")," ")
+        if(text.isBlank() || text.length>96)return null
+        // Explicit negations are not restrictions.
+        if(listOf("不需要","无需","免费阅读","不收费","not required","no payment").any{it in text.lowercase(Locale.ROOT)})return null
+        return when {
+            chapterLoginNotice.containsMatchIn(text)->SourcePageResult.AccountRequired
+            chapterLockedNotice.containsMatchIn(text)->SourcePageResult.Locked
+            else->null
+        }
+    }
+    if(node is Element) {
+        // Bound inspection and prefer leaf notices, including visible button text.
+        // No script execution, OCR, image metadata guesses or raw response retention.
+        for(el in node.select("body p, body div, body span, body h1, body h2, body h3, body button, body [role=alert], body img[alt]").asSequence().take(4000)){
+            if(el.childrenSize()>0 && el.ownText().isBlank())continue
+            if(el.parents().any{parent->parent.tagName() in setOf("script","style","nav","header","footer","template","noscript","aside") ||
+                    parent.hasAttr("hidden") || parent.attr("aria-hidden")=="true" ||
+                    parent.attr("style").lowercase(Locale.ROOT).replace(" ","").contains("display:none")})continue
+            if(el.hasAttr("hidden") || el.attr("aria-hidden")=="true" ||
+                el.attr("style").lowercase(Locale.ROOT).replace(" ","").contains("display:none"))continue
+            classify(if(el.tagName()=="img")el.attr("alt") else el.ownText())?.let{return it}
+        }
+    }
+    if(node is JsonElement && node.isJsonObject) {
+        // A designated top-level access state or error message, not arbitrary
+        // synopsis/descriptions, is suitable evidence.
+        val obj=node.asJsonObject
+        for(key in listOf("message","msg","errorMessage","error","notice","chapterNotice")){
+            val v=obj.get(key) ?: continue
+            if(v.isJsonPrimitive && v.asJsonPrimitive.isString)classify(v.asString)?.let{return it}
+        }
+    }
+    return null
+}
+
+/** Source-provided metadata expressly says the adapter only exposes a preview. */
+internal fun sourceDeclaredPreview(p:Provider):Boolean {
+    val label=(p.name+" "+p["sourceRemark"]).take(2000)
+    return listOf("网页预览","公开预览","仅提供预览","仅支持预览","仅为预览","不代表完整版","试读版").any{it in label}
+}
+
 /** User-visible import audit stores bounded summaries only, never source rule payloads or addresses. */
 data class SourceImportAuditEntry(val index:Int,val name:String,val format:String,val result:String,val detail:String)
 data class SourceImportAudit(val time:Long,val phase:String,val summary:String,val total:Int,
     val entries:List<SourceImportAuditEntry>)
 
 internal fun auditText(raw:String,limit:Int):String =
-    Regex("(?i)https?://[^\\s；，]+|Bearer[ \\t]+[^\\s；，]+")
+    Regex("(?i)https?://[^\\s；，]+|Bearer[ \\t]+[^\\s；，]+|(?:cookie|authorization|access[_-]?token|token|password|passwd|secret|api[_-]?key)\\s*[:=]\\s*[^\\s；，]+")
         .replace(raw.filterNot(Char::isISOControl),"[已隐藏]").take(limit)
 
 internal fun importAudit(report:SourceImportBatch,existing:List<Provider>,time:Long,phase:String):SourceImportAudit {
@@ -92,4 +143,40 @@ internal fun validatedImportAudit(raw:String?):List<SourceImportAudit> = runCatc
                 o.get("total").asInt.coerceIn(0,12000),entries)
         }.getOrNull()
     }
+}.getOrDefault(emptyList())
+
+/** Durable deletion keeps sanitized historical evidence, never a live health row
+ * for some other source or rule revision. Store bounded recent records only. */
+data class SourceHealthArchive(val name:String,val archivedAt:Long,val reason:String,val health:SourceHealth)
+
+private const val SOURCE_HEALTH_ARCHIVE_LIMIT=40
+internal fun sanitizedHealthArchive(name:String,health:SourceHealth,now:Long,reason:String):SourceHealthArchive {
+    fun stages(rows:List<SourceHealthStage>)=rows.takeLast(16).map{it.copy(detail=auditText(it.detail,150))}
+    return SourceHealthArchive(auditText(name,100),now.coerceAtLeast(0),reason,
+        health.copy(detail=auditText(health.detail,300),fingerprint="",stages=stages(health.stages),
+            attempts=health.attempts.takeLast(2).map{it.copy(detail=auditText(it.detail,300),stages=stages(it.stages))}))
+}
+internal fun archiveObsoleteSourceHealth(old:List<Provider>,next:List<Provider>,health:Map<String,SourceHealth>,
+    previous:List<SourceHealthArchive>,now:Long):List<SourceHealthArchive> {
+    val byId=next.associateBy{it.id}
+    val added=old.mapNotNull{p->
+        val h=health[p.id]?.takeIf{it.fingerprint==stableRulesFingerprint(p.rules)} ?: return@mapNotNull null
+        val updated=byId[p.id]
+        if(updated?.rules==p.rules)return@mapNotNull null
+        sanitizedHealthArchive(p.name,h,now,if(updated==null)"已删除" else "规则已更新")
+    }
+    if(added.isEmpty())return previous
+    return (added+previous).take(SOURCE_HEALTH_ARCHIVE_LIMIT)
+}
+
+internal fun validatedHealthArchive(raw:String?):List<SourceHealthArchive> = runCatching {
+    val root=com.google.gson.JsonParser.parseString(raw ?: "[]")
+    if(!root.isJsonArray)return@runCatching emptyList()
+    root.asJsonArray.take(SOURCE_HEALTH_ARCHIVE_LIMIT).mapNotNull{row->runCatching {
+        val obj=row.asJsonObject
+        val reason=obj.get("reason").asString
+        if(reason !in setOf("已删除","规则已更新"))return@mapNotNull null
+        val h=validatedHealthNode(obj.getAsJsonObject("health"),"") ?: return@mapNotNull null
+        sanitizedHealthArchive(obj.get("name").asString,h,obj.get("archivedAt").asLong,reason)
+    }.getOrNull()}
 }.getOrDefault(emptyList())

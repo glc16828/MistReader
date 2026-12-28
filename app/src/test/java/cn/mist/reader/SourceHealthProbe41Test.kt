@@ -50,7 +50,7 @@ class SourceHealthProbe41Test {
         val backend=Backend()
         val result=probeSourceHealth(full,"",backend,{})
         assertEquals(SourceHealthTone.Green,result.tone)
-        assertEquals(listOf("search:样例词","catalog","pages","decode"),backend.calls)
+        assertEquals(listOf("search:样例词","discover","catalog","pages","decode","decode"),backend.calls)
         val manual=Backend()
         probeSourceHealth(full,"自选",manual,{})
         assertEquals("search:自选",manual.calls.first())
@@ -150,7 +150,7 @@ class SourceHealthProbe41Test {
         val preferred=Book("known","曾阅读",sid=full.id,url="https://fixture.invalid/known")
         val result=probeSourceHealth(full,"",backend,{},preferredBook=preferred)
         assertEquals(SourceHealthTone.Green,result.tone)
-        assertEquals(listOf("catalog","pages","decode"),backend.calls)
+        assertEquals(listOf("search:样例词","discover","catalog","pages","decode","decode"),backend.calls)
         assertTrue(result.stages.any{it.label=="样本"})
         val invalid=full.rules+mapOf("bookSourceName" to "https://secret.invalid","bookSourceUrl" to "http://127.0.0.1")
         val report=importSourceBatch(Gson().toJson(listOf(full.rules,invalid))).nativeOnly()
@@ -161,4 +161,63 @@ class SourceHealthProbe41Test {
         assertFalse(raw.contains("secret.invalid"))
         assertEquals(listOf(audit),validatedImportAudit(raw))
     }
+    @Test fun explicitAuthorizationAndPreviewNeverBecomeGreen()=runBlocking {
+        val locked=Backend().apply{pageError=SourceAccessException(SourcePageResult.Locked)}
+        val denied=probeSourceHealth(full,"",locked,{})
+        assertEquals("需要授权",denied.status)
+        assertTrue(denied.stages.any{it.label=="画页"&&it.outcome=="需要授权"})
+        assertEquals(0,locked.decodedCount)
+        val preview=full.copy(rules=full.rules+("sourceRemark" to "仅为网页预览，不代表完整版"))
+        val result=probeSourceHealth(preview,"",Backend(),{})
+        assertEquals("仅预览",result.status)
+        assertTrue(result.stages.any{it.label=="画页"&&it.outcome=="预览"})
+    }
+
+    @Test fun singleLongStripCanPassButShortNoticeIsUnconfirmed()=runBlocking {
+        fun oneImage(width:Int,height:Int)=object:SourceHealthBackend by Backend(){
+            override suspend fun pages(source:Provider,book:Book,chapter:Chapter)=listOf("synthetic")
+            override suspend fun decodeEvidence(path:String)=HealthImageEvidence(width,height)
+        }
+        val strip=probeSourceHealth(full,"",oneImage(700,3200),{})
+        assertEquals("正常",strip.status)
+        assertTrue(strip.detail.contains("完整性未确认"))
+        val prompt=probeSourceHealth(full,"",oneImage(720,260),{})
+        assertEquals("部分可用",prompt.status)
+        assertEquals(SourceHealthTone.Yellow,prompt.tone)
+        assertTrue(prompt.stages.any{it.outcome=="部分"})
+    }
+
+    @Test fun explicitPageNoticeIgnoresGenericLoginAndHiddenAd() {
+        assertEquals(SourcePageResult.Locked,detectSourcePageRestriction(Rules.root("<main><p>本章节为付费章节</p></main>")))
+        assertEquals(SourcePageResult.AccountRequired,detectSourcePageRestriction(Rules.root("""{"message":"本话需要登录后阅读"}""")))
+        assertNull(detectSourcePageRestriction(Rules.root("<nav><p>本章节为付费章节</p></nav><main><div hidden>本章节为付费章节</div><p>登录</p><p>本章节无需付费</p></main>")))
+        assertNull(detectSourcePageRestriction(Rules.root("""{"title":"本章节为付费章节","pages":["/a"]}""")))
+    }
+
+    @Test fun removedHealthRetainsBoundedSanitizedHistoryWithoutLiveAssociation() {
+        val h=SourceHealth("部分可用","https://secret.invalid/a token=do-not-keep",fingerprint=stableRulesFingerprint(full.rules),checkedAt=77,
+            stages=listOf(SourceHealthStage("图片","部分","Cookie:secret-value")),attempts=listOf(SourceHealthAttempt(1,"部分可用","Bearer hidden",15,emptyList())))
+        val archived=archiveObsoleteSourceHealth(listOf(full),emptyList(),mapOf(full.id to h),emptyList(),100)
+        assertEquals("已删除",archived.single().reason)
+        assertEquals("",archived.single().health.fingerprint)
+        val raw=Gson().toJson(archived)
+        assertFalse(raw.contains("secret.invalid"))
+        assertFalse(raw.contains("secret-value"))
+        assertFalse(raw.contains("do-not-keep"))
+        assertEquals(archived,validatedHealthArchive(raw))
+        assertTrue(matchingSourceHealth(mapOf(full.id to h),emptyList()).isEmpty())
+        assertTrue(archiveObsoleteSourceHealth(listOf(full),listOf(full.copy(active=!full.active)),mapOf(full.id to h),emptyList(),100).isEmpty())
+    }
+
+    @Test fun transportFailureUsesTemporaryStatusAndDiscoveryIsIndependent()=runBlocking {
+        val backend=object:SourceHealthBackend by Backend(){
+            override suspend fun search(source:Provider,query:String):List<Book> = throw IOException("certificate verify failed")
+            override suspend fun discover(source:Provider,feed:DiscoveryFeedRule):List<Book> = throw IOException("certificate verify failed")
+        }
+        val result=probeSourceHealth(full,"",backend,{})
+        assertEquals("网络异常",result.status)
+        assertTrue(result.stages.any{it.label=="搜索"&&it.outcome=="暂不可达"})
+        assertTrue(result.stages.any{it.label=="发现"&&it.outcome=="暂不可达"})
+    }
+
 }

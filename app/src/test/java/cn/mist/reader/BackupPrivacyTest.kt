@@ -30,6 +30,18 @@ class BackupPrivacyTest {
         listOf("secret-value","server-password","secret-session","some-secret","opaque secret","user-token","cookie-value").forEach{assertFalse(exported.contains(it))}
     }
 
+    @Test fun globalChoicesPortableButBackupLocationsAreDeviceSpecific(){
+        val keys=setOf("readerAutoCrop","readerVolumePaging","readerAlwaysOn","readerShowStatusBar",
+            "resumeOnStartup","remindFavorite","interfaceHaptics","reduceMotionPreference")
+        val clean=portableSettings(keys.associateWith{JsonPrimitive(true)}+mapOf(
+            "appearance_customColor" to JsonPrimitive(0xff123456.toInt()),
+            "backupFolderUri" to JsonPrimitive("content://fixture.invalid/tree/private"),
+            "automaticBackupDocumentUri" to JsonPrimitive("content://fixture.invalid/document/private"),
+            "lastBackupAt" to JsonPrimitive(12345L)
+        ))
+        assertEquals(keys+"appearance_customColor",clean.keys)
+    }
+
     @Test fun encodedCredentialsAndInlineHeadersAreOmittedBeforePreview(){
         val p=fixture.copy(rules=fixture.rules+("ruleSearchUrl" to "/search?access%5Ftoken=abc123"))
         val q=fixture.copy(rules=fixture.rules+mapOf("bookSourceName" to "另一个","ruleSearchName" to "a@text@header:{Referer:'https://example.invalid'}"))

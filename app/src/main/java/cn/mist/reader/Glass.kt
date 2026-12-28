@@ -267,9 +267,10 @@ fun LiquidSwitch(checked:Boolean, change:(Boolean)->Unit, enabled:Boolean=true, 
     val view=androidx.compose.ui.platform.LocalView.current
     val latestChange by rememberUpdatedState(change)
     val latestChecked by rememberUpdatedState(checked)
+    val feedback by rememberUpdatedState(FeedbackEnabled.current)
     val commit:(Boolean)->Unit={value->
         if(value!=latestChecked){
-            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            if(feedback)view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             latestChange(value)
         }
     }
@@ -436,7 +437,7 @@ fun Dock(l: Library, mod: Modifier, compaction: Float = 0f) {
                 }
             }
             if(middleWidth>1.dp){
-                val spot=latestDockSpot(l.history)
+                val spot=l.dockSpot
                 Glass(Modifier.align(Alignment.CenterStart).offset(x=leftWidth+firstGap)
                     .width(middleWidth).height(button),radius=31.dp){
                     // Clip the small transitional shell; don't compose text
@@ -446,16 +447,17 @@ fun Dock(l: Library, mod: Modifier, compaction: Float = 0f) {
                             .clip(CircleShape).clickable{
                                 if(l.touch)l.host.window.decorView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                                 if(spot==null)l.go(Screen.Shelf)
-                                else l.open(spot.book,true)
+                                else l.openFromSpot(spot)
                             }.padding(horizontal=10.dp),
                             horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically){
                             if(spot==null){
                                 Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center){
-                                    Text("等你开读",fontSize=14.sp,fontWeight=FontWeight.Medium,color=mute,maxLines=1,
+                                    Text("下一段故事",fontSize=14.sp,fontWeight=FontWeight.Medium,color=mute,maxLines=1,
                                         overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                                 }
                             }else{
-                                Cover(l,spot.book,Modifier.size(29.dp,39.dp).clip(RoundedCornerShape(7.dp)))
+                                if(l.incognito)Icon(Icons.Rounded.AutoStories,"无痕阅读",modifier=Modifier.size(29.dp),tint=accent)
+                                else Cover(l,spot.book,Modifier.size(29.dp,39.dp).clip(RoundedCornerShape(7.dp)))
                                 Column(Modifier.weight(1f)){
                                     Text("正在阅读",color=accent,fontSize=10.sp,lineHeight=13.sp,maxLines=1)
                                     Text(spot.book.title,fontSize=13.sp,fontWeight=FontWeight.SemiBold,maxLines=1,

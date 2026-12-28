@@ -156,3 +156,48 @@ JSONPath 增加固定数字的 `<`、`<=`、`>`、`>=` 比较，简单切片
 详见[单源推荐与分页](recommendation-4.2.md)。
 
 旧式 CSS 链式选择器的 `!N` 排除指定索引（从 0 开始，负数从末尾计数）；`.N` 选择指定索引。纯字面子串排除的旧规则可等价映射为原生 exclude。
+
+### 4.3：公开结构化数据与确定性列表
+
+当移动网页将漫画目录、图片地址放在已公开的 JSON 数据块或 `data-*` 属性时，
+不用执行网页 JavaScript 即可通过原生结构化规则读取。示例为虚构站点：
+
+```json
+{
+  "ruleSearchList": "@data:{\"select\":\"script#public-works\",\"path\":\"$.books[*]\",\"distinctBy\":\"$.url\"}",
+  "ruleSearchName": "$.title",
+  "ruleSearchNoteUrl": "$.url",
+  "ruleChapterList": "@data:{\"select\":\"#catalog\",\"attribute\":\"data-json\",\"path\":\"$.chapters[*]\",\"reverse\":true}",
+  "ruleChapterName": "$.title",
+  "ruleContentUrl": "$.url",
+  "ruleBookContent": "@data:{\"select\":\"$.payload\",\"path\":\"$.pages[*].url\"}"
+}
+```
+
+- `@data` 的 `select` 是固定 CSS 节点选择器（可带 `@css:`）或 JSONPath
+  （用于选中 JSON 响应内部的字符串形式 JSON 字段）；`path` 为结构化 JSONPath。
+- HTML 默认仅接受 `type="application/json"` 或 `type="application/ld+json"` 的
+  script 数据块。普通可执行脚本、函数、赋值、JS 对象字面量及 JSONP 不被解释；
+  可声明 `attribute` 为确切的 `data-*` 属性。输入必须是严格 JSON 对象或数组。
+- `@nodes:{"select":"@css:a.chapter","distinctBy":"href","reverse":true,"limit":200}`
+  对声明式节点执行固定去重、反序、数量限制；`distinctBy` 是单节点的值选择器。
+  `@data` 也可选 `distinctBy`（JSONPath）、`reverse`、`limit`。空去重键不合并；
+  先去重、再反序和截取。可用 `||` 声明静态备用规则。
+- 结构化规则空间有限：最多 32 个 JSON 数据块，每块 200 万字符、累计 400 万字符、
+  48 层括号、50,000 个 JSON 节点，单次最多 4,000 结果。
+- 导入器可将完整的纯 `JSON.parse(result)`（选中已有 JSON 字符串）、`result.reverse()`、
+  `result.slice(0,N)` 兼容为相应静态规则。不匹配的旧脚本仍不执行。
+- 旧的 `ruleChapterUrlNext`、`ruleContentUrlNext` 只有在原本为合法声明式选择器时
+  才映射为对应的 `ruleChapterNextUrl`、`ruleContentNextUrl`。仍只跟随明确返回的同源
+  分页链接，保留循环检测和页数上限；旧脚本分页不激活。
+
+上述能力不意味着能读取所有动态网站：实际响应若没有公开的结构化数据，仍需合法的
+声明式公开接口。登录、付费、访问验证、加密和专用桥接不属于转换范围；可导入或
+图片可解码均不能证明整章完整可读。
+
+
+4.3 校验分别记录搜索、发现、目录与画页结果。绿色仅表示已抽样解码
+实质画页，不证明整章完整或所有作品均可读；明确章节授权提示单独标记，
+已声明的网页预览保持待检查。完整长条漫可能只用一张图片，不能按数量
+一刀切；单张很小或很短的提示图片属于未确认。删除或修改源规则时，
+最近校验记录仍保留有限的脱敏归档。

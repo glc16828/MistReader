@@ -7,7 +7,7 @@ import androidx.compose.runtime.*
 import java.security.MessageDigest
 import java.util.WeakHashMap
 
-/** Global defaults plus an optional per-work configuration. Existing preference names are retained. */
+/** Global reader controls. Historical profile field names are retained for backup compatibility. */
 data class ReaderProfile(
     val mode: Int = 0,
     val light: Int = 1,
@@ -48,7 +48,6 @@ data class ReaderProfile(
 }
 
 private const val GlobalProfileKey = "reader.profile"
-private const val BookProfilesKey = "reader.bookProfiles"
 private const val ScrollKey = "reader.scrolls"
 
 private fun legacyProfile(l: Library) = ReaderProfile(
@@ -76,16 +75,14 @@ private fun defaults(l: Library): ReaderProfile {
         mode = if(l.prefs.contains("mode")) old.mode else stored?.mode ?: old.mode,
         light = if(l.prefs.contains("light")) old.light else stored?.light ?: old.light,
         manual = if(l.prefs.contains("manual")) old.manual else stored?.manual ?: old.manual,
-        volume = if(l.prefs.contains("volume")) old.volume else stored?.volume ?: old.volume,
-        orientation = 0, // always follow the system when entering a new reading session
-    ).normalized()
+        orientation = 0, // follow system in a new session
+    ).normalized().withGlobalReaderOptions(l.readerAutoCrop,l.readerVolumePaging,l.readerAlwaysOn)
 }
 
-private data class BookProfile(val bookId: String = "", val profile: ReaderProfile = ReaderProfile())
-private fun bookProfiles(l: Library) =
-    decode<BookProfile>(l.prefs.getString(BookProfilesKey, "[]") ?: "[]")
-        .filter { it.bookId.isNotBlank() }
-        .associate { it.bookId to it.profile.normalized().copy(orientation=0) }
+// Old per-work profile JSON is intentionally retained on disk for backup compatibility,
+// but no longer applied. Global options have one authority in Library.
+internal fun ReaderProfile.withGlobalReaderOptions(crop:Boolean,volume:Boolean,awake:Boolean):ReaderProfile =
+    copy(crop=crop,volume=volume,stayAwake=if(awake)1 else 0)
 
 internal data class ReaderStripAnchor(val request:Int,val page:Int,val offset:Int)
 
@@ -93,7 +90,6 @@ class ReaderProfileState(initial: ReaderProfile) {
     internal var stripAnchor:ReaderStripAnchor?=null
     var profile by mutableStateOf(initial)
     var bookId by mutableStateOf<String?>(null)
-    var independent by mutableStateOf(false)
 }
 
 private val readerStates = WeakHashMap<Library, ReaderProfileState>()
@@ -116,14 +112,12 @@ private fun applyOrientation(l: Library, p: ReaderProfile) {
 
 fun applyReaderOverrides(l: Library, bookId: String) {
     val state = readerState(l)
-    val override = bookProfiles(l)[bookId]
     // Keep a manual screen orientation only through the active reader session, including
     // chapter changes and source switches. Leaving the reader clears it.
     val orientation=if(state.bookId!=null && l.screen==Screen.Reader)state.profile.orientation else 0
     if (state.bookId != bookId) state.stripAnchor=null
     state.bookId = bookId
-    state.independent = override != null
-    state.profile = (override ?: defaults(l)).copy(orientation=orientation)
+    state.profile = defaults(l).copy(orientation=orientation)
     applyProfile(l, state.profile)
     applyOrientation(l, state.profile)
 }
@@ -132,52 +126,23 @@ fun restoreReaderDefaults(l: Library) {
     val state = readerState(l)
     state.bookId = null
     state.stripAnchor=null
-    state.independent = false
     state.profile = defaults(l)
     applyProfile(l, state.profile)
     if (l.host.requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED)
         l.host.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
 }
 
-/** Updates one profile, never silently changing a global default when an independent work is selected. */
+/** Updates quick controls globally; crop, audio keys and keep-awake are global settings only. */
 fun changeReaderProfile(l: Library, edit: (ReaderProfile) -> ReaderProfile) {
     val state = readerState(l)
-    val result = edit(state.profile).normalized()
+    val result = edit(state.profile).normalized().withGlobalReaderOptions(l.readerAutoCrop,l.readerVolumePaging,l.readerAlwaysOn)
     state.profile = result
     applyProfile(l, result)
-    val book = state.bookId
-    if (book != null) applyOrientation(l, result)
-    if (state.independent && book != null) {
-        val all = bookProfiles(l).toMutableMap()
-        all[book] = result.copy(orientation=0)
-        l.prefs.edit().putString(BookProfilesKey, gson.toJson(all.entries.map {
-            BookProfile(it.key, it.value)
-        })).apply()
-    } else {
-        l.prefs.edit().putString(GlobalProfileKey, gson.toJson(result.copy(orientation=0)))
-            .putInt("mode", result.mode).putInt("light", result.light).putFloat("manual", result.manual)
-            .putBoolean("volume", result.volume).putBoolean("showPage", result.showPage)
-            .putBoolean("gap", result.gap).putBoolean("flip", result.flip).apply()
-    }
+    if(state.bookId!=null)applyOrientation(l,result)
+    l.prefs.edit().putString(GlobalProfileKey,gson.toJson(result.copy(orientation=0)))
+        .putInt("mode",result.mode).putInt("light",result.light).putFloat("manual",result.manual)
+        .putBoolean("showPage",result.showPage).putBoolean("gap",result.gap).putBoolean("flip",result.flip).apply()
     l.readerPrefsChanged()
-}
-
-fun enableIndependentReaderProfile(l: Library, enabled: Boolean) {
-    val state = readerState(l)
-    val book = state.bookId ?: return
-    if (enabled == state.independent) return
-    state.independent = enabled
-    if (enabled) changeReaderProfile(l) { it }
-    else {
-        val all = bookProfiles(l).filterKeys { it != book }
-        l.prefs.edit().putString(BookProfilesKey, gson.toJson(all.entries.map {
-            BookProfile(it.key, it.value)
-        })).apply()
-        state.profile = defaults(l).copy(orientation=state.profile.orientation)
-        applyProfile(l, state.profile)
-        applyOrientation(l, state.profile)
-        l.readerPrefsChanged()
-    }
 }
 
 private data class ScrollEntry(val key: String = "", val page: Int = 0, val offset: Int = 0)
@@ -254,6 +219,22 @@ fun flushReaderProgress(l: Library) {
         cache.ratioDirty = false
     }
     edit.apply()
+    l.readerPrefsChanged()
+}
+
+/** Clears persisted resume offsets together with the explicit history action. Ratio cache is preserved. */
+fun clearReaderScrollHistory(l:Library){
+    val cache=progressCaches[l]
+    if(cache!=null){
+        cache.pending?.let(progressHandler::removeCallbacks)
+        cache.pending=null
+        cache.sync(l)
+        cache.scrolls.clear()
+        cache.scrollDirty=false
+        cache.scrollRaw="[]"
+    }
+    l.prefs.edit().putString(ScrollKey,"[]").apply()
+    if(cache?.ratioDirty==true)queueProgressFlush(l,cache)
     l.readerPrefsChanged()
 }
 

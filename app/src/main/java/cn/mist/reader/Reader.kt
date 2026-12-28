@@ -38,6 +38,9 @@ import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
@@ -242,59 +245,13 @@ fun Detail(l: Library) {
 }
 
 @Composable
-fun ReaderOptions(l: Library, perBook: Boolean = false) {
-    val state = readerState(l)
-    val p = state.profile
-    // The quick controls in the reader and the global preferences use exactly the same
-    // values. Keep the system/default action first throughout.
-    if (perBook) Option("此作品独立设置", state.independent, "仅当前作品使用独立的阅读设置") {
-        enableIndependentReaderProfile(l, it)
-    }
-    Option("智能裁白边", p.crop, "仅裁切连续纯色边缘，保留画面内容") {
-        changeReaderProfile(l) { old -> old.copy(crop = it) }
-    }
-    Small("自动衔接下一话 · 缓存后两话 · 遵守系统流量节省")
-    var advanced by rememberSaveable { mutableStateOf(false) }
-    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).clickable { advanced = !advanced }
-        .padding(horizontal=10.dp, vertical=14.dp), verticalAlignment=Alignment.CenterVertically) {
-        Text("按键操作",fontWeight=FontWeight.Medium,modifier=Modifier.weight(1f))
-        Icon(if(advanced) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-            if(advanced) "收起按键设置" else "展开按键设置",tint=mute)
-    }
-    AnimatedVisibility(advanced) {
-        Column(verticalArrangement=Arrangement.spacedBy(6.dp)) {
-            Option("音量键翻页", p.volume, "音量减前进，音量加后退") {
-                changeReaderProfile(l) { old -> old.copy(volume = it) }
-            }
-
-        }
-    }
-}
-
-@Composable
 fun ReaderDialogs(l: Library) {
     val dismiss = { l.sheet = "" }
     val b = l.current
     when (l.sheet) {
-        "reader" ->
-            Panel("阅读设置", dismiss) {
-                Column(
-                    Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    if (l.pages.isNotEmpty() && l.part in l.chapters.indices) {
-                        val marked = l.marks.any { it.book.id == b.id &&
-                            chapterKey(it.chapter) == chapterKey(l.chapters[l.part]) && it.page == l.pos }
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Link(if (marked) "移除书签" else "添加书签") { l.mark() }
-                            Spacer(Modifier.weight(1f))
-                            Link("我的书签") { l.sheet = "marks" }
-                        }
-                    }
-                    ReaderOptions(l, true)
-                    if (b.sid.isNotBlank() && !l.offlineOnly) Link("下载章节") { l.sheet = "download" }
-                }
-            }
+        "reader", "reading-settings" -> Panel("阅读设置", dismiss) {
+            Column(Modifier.heightIn(max=480.dp).verticalScroll(rememberScrollState())) { ReadingSettings43(l) }
+        }
         "reader-mode" -> Panel("横向翻页方向", dismiss) {
             val profile=readerState(l).profile
             Filters(listOf("左→右翻页","右→左翻页"),if(profile.horizontalMode==2)1 else 0){
@@ -310,6 +267,7 @@ fun ReaderDialogs(l: Library) {
             var text by remember { mutableStateOf((l.pos + 1).toString()) }
             fun jump(i: Int) {
                 if (i !in l.pages.indices) { l.notify("请输入有效页码"); return }
+                readerFeedback(l)
                 l.pos = i
                 l.scrollOffset = 0
                 storeReaderScroll(l, l.chapters[l.part], i, 0)
@@ -357,40 +315,80 @@ fun ReaderDialogs(l: Library) {
             }
         }
         "alternatives" -> {
-            DisposableEffect(Unit) { onDispose { l.cancelAlternatives() } }
+            DisposableEffect(Unit) { onDispose { l.cancelAlternatives(); l.cancelAlternativeChapterChoice() } }
             Panel("选择其他图源", dismiss) {
                 var target by remember(b.id) { mutableStateOf<Book?>(null) }
+                val pendingBook=l.pendingAlternativeBook
                 val chosen = target
-                if (chosen != null) {
-                    Hint("将《${b.title}》的进度迁移至来自 ${chosen.source} 的《${chosen.title}》。仅迁移名称唯一匹配的章节；原收藏、书签和已下载内容均保留。")
-                    if(alternativeMatch(b,chosen)==AlternativeMatch.Unverified)
-                        Hint("作者信息缺失，无法确认是同一作品。请核对作品与封面后再换源。")
-                    Row {
+                if(pendingBook!=null){
+                    Hint("请选择来自 ${pendingBook.source} 的《${pendingBook.title}》中的对应章节。未确认同一作品时，不迁移旧进度。")
+                    Link("返回候选列表") { if(!l.busy){l.cancelAlternativeChapterChoice();target=null} }
+                    LazyColumn(Modifier.heightIn(max=390.dp)){
+                        items(l.pendingAlternativeChapters){chapter->
+                            Row(Modifier.fillMaxWidth().clip(rounded).clickable(enabled=!l.busy){
+                                readerFeedback(l)
+                                l.migrateTo(pendingBook,chapter,matchConfirmed=alternativeMatch(b,pendingBook)==AlternativeMatch.Confirmed)
+                            }.padding(13.dp),verticalAlignment=Alignment.CenterVertically){
+                                Text(chapter.name,Modifier.weight(1f),maxLines=2,overflow=TextOverflow.Ellipsis)
+                                Icon(Icons.Rounded.ChevronRight,null,tint=mute)
+                            }
+                        }
+                    }
+                    if(l.busy)LinearProgressIndicator(Modifier.fillMaxWidth())
+                }else if (chosen != null) {
+                    val match=alternativeMatch(b,chosen)
+                    Hint("切换至 ${chosen.source} 的《${chosen.title}》。")
+                    when(match){
+                        AlternativeMatch.Confirmed -> Hint("作品名及作者一致；章节唯一匹配时保留阅读进度。")
+                        AlternativeMatch.Unverified -> Hint("可能是同一作品，名称或作者信息存在差异，请核对封面并选择对应章节。")
+                        AlternativeMatch.Different -> Hint("其他搜索结果，不能确认是同一作品。将独立打开，不迁移原阅读进度。")
+                    }
+                    Row(verticalAlignment=Alignment.CenterVertically){
                         Link("返回候选列表") { if (!l.busy) target = null }
-                        Button(onClick = { l.migrateTo(chosen) }, enabled = !l.busy) {
-                            Text(if (l.busy) "迁移中…" else "确认换源")
+                        Spacer(Modifier.weight(1f))
+                        Button(onClick = { readerFeedback(l); l.migrateTo(chosen) }, enabled = !l.busy) {
+                            Text(if (l.busy) "检查中…" else "确认换源")
                         }
                     }
                 } else {
-                    Hint("优先关联标题、作者一致的作品。缺少作者的同名结果需要手动核对；不同作者不会列入。")
+                    Hint("优先展示同一作品，其他结果可手动核对。仅确认作品及章节匹配时迁移进度。")
+                    var lookup by remember(b.id){mutableStateOf("")}
+                    Row(verticalAlignment=Alignment.CenterVertically){
+                        OutlinedTextField(lookup,{lookup=it.take(120)},modifier=Modifier.weight(1f),singleLine=true,label={Text("尝试其他作品名")})
+                        Link("查找"){if(!l.findingAlternatives){readerFeedback(l);l.findAlternatives(b,queryOverride=lookup.trim())}}
+                    }
+
+                    if(l.alternativeTotal>0)Small("已检查 ${l.alternativeDone}/${l.alternativeTotal} 个图源")
                     if (l.findingAlternatives) LinearProgressIndicator(Modifier.fillMaxWidth())
                     else {
-                        if (l.alternatives.isEmpty()) Hint("本批未找到匹配作品。")
+                        if (l.alternatives.isEmpty()) Hint("未找到其他候选作品。")
                         if(l.alternativeHasMore) Link("继续查找其他图源") { l.findAlternatives(b,more=true) }
-                        else if(l.alternatives.isEmpty()) Link("重新查找") { l.findAlternatives(b) }
+                        else Link("重新查找") { l.findAlternatives(b) }
                     }
+                    if(l.alternativeReports.isNotEmpty())Small(l.alternativeReports.takeLast(3).joinToString(" · "))
                     LazyColumn(Modifier.heightIn(max = 390.dp)) {
-                        items(l.alternatives) { alternative ->
-                            Row(
-                                Modifier.fillMaxWidth().clip(rounded).clickable { target = alternative }.padding(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Cover(l, alternative, Modifier.size(47.dp,64.dp).clip(rounded))
-                                Column(Modifier.weight(1f).padding(start = 12.dp)) {
-                                    Line(alternative.title, true)
-                                    Small(alternative.source+" · "+if(alternativeMatch(b,alternative)==AlternativeMatch.Confirmed)
-                                        "标题与作者一致" else "同名待核对")
-                                    if (alternative.author.isNotBlank()) Small(alternative.author)
+                        AlternativeMatch.values().forEach { match ->
+                            val candidates=l.alternatives.filter { alternativeMatch(b,it)==match }
+                            if(candidates.isNotEmpty()){
+                                item { Small(when(match){
+                                    AlternativeMatch.Confirmed->"确认匹配"
+                                    AlternativeMatch.Unverified->"可能同一作品"
+                                    AlternativeMatch.Different->"其他搜索结果"
+                                }) }
+                                items(candidates) { alternative ->
+                                    Row(Modifier.fillMaxWidth().clip(rounded).clickable {readerFeedback(l);target=alternative}.padding(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically) {
+                                        Cover(l, alternative, Modifier.size(47.dp,64.dp).clip(rounded))
+                                        Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                                            Line(alternative.title, true)
+                                            Small(alternative.source+" · "+when(match){
+                                                AlternativeMatch.Confirmed->"标题与作者一致"
+                                                AlternativeMatch.Unverified->"待核对"
+                                                AlternativeMatch.Different->"不自动迁移进度"
+                                            })
+                                            if (alternative.author.isNotBlank()) Small(alternative.author)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -401,7 +399,7 @@ fun ReaderDialogs(l: Library) {
         "marks" ->
             Panel("我的书签", dismiss) {
                 val marks = l.marks.filter { it.book.id == b.id }
-                if (marks.isEmpty()) Hint("打开阅读设置，点击添加书签，保存当前页。")
+                if (marks.isEmpty()) Hint("没有已保存的书签。")
                 LazyColumn {
                     items(marks) { s ->
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -431,7 +429,7 @@ fun ReaderDialogs(l: Library) {
                         l.saved.none { it.book.id == b.id && chapterKey(it.chapter) == key } &&
                             l.queue.none { it.book.id == b.id && chapterKey(it.chapter) == key }
                     }
-                val current =
+                val current = if(l.screen==Screen.Reader)l.part else
                     l.chapters.indexOfFirst { c ->
                         c.url == l.history.find { it.book.id == b.id }?.chapter?.url
                     }
@@ -466,6 +464,7 @@ fun ReaderDialogs(l: Library) {
                         Row(
                             Modifier.fillMaxWidth()
                                 .clickable(enabled = i in available) {
+                                    readerFeedback(l)
                                     chosen = if (i in chosen) chosen - i else chosen + i
                                 }
                                 .padding(vertical = 12.dp),
@@ -522,14 +521,17 @@ private fun ReaderChapterSheet(l: Library, dismiss: () -> Unit) {
             if (chapters.size > 4) Field(term, "搜索章节名称") { term = it }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Link(if (reverse) "倒序" else "正序") {
+                    readerFeedback(l)
                     reverse = !reverse
                     reposition++
                 }
                 Link(if (downloadedOnly) "全部章节" else "已下载") {
+                    readerFeedback(l)
                     downloadedOnly = !downloadedOnly
                 }
                 Spacer(Modifier.weight(1f))
                 Link("定位当前") {
+                    readerFeedback(l)
                     term = ""
                     downloadedOnly = false
                     reposition++
@@ -558,6 +560,7 @@ private fun ReaderChapterSheet(l: Library, dismiss: () -> Unit) {
                                 .background(if (selected) accent.copy(alpha = .16f)
                                     else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .35f))
                                 .clickable(enabled = accessible) {
+                                    readerFeedback(l)
                                     dismiss()
                                     if (!selected) {
                                         l.read(index)
@@ -592,7 +595,8 @@ private fun ReaderChapterSheet(l: Library, dismiss: () -> Unit) {
 
 @Composable
 fun Reader(l: Library) {
-    val profile = readerState(l).profile
+    val profile = readerState(l).profile.withGlobalReaderOptions(l.readerAutoCrop,l.readerVolumePaging,l.readerAlwaysOn)
+    LaunchedEffect(l.readerShowStatusBar) { l.host.bars() }
     val foreground = rememberReaderForeground(l)
     val awake = readerShouldStayAwake(profile.stayAwake, foreground, l.pages.isNotEmpty(), l.sheet.isNotBlank())
     SideEffect {
@@ -607,15 +611,17 @@ fun Reader(l: Library) {
     Box(Modifier.fillMaxSize().background(background), contentAlignment = Alignment.Center) {
         if (l.busy && l.pages.isEmpty()) CircularProgressIndicator(color = if (profile.background == 1) Color.Black else Color.White)
         else if (l.error.isNotEmpty() && l.pages.isEmpty()) {
+            val ink=if(profile.background==1)Color.Black else Color.White
+            val colors=ButtonDefaults.textButtonColors(contentColor=ink)
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(l.error, color = if (profile.background == 1) Color.Black else Color.White)
-                Link("重试") { l.read(l.part, l.pos, l.scrollOffset, refresh = true) }
-                if (l.current.sid.isNotBlank() && !l.offlineOnly) Link("换源") {
+                Text(l.error, color = ink)
+                TextButton(onClick={readerFeedback(l);l.read(l.part,l.pos,l.scrollOffset,refresh=true)},colors=colors){Text("重试")}
+                if (l.current.sid.isNotBlank() && !l.offlineOnly) TextButton(onClick={readerFeedback(l);
                     l.sheet = "alternatives"
                     l.findAlternatives(l.current)
-                }
-                Link("章节列表") { l.sheet = "chapters" }
-                Link("返回") { l.back() }
+                },colors=colors){Text("换源")}
+                TextButton(onClick={readerFeedback(l);l.sheet="chapters"},colors=colors){Text("章节列表")}
+                TextButton(onClick={readerFeedback(l);l.back()},colors=colors){Text("返回")}
             }
         } else if (l.pages.isNotEmpty()) {
             val landscape = LocalConfiguration.current.screenWidthDp > LocalConfiguration.current.screenHeightDp
@@ -638,7 +644,7 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
     val bookId = l.current.id
     val readRequest = l.requestId
     val refreshedPages = remember(readRequest) { mutableSetOf<String>() }
-    val profile = readerState(l).profile
+    val profile = readerState(l).profile.withGlobalReaderOptions(l.readerAutoCrop,l.readerVolumePaging,l.readerAlwaysOn)
     val single = profile.mode != 0
     val rtl = readerRtl(profile.mode)
     val double = readerUsesDouble(profile.mode, landscape)
@@ -671,7 +677,13 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
         label = "阅读背景颜色"
     )
     val fadeText = if (backColor.luminance() > .5f) Color.Black else Color.White
-    val statusLight = readerStatusUsesDarkIcons((palettes[l.pos] ?: backColor).luminance())
+    val statusLuminance=palettes[l.pos]?.luminance() ?: when(profile.background){1->1f;else->0f}
+    var statusLight by remember(readRequest){mutableStateOf(readerStatusUsesDarkIcons(statusLuminance))}
+    LaunchedEffect(statusLuminance){
+        // Hysteresis and a short settle avoid frame-by-frame icon flicker on a scroll.
+        delay(110L)
+        statusLight=readerStatusHysteresis(statusLuminance,statusLight)
+    }
     SideEffect { l.host.setReaderBarsLight(statusLight) }
     val canPrefetch = rememberReaderPrefetchAllowed(l, profile.wifiPreload, foreground)
     var moving by remember { mutableStateOf<Job?>(null) }
@@ -969,7 +981,6 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
         },
         overlay = {
             CompositionLocalProvider(LocalContentColor provides Color.White) {
-                ReaderStatusVeil(statusLight)
                 Box(
                     Modifier.fillMaxSize()
                         .windowInsetsPadding(
@@ -988,7 +999,7 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
                                 Modifier.fillMaxWidth().padding(5.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Tool(Icons.Rounded.ArrowBack, "返回") { l.back() }
+                                Tool(Icons.Rounded.ArrowBack, "返回") { readerFeedback(l); captureVisiblePosition(); l.back() }
                                 Column(Modifier.weight(1f).padding(start = 2.dp, end = 4.dp)) {
                                     Text(l.current.title, fontSize = 16.sp,
                                         fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
@@ -1001,9 +1012,13 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
                                         color = Color.White.copy(.84f),
                                     )
                                 }
+                                ReaderTopAction(Icons.Rounded.Download, "下载",
+                                    enabled=l.current.sid.isNotBlank()&&!l.offlineOnly&&!l.busy){
+                                        readerFeedback(l);captureVisiblePosition();l.sheet="download"
+                                }
                                 ReaderTopAction(Icons.Rounded.SwapHoriz, "换源",
-                                    enabled = l.current.sid.isNotBlank() && !l.offlineOnly && !l.busy) { switchSource() }
-                                ReaderTopAction(Icons.Rounded.Refresh, "刷新",enabled=!l.busy) { refreshCurrent() }
+                                    enabled = l.current.sid.isNotBlank() && !l.offlineOnly && !l.busy) { readerFeedback(l);switchSource() }
+                                ReaderTopAction(Icons.Rounded.Refresh, "刷新",enabled=!l.busy) { readerFeedback(l);refreshCurrent() }
                             }
                         }
                     }
@@ -1015,7 +1030,7 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
                     ) {
                         Glass(Modifier.widthIn(max = 580.dp).fillMaxWidth(), true, 28.dp) {
                             Column(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp)) {
-                                ReaderBrightnessControl(l, profile)
+                                ReaderBrightnessControl(l, profile) { captureVisiblePosition();changeReaderProfile(l){it.cycleReaderOrientation()} }
                                 Row(
                                     Modifier.fillMaxWidth().padding(horizontal = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -1025,7 +1040,7 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
                                         "上一话",
                                         color = Color.White.copy(if (l.part == 0) .42f else 1f),
                                     ) {
-                                        if (l.part > 0) l.read(l.part - 1)
+                                        if (l.part > 0) {readerFeedback(l);l.read(l.part - 1)}
                                     }
                                     Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                                         ReaderProgressRail(
@@ -1036,6 +1051,7 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
                                             accent=l.host.appearance.readerAccent(l.current.id),
                                             preview = { seekGeneration++; moving?.cancel(); sliding = it },
                                             commit = { target ->
+                                                readerFeedback(l)
                                                 val page = target.roundToInt().coerceIn(images.indices)
                                                 sliding = page.toFloat()
                                                 val generation = seekGeneration
@@ -1045,7 +1061,7 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
                                         )
                                         Row(
                                             Modifier.clip(RoundedCornerShape(14.dp))
-                                                .clickable { l.sheet = "seek" }
+                                                .clickable { readerFeedback(l);l.sheet = "seek" }
                                                 .padding(horizontal = 5.dp, vertical = 10.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                         ) {
@@ -1063,7 +1079,7 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
                                                 if (l.part == l.chapters.lastIndex) .42f else 1f
                                             ),
                                     ) {
-                                        if (l.part < l.chapters.lastIndex) l.read(l.part + 1)
+                                        if (l.part < l.chapters.lastIndex) {readerFeedback(l);l.read(l.part + 1)}
                                     }
                                 }
                                 Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp)
@@ -1072,14 +1088,12 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
                                     Modifier.fillMaxWidth().padding(4.dp),
                                     horizontalArrangement = Arrangement.SpaceEvenly,
                                 ) {
-                                    val options =
-                                        listOf(
-                                            Icons.Rounded.List to "章节",
-                                            (when(profile.orientation){1->Icons.Rounded.StayCurrentPortrait;2->Icons.Rounded.StayCurrentLandscape;else->Icons.Rounded.ScreenRotation}) to "屏幕方向",
-                                            (if(single)Icons.Rounded.SwapHoriz else Icons.Rounded.SwapVert) to "阅读方式",
-                                            (when(profile.background){0->Icons.Rounded.DarkMode;1->Icons.Rounded.LightMode;else->Icons.Rounded.Contrast}) to "阅读背景",
-                                            Icons.Rounded.Tune to "设置",
-                                        )
+                                    val options=listOf(
+                                        Icons.Rounded.List to "章节",
+                                        Icons.Rounded.Contrast to "背景",
+                                        (if(single)Icons.Rounded.SwapHoriz else Icons.Rounded.SwapVert) to "方式",
+                                        Icons.Rounded.Settings to "设置",
+                                    )
                                     options.forEachIndexed { i, (icon, label) ->
                                         Column(
                                             Modifier.weight(1f).heightIn(min = 48.dp)
@@ -1097,23 +1111,21 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
                                                         readerFeedback(l)
                                                         when (i) {
                                                             0 -> { captureVisiblePosition(); l.sheet = "chapters" }
-                                                            1 -> { captureVisiblePosition(); changeReaderProfile(l){it.cycleReaderOrientation()} }
+                                                            1 -> changeReaderProfile(l){it.cycleReaderBackground()}
                                                             2 -> {
                                                                 val (page,offset)=captureVisiblePosition()
                                                                 if(!single)readerState(l).stripAnchor=ReaderStripAnchor(readRequest,page,offset)
                                                                 changeReaderProfile(l){it.toggledReadingMode()}
                                                             }
-                                                            3 -> { changeReaderProfile(l){it.cycleReaderBackground()} }
-                                                            4 -> l.sheet = "reader"
+                                                            3 -> { captureVisiblePosition();l.sheet="reading-settings" }
                                                         }
                                                     }
                                                 )
                                                 .semantics {
-                                                    contentDescription=label
+                                                    contentDescription=when(i){1->"阅读背景";2->"阅读方式";3->"阅读设置";else->label}
                                                     stateDescription=when(i){
-                                                        1->listOf("跟随系统","固定竖屏","固定横屏")[profile.orientation]
+                                                        1->when(profile.background){0->"纯黑";1->"纯白";else->"自动"}
                                                         2->if(single)"左右翻页" else "上下滚动"
-                                                        3->when(profile.background){0->"纯黑";1->"纯白";else->"自动"}
                                                         else->label
                                                     }
                                                 }
@@ -1122,7 +1134,8 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
                                             verticalArrangement = Arrangement.Center,
                                         ) {
                                             val tint = if (i == 0) l.host.appearance.readerAccent(l.current.id) else Color.White
-                                            Icon(icon, null, Modifier.size(22.dp), tint = tint)
+                                            if(i==1)ReaderBackgroundSymbol(profile.background,tint)
+                                            else Icon(icon, null, Modifier.size(22.dp), tint = tint)
                                             Text(label, color = tint, fontSize = 11.sp, lineHeight = 15.sp, maxLines=1, overflow=TextOverflow.Ellipsis)
                                         }
                                     }
@@ -1153,55 +1166,131 @@ private fun readerFeedback(l:Library){
 }
 
 internal fun readerStatusUsesDarkIcons(luminance:Float):Boolean =
-    luminance.isFinite() && luminance >= .40f
+    luminance.isFinite() && luminance >= .18f
 
-/** A translucent contrast wash only beneath system icons, fading directly into the art. */
+internal fun readerStatusHysteresis(luminance:Float,previous:Boolean):Boolean = when {
+    !luminance.isFinite()->previous
+    luminance>=.21f->true
+    luminance<=.15f->false
+    else->previous
+}
+
 @Composable
-private fun ReaderStatusVeil(light:Boolean) {
-    val tone=if(light) Color.White else Color.Black
-    Column(Modifier.fillMaxWidth()) {
-        Spacer(Modifier.fillMaxWidth().windowInsetsTopHeight(WindowInsets.statusBars)
-            .background(tone.copy(alpha=.67f)))
-        Spacer(Modifier.fillMaxWidth().height(9.dp)
-            .background(Brush.verticalGradient(listOf(tone.copy(alpha=.67f),Color.Transparent))))
+private fun ReaderBackgroundSymbol(background:Int,tint:Color){
+    Canvas(Modifier.size(22.dp)){
+        val r=size.minDimension*.42f
+        val origin=Offset(center.x-r,center.y-r)
+        if(background==1)drawCircle(tint,r)
+        else if(background!=0)drawArc(tint,90f,180f,true,topLeft=origin,size=Size(r*2,r*2))
+        drawCircle(tint,r,style=Stroke(1.65.dp.toPx()))
     }
 }
 
-/** Continuous manual brightness adjustment; the automatic state follows the real OS, not a sensor. */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ReaderBrightnessControl(l:Library,profile:ReaderProfile){
+private fun ReaderOrientationSymbol(orientation:Int,tint:Color){
+    Canvas(Modifier.size(24.dp)){
+        val u=size.minDimension/24f
+        val w=(if(orientation==2)16f else 9f)*u
+        val h=(if(orientation==2)9f else 16f)*u
+        val pen=1.65f*u
+        drawRoundRect(tint,Offset(center.x-w/2,center.y-h/2),Size(w,h),CornerRadius(2.2f*u),style=Stroke(pen))
+        if(orientation==2)drawLine(tint,Offset(center.x-w/2+2*u,center.y-u),Offset(center.x-w/2+2*u,center.y+u),strokeWidth=pen,cap=StrokeCap.Round)
+        else drawLine(tint,Offset(center.x-u,center.y+h/2-2*u),Offset(center.x+u,center.y+h/2-2*u),strokeWidth=pen,cap=StrokeCap.Round)
+        if(orientation==0){
+            drawArc(tint,207f,73f,false,topLeft=Offset(u,u),size=Size(22*u,22*u),style=Stroke(pen,cap=StrokeCap.Round))
+            drawLine(tint,Offset(15*u,1.5f*u),Offset(12.5f*u,1.5f*u),pen,StrokeCap.Round)
+            drawLine(tint,Offset(15*u,1.5f*u),Offset(15*u,4*u),pen,StrokeCap.Round)
+        }
+    }
+}
+
+/** Manual brightness uses one continuous rail. Auto mode never writes a manual level. */
+@Composable
+private fun ReaderBrightnessControl(l:Library,profile:ReaderProfile,onOrientation:()->Unit){
     val auto=profile.light!=2
-    val awake=profile.stayAwake==1
     var value by remember(profile.manual){mutableFloatStateOf(profile.manual)}
     val enabledTint=l.host.appearance.readerAccent(l.current.id)
-    val disabledTint=Color.White.copy(alpha=.42f)
     Row(Modifier.fillMaxWidth().padding(horizontal=4.dp),verticalAlignment=Alignment.CenterVertically){
-        Tool(if(awake)Icons.Rounded.Visibility else Icons.Rounded.VisibilityOff,
-            if(awake)"屏幕常亮已开启，点击关闭" else "屏幕跟随系统，点击开启常亮",
-            color=if(awake)enabledTint else disabledTint){
-            readerFeedback(l)
-            changeReaderProfile(l){it.copy(stayAwake=if(awake)0 else 1)}
+        Box(Modifier.size(44.dp).clip(RoundedCornerShape(16.dp)).clickable(role=Role.Button){readerFeedback(l);onOrientation()}
+            .semantics{contentDescription="屏幕方向";stateDescription=listOf("跟随系统","固定竖屏","固定横屏")[profile.orientation]},contentAlignment=Alignment.Center){
+            ReaderOrientationSymbol(profile.orientation,Color.White.copy(.92f))
         }
-        Slider(
-            value=value,
-            onValueChange={if(!auto){value=it;l.manual=it}},
-            modifier=Modifier.weight(1f).height(40.dp).semantics{
-                contentDescription="阅读亮度"
-                stateDescription=if(auto)"跟随系统" else "${(value*100).roundToInt()}%"
-            },
-            enabled=!auto,valueRange=.025f..1f,
-            onValueChangeFinished={if(l.light==2)changeReaderProfile(l){it.copy(manual=value)}},
-            colors=SliderDefaults.colors(thumbColor=enabledTint,activeTrackColor=enabledTint,
-                inactiveTrackColor=Color.White.copy(alpha=.22f),disabledThumbColor=disabledTint,
-                disabledActiveTrackColor=disabledTint,disabledInactiveTrackColor=Color.White.copy(alpha=.13f))
-        )
+        ReaderBrightnessRail(value,!auto,enabledTint,Modifier.weight(1f),
+            preview={value=it;l.manual=it},
+            commit={readerFeedback(l);value=it;changeReaderProfile(l){old->old.copy(manual=it)}},
+            cancel={value=it;l.manual=it})
         Tool(if(auto)Icons.Rounded.BrightnessAuto else Icons.Rounded.BrightnessHigh,
             if(auto)"亮度跟随系统，点击手动调节" else "手动亮度，点击跟随系统",
             color=if(auto)enabledTint else Color.White){
             readerFeedback(l)
             changeReaderProfile(l){it.copy(light=if(auto)2 else 1,manual=value)}
         }
+    }
+}
+
+internal fun readerBrightnessValue(x:Float,width:Float,inset:Float):Float {
+    if(!x.isFinite()||!width.isFinite()||width<=0f)return .65f
+    val side=inset.takeIf{it.isFinite()}?.coerceIn(0f,width/2f)?:0f
+    val usable=width-2*side
+    return if(usable<=0f).65f else (.025f+.975f*((x-side)/usable).coerceIn(0f,1f))
+}
+
+@Composable
+private fun ReaderBrightnessRail(value:Float,enabled:Boolean,tint:Color,modifier:Modifier,
+    preview:(Float)->Unit,commit:(Float)->Unit,cancel:(Float)->Unit){
+    val current=value.takeIf{it.isFinite()}?.coerceIn(.025f,1f)?:.65f
+    val currentValue by rememberUpdatedState(current)
+    val onPreview by rememberUpdatedState(preview)
+    val onCommit by rememberUpdatedState(commit)
+    val onCancel by rememberUpdatedState(cancel)
+    val side=with(androidx.compose.ui.platform.LocalDensity.current){8.dp.toPx()}
+    var dragging by remember{mutableStateOf(false)}
+    fun setLevel(next:Float):Boolean {
+        if(!enabled||!next.isFinite())return false
+        onPreview(next.coerceIn(.025f,1f));onCommit(next.coerceIn(.025f,1f));return true
+    }
+    Box(modifier.height(44.dp).semantics{
+        contentDescription="阅读亮度"
+        stateDescription=if(enabled)"${(current*100).roundToInt()}%" else "跟随系统"
+        progressBarRangeInfo=ProgressBarRangeInfo(current,.025f..1f,0)
+        if(enabled)setProgress{setLevel(it)}else disabled()
+    }.onKeyEvent{e->
+        if(!enabled||e.type!=KeyEventType.KeyDown)false else when(e.key){
+            Key.DirectionLeft,Key.DirectionDown->setLevel(currentValue-.05f)
+            Key.DirectionRight,Key.DirectionUp->setLevel(currentValue+.05f)
+            else->false
+        }
+    }.focusable(enabled).then(if(!enabled)Modifier else Modifier.pointerInput(side){
+        awaitEachGesture {
+            val down=awaitFirstDown(requireUnconsumed=false)
+            val start=currentValue
+            var completed=false
+            dragging=true
+            try {
+                down.consume();onPreview(readerBrightnessValue(down.position.x,size.width.toFloat(),side))
+                while(true){
+                    val event=awaitPointerEvent()
+                    val change=event.changes.firstOrNull{it.id==down.id}?:break
+                    if(change.isConsumed||event.changes.count{it.pressed}>1)break
+                    val level=readerBrightnessValue(change.position.x,size.width.toFloat(),side)
+                    onPreview(level);change.consume()
+                    if(!change.pressed){completed=true;onCommit(level);break}
+                }
+            }finally{dragging=false;if(!completed)onCancel(start)}
+        }
+    }),contentAlignment=Alignment.Center){
+        Canvas(Modifier.fillMaxSize()){
+            val left=side.coerceAtMost(size.width/2)
+            val right=(size.width-left).coerceAtLeast(left)
+            val x=left+(right-left)*((current-.025f)/.975f)
+            drawLine(Color.White.copy(if(enabled).23f else .16f),Offset(left,center.y),Offset(right,center.y),strokeWidth=5.dp.toPx(),cap=StrokeCap.Round)
+            if(enabled){
+                if(x>left)drawLine(tint,Offset(left,center.y),Offset(x,center.y),strokeWidth=5.dp.toPx(),cap=StrokeCap.Round)
+                if(dragging)drawCircle(tint.copy(.15f),10.dp.toPx(),Offset(x,center.y))
+                drawCircle(tint,5.5.dp.toPx(),Offset(x,center.y))
+            }
+        }
+        if(enabled&&dragging)Text("${(current*100).roundToInt()}%",Modifier.align(Alignment.TopCenter),color=Color.White.copy(.85f),fontSize=10.sp,lineHeight=11.sp)
     }
 }
 

@@ -64,12 +64,25 @@ private val providerFieldAliases=mapOf(
     "ruleContentUrl" to listOf("ruleChapterLink","ruleChapterContentUrl","chapterLink"),
     "ruleBookContent" to listOf("rulePageList","ruleImageList","bookContent"),
 )
+/** Old optional paging aliases are accepted only when declarative. An unsupported
+ * legacy script remains ignored, so previously readable sources are not disabled. */
+private fun legacyPagingRule(key:String,rules:Map<String,String>):String? {
+    val alias=when(key) {
+        "ruleChapterNextUrl"->"ruleChapterUrlNext"
+        "ruleContentNextUrl"->"ruleContentUrlNext"
+        else->return null
+    }
+    return rules[alias]?.takeIf { it.isNotBlank() && !Provider.unsafe.containsMatchIn(it) }?.takeIf {
+        runCatching { val expr=parseRule(it).expression;require(expr.isNotBlank());validateSelection(expr) }.isSuccess
+    }
+}
 private val explicitCurrentPageMarkers=setOf("-","\"\"","''")
 private val missingRuleMarkers=setOf("","\"\"","''","#","-")
 
 data class Provider(val rules: Map<String, String>, val active: Boolean = false, val stableId: String? = null) {
     operator fun get(k: String):String = rules[k]?.takeIf { it.isNotBlank() }
-        ?: providerFieldAliases[k].orEmpty().firstNotNullOfOrNull { rules[it]?.takeIf(String::isNotBlank) }.orEmpty()
+        ?: providerFieldAliases[k].orEmpty().firstNotNullOfOrNull { rules[it]?.takeIf(String::isNotBlank) }
+        ?: legacyPagingRule(k,rules).orEmpty()
 
     val name get() = this["bookSourceName"]
     val host get() = this["bookSourceUrl"]
@@ -335,8 +348,14 @@ private fun publicHost(host: String): Boolean {
     return h.contains('.')
 }
 
+/** Do not turn an unfilled site-template placeholder into a navigable comic. */
+private fun unresolvedRuleTemplate(text:String):Boolean =
+    text.contains("{{") && text.contains("}}") ||
+        text.contains("%7B%7B",true) && text.contains("%7D%7D",true)
+
 fun absolute(base: String, path: String): String {
-    if (path.isBlank() || path.startsWith("#") || path.any { it.code < 32 }) return ""
+    if (path.isBlank() || path.startsWith("#") || path.any { it.code < 32 } ||
+        path.contains("{{") || path.contains("}}") || unresolvedRuleTemplate(path)) return ""
     val u = path.toHttpUrlOrNull() ?: base.toHttpUrlOrNull()?.resolve(path) ?: return ""
     return if (u.username.isEmpty() && u.password.isEmpty() && publicHost(u.host)) u.toString() else ""
 }
@@ -998,8 +1017,19 @@ private fun parseJsonFilter(raw:String):SafeJsonFilter {
 
 private val literalAttributeMatch=Regex("""\[\s*[A-Za-z0-9_:-]{1,64}\s*~=\s*(?:[A-Za-z0-9_-]{1,64}|'[A-Za-z0-9_-]{1,64}'|"[A-Za-z0-9_-]{1,64}")\s*\]""")
 
-private fun validateSelection(raw: String) {
+internal fun validateSelection(raw: String) {
     if (raw.isBlank() || raw.trim() in listOf("\"\"", "''")) return
+    // Structured declarations may appear in explicit top-level alternatives.
+    // Split only at the same outer expression boundaries as ordinary Rules.values.
+    val structuredParts=splitOuter(raw.removePrefix("-"),listOf("||","|","&&","&"))
+    if(structuredParts.any { structuredRulePrefix(it.trim()) }) {
+        if(structuredParts.size>1) {
+            structuredParts.forEach { validateSelection(it.trim()) }
+        } else {
+            parseStructuredSelection(structuredParts.single().trim())
+        }
+        return
+    }
     if(raw.startsWith(NATIVE_VALUE_PREFIX,true)) {
         val rule=parseNativeValueRule(raw)
         if(rule.select!="@raw")validateSelection(rule.select)
@@ -1111,6 +1141,9 @@ object Rules {
         })
         else -> emptyList()
     }
+
+    internal fun validateDataPath(path:String) { require(path.startsWith('$')); jsonTokens(path) }
+    internal fun dataPath(root:JsonElement,path:String):List<JsonElement> = json(root,path)
 
     private fun json(root: JsonElement, path: String): List<JsonElement> {
         var nodes = listOf(root)
@@ -1253,9 +1286,11 @@ object Rules {
             for(piece in pieces) {
                 try {
                     validateSelection(piece.trim())
-                    val rep=if(list)Replacement(piece.trim())else replacement(piece.trim())
+                    val rep=if(list || structuredRulePrefix(piece.trim()))Replacement(piece.trim())else replacement(piece.trim())
                     val path=withVariables(rep.selector,variables)
-                    val values=step(node,path,list,pageUrl)
+                    val values=if(structuredRulePrefix(path))
+                        applyStructuredSelection(node,parseStructuredSelection(path),list,variables,pageUrl)
+                    else step(node,path,list,pageUrl)
                     if(list)result.addAll(values.take(MAX_NODES-result.size))
                     else for(item in values) {
                         var v=(if(item is JsonPrimitive)item.asString else item.toString()).trim()
@@ -1615,7 +1650,7 @@ object Network {
                 .let { m -> if("comic_id" in m)m else m+("comic_id" to Rules.value(n,"$.comic_id")) }
             val title=Rules.value(n,s["ruleSearchName"],vars)
             val link=absolute(base,Rules.value(n,s["ruleSearchNoteUrl"],vars,base))
-            if(title.isEmpty()||link.isEmpty())null else Book(
+            if(title.isBlank()||unresolvedRuleTemplate(title)||link.isEmpty())null else Book(
                 (if(MistPluginManifest.ofProvider(s)!=null)s.id else s.name)+"|"+link,title,s.name,
                 picture(s,base,Rules.value(n,s["ruleSearchCoverUrl"],vars),s["ruleSearchCoverUrl"]),
                 sid=s.id,url=link,author=Rules.value(n,s["ruleSearchAuthor"],vars),
@@ -1642,7 +1677,7 @@ object Network {
                 .let { m->if("comic_id" in m)m else m+("comic_id" to Rules.value(n,"$.comic_id")) }
             val title=Rules.value(n,feed.titleRule,vars).take(200)
             val link=absolute(base,Rules.value(n,feed.detail,vars,base))
-            if(title.isBlank() || link.isBlank() || !seen.add(link)) null else Book(
+            if(title.isBlank() || unresolvedRuleTemplate(title) || link.isBlank() || !seen.add(link)) null else Book(
                 (if(MistPluginManifest.ofProvider(s)!=null)s.id else s.name)+"|"+link,title,s.name,
                 picture(s,base,Rules.value(n,feed.cover,vars),feed.cover),
                 sid=s.id,url=link,author=Rules.value(n,feed.author,vars).take(200),
@@ -1684,6 +1719,9 @@ object Network {
         val inherited=b.variables.orEmpty()+c.variables.orEmpty()
         return boundedRulePages(node to base,s["ruleContentNextUrl"],24,inherited,
             { next,ref -> fetch(next,ref,s,s["ruleContentNextUrl"],paging=true) }) { pageNode,pageAddress ->
+            // A publicly returned restriction notice is not a readable picture.
+            // Respect it before attempting page selectors or continuing pagination.
+            detectSourcePageRestriction(pageNode)?.let { throw SourceAccessException(it) }
             val vars=Rules.variables(pageNode,listOf(s["ruleBookContent"]),inherited)
             val headers=sourceHeaders(s,s["ruleBookContent"],pageAddress)
             val selected=Rules.values(pageNode,s["ruleBookContent"],false,vars)
