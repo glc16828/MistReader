@@ -19,7 +19,11 @@ class Compatibility34Test {
         assertNull(encoded.searchUnsupportedReason)
         assertNotNull(encoded.readUnsupportedReason)
         assertFalse(encoded.usable)
-        val badSearch=source("ruleSearchUrl" to "/search@keyword=searchKey")
+        // V2 supports the old form notation only for explicit, public same-origin search endpoints.
+        val form=source("ruleSearchUrl" to "/search@keyword=searchKey")
+        assertTrue(form.searchUsable)
+        assertEquals("POST",searchRequest(form,"fixture",1).method)
+        val badSearch=source("ruleSearchUrl" to "/login@keyword=searchKey")
         assertFalse(badSearch.searchUsable)
         assertNull(badSearch.readUnsupportedReason)
         assertFalse(badSearch.usable)

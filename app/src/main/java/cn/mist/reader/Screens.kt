@@ -467,7 +467,7 @@ private fun HomeHeader(l:Library,name:String?,pick:()->Unit){
                 }.padding(horizontal=8.dp).semantics{contentDescription="切换推荐图源"},
                     verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(4.dp)){
                     Icon(Icons.Rounded.Layers,null,tint=accent,modifier=Modifier.size(20.dp))
-                    Text(name?:"图源",fontSize=13.sp,maxLines=1,overflow=TextOverflow.Ellipsis,modifier=Modifier.widthIn(max=89.dp))
+                    Text(name?:"选源",fontSize=13.sp,maxLines=1,overflow=TextOverflow.Ellipsis,modifier=Modifier.widthIn(max=89.dp))
                     Icon(Icons.Rounded.KeyboardArrowDown,null,tint=mute,modifier=Modifier.size(18.dp))
                 }
                 Box(Modifier.height(21.dp).width(1.dp).background(mute.copy(alpha=.18f)))
