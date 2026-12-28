@@ -231,11 +231,22 @@ class Main : ComponentActivity() {
         }
         val hide = read
         if (force || lastBarVisibility != hide) {
-            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             // Reader stays edge-to-edge but keeps the real status bar (time, signal, battery).
-            controller.show(WindowInsetsCompat.Type.statusBars())
-            if (hide) controller.hide(WindowInsetsCompat.Type.navigationBars())
-            else controller.show(WindowInsetsCompat.Type.navigationBars())
+            if (hide) {
+                controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.show(WindowInsetsCompat.Type.statusBars())
+                controller.hide(WindowInsetsCompat.Type.navigationBars())
+            } else {
+                // Leave transient immersive behavior before restoring both system bars.
+                controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
+                controller.show(WindowInsetsCompat.Type.systemBars())
+                // A reader disposal and the Home draw can occur in one frame. Reassert on
+                // the next decor frame only if the destination still isn't the reader.
+                window.decorView.postOnAnimation {
+                    if (::lib.isInitialized && lib.screen != Screen.Reader && window.decorView.isAttachedToWindow)
+                        WindowCompat.getInsetsController(window, window.decorView).show(WindowInsetsCompat.Type.systemBars())
+                }
+            }
             lastBarVisibility = hide
         }
         if (Build.VERSION.SDK_INT >= 28) {
