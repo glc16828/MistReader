@@ -141,7 +141,7 @@ fun validatedProviderRecords(root: JsonArray): List<Provider> = root.map { node 
     val stored=item.get("stableId")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString
     val p=plain.copy(stableId=stored?.takeIf { plain.validStableSourceId(it) && it!=plain.remoteIdentity })
     require(p.name.isNotBlank()) { "发现空名称图源" }
-    p.copy(active=item.get("active")?.asBoolean==true && runCatching { p.usable }.getOrDefault(false))
+    p.copy(active=item.get("active")?.asBoolean==true && runCatching { p.canEnable }.getOrDefault(false))
 }.distinctBy { it.id }
 
 inline fun <reified T> decodeValue(text: String?, fallback: T): T =

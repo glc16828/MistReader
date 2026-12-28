@@ -212,19 +212,24 @@ internal suspend fun buildHomeRecommendationPlan(
         .sortedByDescending { priority[it.id] ?: 0 }
     val explicit=mutableListOf<DiscoveryTask>()
     val fallback=mutableListOf<DiscoveryTask>()
+    val secondary=mutableListOf<DiscoveryTask>()
     for(provider in sorted) {
         currentCoroutineContext().ensureActive()
         val rules=discoveryFeeds(provider).filter{!adultLabel.containsMatchIn(normalizedMetadata(it.title))}
-        rules.filter{kindPriority(it.kind)<3}.distinctBy{it.kind}.sortedBy{kindPriority(it.kind)}
-            .forEach{explicit+=DiscoveryTask(provider,it)}
-        // One browse entry per source is plenty; users can inspect the remaining categories in 图源.
-        rules.firstOrNull{kindPriority(it.kind)==3}?.let{fallback+=DiscoveryTask(provider,it)}
+        val primary=rules.filter{kindPriority(it.kind)<3}.distinctBy{it.kind}.sortedBy{kindPriority(it.kind)}
+        primary.forEach{explicit+=DiscoveryTask(provider,it)}
+        val browse=rules.firstOrNull{kindPriority(it.kind)==3}
+        browse?.let{fallback+=DiscoveryTask(provider,it)}
+        // Rotate through independently configured feeds when the first of a kind fails.
+        rules.filter{it !in primary && it!=browse}.forEach{secondary+=DiscoveryTask(provider,it)}
     }
-    return HomeRecommendationPlan(explicit,fallback)
+    return HomeRecommendationPlan(explicit,fallback+secondary)
 }
 
-/** All writes happen on the caller's Main scope. Refresh results are staged in
- * plan order and committed once; old successful content stays visible on failure. */
+internal data class HomeFeedDiagnostic(val title:String,val result:String,val updatedAt:Long)
+
+/** All writes happen on the caller's Main scope. A cold start commits real
+ * results as soon as each feed succeeds; warm refreshes keep existing rows stable. */
 internal class DiscoveryController(
     private val scope: CoroutineScope,
     private val fetch: suspend (DiscoveryTask) -> List<Book>,
@@ -247,6 +252,18 @@ internal class DiscoveryController(
     private var generation=0
     private var job:Job?=null
     private var lastRefresh:Long?=null
+    private var retryTarget:String?=null
+    private val diagnosticsByFeed=linkedMapOf<String,Pair<String,HomeFeedDiagnostic>>()
+    var diagnostics by mutableStateOf<Map<String,List<HomeFeedDiagnostic>>>(emptyMap())
+        private set
+
+    private fun publishDiagnostics(){
+        diagnostics=diagnosticsByFeed.values.groupBy({it.first},{it.second})
+    }
+    private fun diagnostic(task:DiscoveryTask,result:String){
+        diagnosticsByFeed[task.id]=task.provider.id to HomeFeedDiagnostic(task.section().title,result,now())
+        publishDiagnostics()
+    }
     var sections by mutableStateOf<List<DiscoverySection>>(emptyList())
         private set
     var loading by mutableStateOf(false)
@@ -284,6 +301,7 @@ internal class DiscoveryController(
     fun sourcesChanged(providers:List<Provider>) {
         val enabled=providers.filter { it.active && homeSafeSource(it) }.distinctBy { it.id }
         if(enabled==sourceSnapshot && cacheLoaded)return
+        if(!homeVisible && loading){generation++;job?.cancel();retryTarget=null;loading=false}
         val previous=sourceSnapshot.associateBy { it.id }
         val current=enabled.associateBy { it.id }
         fingerprints.keys.retainAll(current.keys)
@@ -299,6 +317,8 @@ internal class DiscoveryController(
         cache.entries.removeAll{!valid(it.value,now())}
         cooldown.clear()
         lastAttempt.clear()
+        diagnosticsByFeed.entries.removeAll { (_,entry)-> previous[entry.first]?.rules!=current[entry.first]?.rules || entry.first !in current }
+        publishDiagnostics()
         persist()
         needsLoad=true
         publish()
@@ -312,11 +332,12 @@ internal class DiscoveryController(
             if(loading)needsLoad=true
             generation++
             job?.cancel()
+            retryTarget=null
             loading=false
             publish()
             persist()
-        } else if(needsLoad || sections.any{now()-it.updatedAt>=HOME_CACHE_FRESH} ||
-            (sections.isEmpty() && sourceSnapshot.isNotEmpty())) {
+        } else if(retryTarget==null && (needsLoad || sections.any{now()-it.updatedAt>=HOME_CACHE_FRESH} ||
+            (sections.isEmpty() && sourceSnapshot.isNotEmpty()))) {
             restart(force=false,debounce=true)
         }
     }
@@ -330,18 +351,25 @@ internal class DiscoveryController(
         restart(force=true,debounce=false)
     }
 
+    /** Explicit source-management action can run while the Home tab is hidden. */
+    fun retry(providerId:String){
+        if(sourceSnapshot.none{it.id==providerId}) return
+        restart(force=true,debounce=false,providerId=providerId)
+    }
+
     fun loadMore() = Unit
 
-    private fun restart(force:Boolean,debounce:Boolean) {
+    private fun restart(force:Boolean,debounce:Boolean,providerId:String?=null) {
         val gen=++generation
         job?.cancel()
+        retryTarget=providerId
         if(sourceSnapshot.isEmpty()){
             cache.clear();loading=false;capableSources=0;publish();persist();return
         }
         loading=true
-        needsLoad=false
+        needsLoad=providerId!=null
         publish()
-        val input=sourceSnapshot
+        val input=sourceSnapshot.filter{providerId==null || it.id==providerId}
         val priority=input.associate { p ->
             p.id to (if(cache.values.any { it.section.providerId==p.id }) 100 else 0) + healthPriority(p.id)
         }
@@ -351,38 +379,54 @@ internal class DiscoveryController(
                 val plan=withContext(Dispatchers.Default){buildHomeRecommendationPlan(input,priority)}
                 ensureActive()
                 if(gen!=generation)return@launch
-                capableSources=(plan.explicit+plan.fallback).map{it.provider.id}.distinct().size
-                val updates=load(plan,force)
-                ensureActive()
-                if(gen!=generation)return@launch
-                // Preserve surviving row order, append newly successful feeds in plan order.
-                cache.putAll(updates)
-                // Evict oldest cached rows when bounded storage is full. The remaining
-                // rows retain their original ordering, not transient completion order.
-                val keep=cache.values.sortedByDescending{it.section.updatedAt}.take(HOME_CACHE_ENTRIES).map{it.section.id}.toSet()
-                cache.keys.retainAll(keep)
+                if(providerId==null) capableSources=(plan.explicit+plan.fallback).map{it.provider.id}.distinct().size
+                val plannedIds=(plan.explicit+plan.fallback).map{it.provider.id}.toSet()
+                input.filter { it.id !in plannedIds }.forEach { p->
+                    diagnosticsByFeed["none:${p.id}"]=p.id to HomeFeedDiagnostic("推荐栏目","该图源未提供可用独立推荐或浏览规则",now())
+                }
+                publishDiagnostics()
+                load(plan,force,gen,providerId!=null)
             } catch(e:CancellationException){throw e}
             catch(_:Exception){ /* retain last successful data */ }
             finally {
-                if(gen==generation){loading=false;publish();persist()}
+                if(gen==generation){
+                    retryTarget=null
+                    loading=false;publish();persist()
+                    if(providerId!=null && homeVisible && needsLoad) restart(force=false,debounce=true)
+                }
             }
         }
     }
 
-    private suspend fun load(plan:HomeRecommendationPlan,force:Boolean):Map<String,RecommendationCacheEntry> {
-        val updates=linkedMapOf<String,RecommendationCacheEntry>()
+    private suspend fun load(plan:HomeRecommendationPlan,force:Boolean,gen:Int,targeted:Boolean) {
         var budget=HOME_REQUEST_LIMIT
         val all=plan.explicit+plan.fallback
         val ids=all.map{it.id}.toSet()
-        cooldown.keys.retainAll(ids);lastAttempt.keys.retainAll(ids)
+        if(!targeted){ cooldown.keys.retainAll(ids);lastAttempt.keys.retainAll(ids) }
+        val cold=cache.isEmpty()
+        val originalOrder=cache.keys.toList()
+        val attemptOrder=mutableListOf<String>()
+        fun store(task:DiscoveryTask,books:List<Book>) {
+            if(gen!=generation)return
+            val fingerprint=fingerprints[task.provider.id] ?: return
+            cache[task.id]=RecommendationCacheEntry(fingerprint,task.section().copy(books=books,updatedAt=now()))
+            cooldown.remove(task.id)
+            // Keep old rows and request-plan ordering, never order by response timing.
+            val ordered=(originalOrder+attemptOrder).distinct().mapNotNull{cache[it]}
+            cache.clear()
+            ordered.forEach{cache[it.section.id]=it}
+            val keep=cache.values.sortedByDescending{it.section.updatedAt}.take(HOME_CACHE_ENTRIES).map{it.section.id}.toSet()
+            cache.keys.retainAll(keep)
+            // Persist each success before a navigation cancellation can discard it.
+            if(cold)publish()
+            persist()
+        }
         fun fresh(task:DiscoveryTask):Boolean {
             val cached=cache[task.id] ?: return false
             return valid(cached,now()) && now()-cached.section.updatedAt<HOME_CACHE_FRESH
         }
         fun eligible(task:DiscoveryTask):Boolean =
-            (cooldown[task.id]?.let{now()<it}!=true) && (force || !fresh(task))
-        // Each phase is ordered by least recently attempted. Health/cache priority of
-        // the initial plan breaks ties; unhealthy capability cooldown never hides other endpoints.
+            force || ((cooldown[task.id]?.let{now()<it}!=true) && !fresh(task))
         suspend fun phase(tasks:List<DiscoveryTask>,limit:Int) {
             val pending=tasks.filter(::eligible).sortedBy{lastAttempt[it.id] ?: -1L}.toMutableList()
             var remaining=minOf(budget,limit)
@@ -391,41 +435,39 @@ internal class DiscoveryController(
                 val batch=pending.distinctBy{it.provider.id}.take(minOf(DISCOVERY_WORKERS,remaining))
                 pending.removeAll(batch.toSet())
                 remaining-=batch.size;budget-=batch.size
-                for(task in batch)lastAttempt[task.id]=++attemptSequence
-                val responses=coroutineScope{
+                for(task in batch){lastAttempt[task.id]=++attemptSequence;attemptOrder+=task.id}
+                coroutineScope{
                     batch.map{task->async{
                         try {
                             val response=withTimeoutOrNull(HOME_REQUEST_TIMEOUT){fetch(task)}
                                 ?: throw java.io.IOException("Read timed out")
+                            ensureActive()
+                            if(gen!=generation)return@async
                             val books=response.filter{it.sid==task.provider.id&&homeSafeBook(it)}
                                 .distinctBy{it.sid to it.url}.take(HOME_BOOK_LIMIT)
-                            task to Result.success(books)
-                        } catch(e:CancellationException){throw e}
-                        catch(e:Exception){task to Result.failure<List<Book>>(e)}
+                            if(books.isNotEmpty()){
+                                store(task,books)
+                                diagnostic(task,"成功 · ${books.size} 部漫画")
+                            }else{
+                                diagnostic(task,if(response.isEmpty())"网站返回空栏目；请检查解析规则" else "没有符合展示条件的漫画")
+                                cooldown[task.id]=now()+HOME_FAILURE_COOLDOWN
+                            }
+                        }catch(e:CancellationException){throw e}
+                        catch(e:Exception){
+                            if(gen==generation){
+                                val message=sourceDiagnostic(e.message)
+                                diagnostic(task,message)
+                                val hard=message=="HTTPS 证书验证失败" || message=="网站拒绝访问"
+                                cooldown[task.id]=now()+if(hard)HOME_HARD_FAILURE_COOLDOWN else HOME_FAILURE_COOLDOWN
+                            }
+                        }
                     }}.awaitAll()
                 }
-                for((task,response) in responses) {
-                    val books=response.getOrNull().orEmpty()
-                    if(books.isNotEmpty()) {
-                        val fingerprint=fingerprints[task.provider.id] ?: continue
-                        updates[task.id]=RecommendationCacheEntry(fingerprint,task.section().copy(books=books,updatedAt=now()))
-                        cooldown.remove(task.id)
-                    } else {
-                        val diagnostic=sourceDiagnostic(response.exceptionOrNull()?.message)
-                        val hard=diagnostic=="HTTPS 证书验证失败" || diagnostic=="网站拒绝访问"
-                        cooldown[task.id]=now()+if(hard)HOME_HARD_FAILURE_COOLDOWN else HOME_FAILURE_COOLDOWN
-                    }
-                }
-                // Cold start: publish a complete, useful snapshot quickly instead of waiting
-                // through every timeout. The next user refresh rotates through remaining feeds.
-                if(cache.isEmpty() && aggregateHomeBooks(updates.values.map{it.section}).size>=12)return
+                if(cold && !targeted && aggregateHomeBooks(cache.values.map{it.section}).size>=12)return
             }
         }
-        // Keep genuine editorial/rank/update content primary. A real site browse
-        // endpoint may supplement it, but is labelled only as 站点发现.
         phase(plan.explicit,if(plan.fallback.isEmpty())budget else HOME_EXPLICIT_LIMIT)
-        if(aggregateHomeBooks((cache.values+updates.values).map{it.section}).size<12 || cache.isNotEmpty())
+        if(!cold || targeted || aggregateHomeBooks(cache.values.map{it.section}).size<12)
             phase(plan.fallback,budget)
-        return updates
     }
 }

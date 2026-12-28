@@ -38,11 +38,18 @@ class LibraryDataTest {
         assertTrue(runCatching { validatedBackup(gson.toJson(ReaderBackup(shelf=listOf(unsafe)))) }.isFailure)
     }
 
-    @Test fun executableSourceRetainedButNeverEnabled() {
+    @Test fun executableReadRuleNeverEnabledButSafeSearchCanRemainActive() {
         val unsafe=fixture.copy(rules=fixture.rules+("ruleBookContent" to "@js: arbitrary()"),active=true)
         val restored=validatedBackup(gson.toJson(ReaderBackup(providers=listOf(unsafe))))
         assertEquals(1,restored.providers.size)
-        assertFalse(restored.providers.single().active)
+        assertTrue(restored.providers.single().active)
+        assertTrue(restored.providers.single().searchUsable)
+        assertFalse(restored.providers.single().readUsable)
+        assertFalse(restored.providers.single().usable)
+        val whollyUnsafe=unsafe.copy(rules=unsafe.rules+("ruleSearchList" to "@js: arbitrary()"))
+        val disabled=validatedBackup(gson.toJson(ReaderBackup(providers=listOf(whollyUnsafe)))).providers.single()
+        assertFalse(disabled.active)
+        assertFalse(disabled.canEnable)
     }
 
     @Test fun chapterIdentityUsesNameForLocalAndNormalizedTitle() {

@@ -1,4 +1,4 @@
-# 雾漫 · MistReader 3.5.0
+# 雾漫 · MistReader 4.0.0
 
 [![Android](https://github.com/glc16828/MistReader/actions/workflows/android.yml/badge.svg)](https://github.com/glc16828/MistReader/actions/workflows/android.yml)
 
@@ -12,6 +12,18 @@ Android 14（API 34）及以上的漫画阅读器。支持本地导入、自定�
 - **收藏**　作品详情右上角可收藏。收藏页使用简洁封面网格，长按多选、检查更新或移出收藏；历史记录可从首页或设置进入。
 - **阅读器**　点画面中央隐藏工具栏，点页码跳转。可设置条漫、左右方向翻页、画面亮度、音量键翻页及隐藏工具栏时的页码。暂时的图片加载失败会有限次自动重试；阅读页顶部支持换源与刷新；阅读时滚动预缓存后两话，受网络及缓存额度约束。书签记录具体章节和页数。
 - **偏好设置**　从底栏「设置」可选择独立或合并搜索、滑动时收起 Dock，以及沉浸阅读、触感反馈、玻璃折射和减少动态效果。使用原生着色器处理玻璃高光和折射，设备性能不足时可选择省电模式。
+
+## 4.0.0 体验预览
+
+- 原生 JSON 与版本化声明式插件共用一套来源路由；搜索、首页推荐、目录、画页按能力独立启停和诊断。
+- 导入支持部分公开异次元、阅读漫画型规则与益达声明式子集；不支持的格式预览中注明原因，不自动删除已保存记录。
+- 搜索增加受限公开 HTTPS POST、目录及画页有限分页、拓展 JSONPath；禁止携带任意凭据、私网访问、账号或付费绕过。
+- 修复推荐空白诊断、首次成功结果及时展示，保留旧版本首页视觉和 Dock。仅目录源可显示真实条目并打开原站。
+- 单独的受限 JS 表达式验证器在 Android 隔离进程中运行，使用显式本地输入和确认，不执行导入源里的完整脚本。
+- 账号型插件能力在接口中预留，以本地测试验证，不包含真实快看或腾讯动漫认证/会员接口。
+- 测试包独立 ID `cn.mist.reader.next.preview.v40`，名称「雾漫」，不会覆盖其他签名版本；备份不包含媒体文件。
+
+详见 [图源格式](docs/sources.md)、[插件 v1](docs/plugin-v1.md)、[格式导入](docs/import-4.0.md)。
 
 ## 3.5.0 体验预览
 
@@ -85,7 +97,7 @@ python tests/smoke.py
 
 Windows 使用 gradlew.bat。项目检查、JUnit 规则测试和 Robolectric 界面测试均使用本地模拟数据。真机验证建议覆盖系统及手动亮度、刘海屏、音量键、长条图片、旧版迁移和低端设备动画。
 
-GitHub Actions 生成 MistReader-debug、R8 精简的 MistReader-compact-preview 和 MistReader-release-unsigned。后者需要开发者自行签名。项目不包含签名密钥。调试包使用独立应用 ID `cn.mist.reader.next.preview`，3.5 体验 APK 使用 `cn.mist.reader.next.preview.v35`，均可和正式版并存；正式版本仍使用原 ID 和维护者签名。不要卸载已有正式版来测试预览。
+GitHub Actions 生成 MistReader-debug、R8 精简的 MistReader-compact-preview 和 MistReader-release-unsigned。后者需要开发者自行签名。项目不包含签名密钥。调试包使用独立应用 ID `cn.mist.reader.next.preview`，4.0 体验 APK 使用 `cn.mist.reader.next.preview.v40`，均可和正式版并存；正式版本仍使用原 ID 和维护者签名。不要卸载已有正式版来测试预览。
 
 ## 维护
 

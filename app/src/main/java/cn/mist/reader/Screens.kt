@@ -348,7 +348,7 @@ fun Home(l: Library) {
                 }
                 !anyEnabled->item(key="no-enabled"){
                     EmptyLibraryArt(Icons.Rounded.AutoAwesome,"还没有启用的图源",
-                        "启用支持原生阅读的图源来获取推荐，也可以直接浏览已导入的网站。",
+                        "启用支持推荐栏目的图源来获取漫画，也可以直接浏览已导入的网站。",
                         "管理图源"){l.go(Screen.Sources)}
                 }
                 feed.isNotEmpty()->{
@@ -470,11 +470,11 @@ private fun HomeEntryAction(l:Library,entry:HomeFeedBook,area:String,modifier:Mo
     Box(modifier.graphicsLayer{scaleX=scale;scaleY=scale}
         .clip(RoundedCornerShape(18.dp)).onGloballyPositioned{anchor=it.boundsInRoot()}
         .combinedClickable(interactionSource=interaction,indication=null,
-            onClick={route?.select(morphKey,book);l.open(book)},
+            onClick={if(!l.websiteOnly(book))route?.select(morphKey,book);l.open(book)},
             onLongClick={
                 if(l.touch)l.host.window.decorView.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
                 if(host!=null&&anchor.width>0f){
-                    val base=bookActions(l,book,morphKey,route)
+                    val base=if(l.websiteOnly(book))listOf(GlassMenuAction("打开原网站",Icons.Rounded.OpenInNew){l.open(book)}) else bookActions(l,book,morphKey,route)
                     val alternatives=entry.alternatives.distinctBy{it.sid}.take(5).map{alt->
                         GlassMenuAction("其他源 · "+alt.source,Icons.Rounded.Layers){l.open(alt)}
                     }
@@ -499,8 +499,8 @@ private fun HomeFeature(l:Library,entry:HomeFeedBook){
                     if(entry.book.author.isNotBlank())Small(entry.book.author)
                     Small(if(entry.alternatives.isNotEmpty())"${(entry.alternatives.map{it.sid}+entry.book.sid).distinct().size} 个图源" else entry.book.source)
                     Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(5.dp)){
-                        Icon(Icons.Rounded.AutoStories,null,tint=accent,modifier=Modifier.size(17.dp))
-                        Text("查看漫画",color=accent,fontSize=13.sp,fontWeight=FontWeight.SemiBold)
+                        Icon(if(l.websiteOnly(entry.book))Icons.Rounded.OpenInNew else Icons.Rounded.AutoStories,null,tint=accent,modifier=Modifier.size(17.dp))
+                        Text(if(l.websiteOnly(entry.book))"原网站阅读" else "查看漫画",color=accent,fontSize=13.sp,fontWeight=FontWeight.SemiBold)
                     }
                 }
             }
@@ -515,7 +515,7 @@ private fun HomeFeedCard(l:Library,entry:HomeFeedBook){
             Cover(l,entry.book,Modifier.fillMaxWidth().aspectRatio(.73f).clip(RoundedCornerShape(16.dp)),key)
             Text(entry.book.title,fontSize=14.sp,fontWeight=FontWeight.SemiBold,maxLines=2,
                 lineHeight=18.sp,overflow=TextOverflow.Ellipsis)
-            Small(if(entry.alternatives.isNotEmpty())"${(entry.alternatives.map{it.sid}+entry.book.sid).distinct().size} 个图源" else entry.book.source)
+            Small(if(l.websiteOnly(entry.book))"原网站阅读" else if(entry.alternatives.isNotEmpty())"${(entry.alternatives.map{it.sid}+entry.book.sid).distinct().size} 个图源" else entry.book.source)
         }
     }
 }
@@ -583,7 +583,7 @@ fun Discover(l:Library){
 private fun WebsiteRow(l:Library,entry:WebsiteEntry){
     val p=entry.provider
     val safe=entry.website!=null
-    val native=p.active&&l.sourceReasons.containsKey(p.id)&&l.sourceReasons[p.id]==null
+    val native=p.active&&p.readUsable
     val colors=MaterialTheme.colorScheme
     val interaction=remember{MutableInteractionSource()}
     val pressed by interaction.collectIsPressedAsState()

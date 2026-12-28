@@ -79,7 +79,9 @@ internal fun planSubscriptionUpdate(
         val identity = source.remoteIdentity
         val site = source.name to source.host
         val oldMember = (previousByRemote[identity] ?: previousBySite[site]?.singleOrNull()
-            ?.takeIf { incomingBySite[site]?.size == 1 && it.remoteId !in matched })
+            ?.takeIf { incomingBySite[site]?.size == 1 && it.remoteId !in matched &&
+                MistPluginManifest.ofProvider(source)==null &&
+                !it.remoteId.startsWith("${it.sourceName}|${it.website}|mistplugin:") })
         val previousLocal = oldMember?.let { byLocal[it.localId] }
         val exact = byLocal[identity] ?: oldByRemote[identity]?.singleOrNull()
         // If another local source already uses the new exact rules, do not overwrite two identities.

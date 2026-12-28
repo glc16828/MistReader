@@ -3,6 +3,7 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
     <application android:label="雾漫" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:theme="@android:style/Theme.Material.Light.NoActionBar" android:allowBackup="false" android:usesCleartextTraffic="true">
         <activity android:name="cn.mist.reader.Main" android:windowSoftInputMode="adjustResize" android:configChanges="orientation|screenSize|keyboardHidden|uiMode" android:exported="true"/>
+        <service android:name="cn.mist.reader.SourceScriptService" android:exported="false" android:isolatedProcess="true" android:process=":source_script"/>
         <activity-alias android:name="cn.mist.reader.IconClassic" android:targetActivity="cn.mist.reader.Main" android:enabled="true" android:exported="true" android:icon="@mipmap/ic_launcher" android:label="雾漫">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>

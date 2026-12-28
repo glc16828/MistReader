@@ -119,13 +119,13 @@ fun Sources(l: Library, onSelectionModeChanged: (Boolean)->Unit = {}) {
     val selected=remember(selection,allIds){selection.intersect(allIds)}
     val selecting=selected.isNotEmpty()
     val view=remember(providers,filter) {
-        providers.filter{"${it.name} ${it.host} ${it["bookSourceGroup"]}".contains(filter.trim(),true)}
+        providers.filter{"${it.name} ${it.host} ${it["bookSourceGroup"]} ${if(it["mistPluginId"].isNotBlank())"插件" else "图源"}".contains(filter.trim(),true)}
     }
     val visibleIds=remember(view){view.map{it.id}.toSet()}
     val mutableSources=!l.importing&&l.ready
     val detail=providers.firstOrNull{it.id==detailId}
     val anyModal=detail!=null||deleteConfirm!=null||showImport||showSubscriptions||
-        showTools||showEnable||showCheck||l.previewSources.isNotEmpty()
+        showTools||showEnable||showCheck||l.previewImportReport!=null
     val updateDock=rememberUpdatedState(onSelectionModeChanged)
     SideEffect{updateDock.value(selecting||anyModal)}
     DisposableEffect(Unit){onDispose{updateDock.value(false)}}
@@ -162,7 +162,7 @@ fun Sources(l: Library, onSelectionModeChanged: (Boolean)->Unit = {}) {
             Column(Modifier.weight(1f)){
                 Text(if(selecting)"已选 ${selected.size} 个图源" else "图源",
                     fontSize=if(selecting)19.sp else 26.sp,fontWeight=FontWeight.Bold,maxLines=1,overflow=TextOverflow.Ellipsis)
-                if(!selecting)Text("${providers.size} 个图源",color=mute,fontSize=12.sp)
+                if(!selecting)Text(sourceCountLabel(providers),color=mute,fontSize=12.sp)
             }
             if(selecting)Tool(Icons.Rounded.MoreVert,"管理选项"){showTools=true}
             else{
@@ -198,7 +198,7 @@ fun Sources(l: Library, onSelectionModeChanged: (Boolean)->Unit = {}) {
                 Column(horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(10.dp)){
                     Icon(Icons.Rounded.Layers,null,tint=accent,modifier=Modifier.size(42.dp))
                     Text("还没有图源",fontWeight=FontWeight.SemiBold,fontSize=18.sp)
-                    Text("导入链接或 JSON 文件后即可浏览漫画。",color=mute,fontSize=13.sp)
+                    Text("支持图源 JSON 和雾漫插件文件，无默认接入。",color=mute,fontSize=13.sp)
                     Button(onClick={showImport=true},enabled=mutableSources&&!l.sourcesSaving){
                         Icon(Icons.Rounded.Add,null,Modifier.size(18.dp));Spacer(Modifier.width(4.dp));Text("导入图源")
                     }
@@ -244,8 +244,8 @@ fun Sources(l: Library, onSelectionModeChanged: (Boolean)->Unit = {}) {
         }
     }
     if(showImport)Panel("导入图源",{showImport=false}){
-        Text("兼容图源默认启用；保存规则后不会自动校验。",color=mute,fontSize=12.sp,modifier=Modifier.padding(bottom=7.dp))
-        Field(l.sourceText,"粘贴图源链接"){l.sourceText=it}
+        Text("支持普通 JSON 图源及 .mistplugin 插件。导入时过滤不支持的规则，确认保存后默认启用，不自动校验。",color=mute,fontSize=12.sp,modifier=Modifier.padding(bottom=7.dp))
+        Field(l.sourceText,"粘贴图源或插件链接"){l.sourceText=it}
         Row(Modifier.fillMaxWidth().padding(top=6.dp),horizontalArrangement=Arrangement.spacedBy(8.dp)){
             Button(onClick={showImport=false;l.prepareSourceImport()},modifier=Modifier.weight(1f),
                 enabled=mutableSources&&!l.sourcesSaving&&l.sourceText.isNotBlank()){Text("链接导入")}
@@ -272,7 +272,7 @@ fun Sources(l: Library, onSelectionModeChanged: (Boolean)->Unit = {}) {
         }
     }
     if(showEnable)Panel("启停所选图源",{showEnable=false}){
-        Text("已选 ${selected.size} 个；只有原生规则兼容的图源可启用。",color=mute,fontSize=12.sp)
+        Text("已选 ${selected.size} 个；仅启用具有受支持功能的图源或插件。",color=mute,fontSize=12.sp)
         Row(Modifier.fillMaxWidth().padding(top=8.dp),horizontalArrangement=Arrangement.spacedBy(8.dp)){
             Button(onClick={l.setSourceEnabled(selected,true);showEnable=false},modifier=Modifier.weight(1f),
                 enabled=mutableSources&&selected.any{it in compatibleIds}){Text("启用所选")}
@@ -302,12 +302,28 @@ fun Sources(l: Library, onSelectionModeChanged: (Boolean)->Unit = {}) {
             }
         }
     }
-    if(l.previewSources.isNotEmpty())Panel("导入图源预览",l::cancelSourceImport){
-        Hint(l.importSummary)
-        Text("原生待适配不代表网站失效。保存后可自行校验图源。",
-            color=mute,fontSize=12.sp,modifier=Modifier.padding(bottom=8.dp))
-        Button(onClick=l::confirmSourceImport,enabled=!l.importing&&!l.sourcesSaving,modifier=Modifier.fillMaxWidth()){Text("保存")}
-        Link("取消"){l.cancelSourceImport()}
+    l.previewImportReport?.let{report->
+        Panel("导入预览",l::cancelSourceImport){
+            Column(Modifier.heightIn(max=400.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(6.dp)){
+                Hint(l.importSummary)
+                val plugins=l.previewSources.count{it["mistPluginId"].isNotBlank()}
+                Text("可保存 ${report.accepted.size} 项 · 插件 $plugins 项 · 重复 ${report.duplicateCount} 项",fontSize=13.sp)
+                if(report.catalogOnly>0 || report.searchOnly>0)
+                    Hint("部分功能：目录 ${report.catalogOnly} 项、搜索/推荐 ${report.searchOnly} 项；无可用画页规则时可打开原网站。")
+                if(report.rejected.isNotEmpty()){
+                    Text("已过滤 ${report.rejected.size} 项",fontSize=14.sp,fontWeight=FontWeight.SemiBold,color=MaterialTheme.colorScheme.error)
+                    report.rejected.take(6).forEach{issue->
+                        Text("#${issue.index} ${issue.name.ifBlank{"未知图源"}} · ${issue.format}",fontSize=12.sp,fontWeight=FontWeight.Medium)
+                        Text(issue.reason,color=mute,fontSize=12.sp,modifier=Modifier.padding(bottom=3.dp))
+                    }
+                    if(report.rejected.size>6)Text("另有 ${report.rejected.size-6} 项未显示",color=mute,fontSize=11.sp)
+                }
+                Text("兼容性判断仅检查格式，不等于站点在线或具备全部功能。保存后可自行校验。",color=mute,fontSize=12.sp)
+            }
+            Button(onClick=l::confirmSourceImport,enabled=l.previewSources.isNotEmpty()&&!l.importing&&!l.sourcesSaving,
+                modifier=Modifier.fillMaxWidth().padding(top=8.dp)){Text("保存")}
+            Link("取消"){l.cancelSourceImport()}
+        }
     }
     detail?.let{p->
         if(detailRules)SourceDetail(l,p,{detailRules=false},onTest={detect(listOf(p))},onDelete={detailId=null;deleteConfirm=setOf(p.id)})
@@ -358,6 +374,7 @@ private fun SourceListRow(
 ){
     val condition=sourceCondition(reason,compatible,health)
     val color=conditionColor(condition)
+    val plugin=remember(p.rules){MistPluginManifest.ofProvider(p)}
     val shape=RoundedCornerShape(17.dp)
     Row(Modifier.fillMaxWidth().clip(shape)
         .background(if(checked)accent.copy(.13f)else card.copy(.64f))
@@ -370,14 +387,16 @@ private fun SourceListRow(
         verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(11.dp)){
         Box(Modifier.size(38.dp).clip(RoundedCornerShape(13.dp)).background(accent.copy(.09f)),contentAlignment=Alignment.Center){
             if(selecting)Checkbox(checked=checked,onCheckedChange=null,modifier=Modifier.size(24.dp))
-            else Icon(Icons.Rounded.Language,null,tint=if(p.active)accent else mute,modifier=Modifier.size(21.dp))
+            else Icon(if(plugin!=null)Icons.Rounded.Extension else Icons.Rounded.Language,null,tint=if(p.active)accent else mute,modifier=Modifier.size(21.dp))
         }
         Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(3.dp)){
             Text(p.name,fontSize=15.sp,fontWeight=FontWeight.Medium,maxLines=1,overflow=TextOverflow.Ellipsis)
             Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(5.dp)){
                 Box(Modifier.size(6.dp).clip(RoundedCornerShape(4.dp)).background(color.copy(.8f)))
-                Text(condition.title,color=color,fontSize=11.sp,maxLines=1)
+                val status=if(plugin==null)condition.title else "插件 · ${condition.title}"
+                Text(status,color=color,fontSize=11.sp,maxLines=1)
                 if(!p.active)Text("· 停用",color=mute,fontSize=11.sp,maxLines=1)
+                else if(plugin!=null)Text("· 已启用",color=mute,fontSize=11.sp,maxLines=1)
             }
         }
         if(!selecting)Icon(Icons.Rounded.ChevronRight,null,tint=mute,modifier=Modifier.size(20.dp))
@@ -394,13 +413,40 @@ private fun ListMenuRow(label:String,destructive:Boolean=false,action:()->Unit){
     }
 }
 
+private fun sourceCountLabel(providers:List<Provider>):String {
+    val plugins=providers.count{it["mistPluginId"].isNotBlank()}
+    return if(plugins==0)"${providers.size} 个图源" else "${providers.size-plugins} 个图源 · $plugins 个插件"
+}
+
+private fun SourceCapability.title():String=when(this){
+    SourceCapability.SEARCH->"搜索"
+    SourceCapability.DISCOVER->"推荐"
+    SourceCapability.CATALOG->"目录"
+    SourceCapability.PAGES->"画页"
+    SourceCapability.ACCOUNT->"账号"
+}
+
+@Composable
+private fun SourceCapabilities(p:Provider) {
+    val manifest=remember(p.rules){MistPluginManifest.ofProvider(p)}
+    val capabilities=remember(p.rules){SourceRouter.capabilities(p)}
+    if(manifest!=null)Text("已安装插件 · v${manifest.version}",fontSize=13.sp,fontWeight=FontWeight.Medium)
+    else Text("普通图源 · ${p["sourceImportFormat"].ifBlank{"JSON"}}",fontSize=12.sp,color=mute)
+    val supported=capabilities.filter{it!=SourceCapability.ACCOUNT}.joinToString(" · "){it.title()}
+    Text("支持：${supported.ifBlank{"无"}}",color=mute,fontSize=12.sp)
+    if(manifest!=null&&SourceCapability.ACCOUNT in manifest.capabilities)
+        Hint("此插件声明账号功能，但当前版本没有可用的授权登录接口。")
+    if(SourceCapability.PAGES !in capabilities)
+        Hint("不支持原生画页阅读；可通过原网站访问内容。")
+}
+
 @Composable
 private fun SourceBrowse(l:Library,p:Provider,close:()->Unit,details:()->Unit,open:(Book)->Unit){
     val feeds by produceState<List<DiscoveryFeedRule>>(emptyList(),p.rules){
         value=withContext(Dispatchers.Default){runCatching{discoveryFeeds(p)}.getOrDefault(emptyList())}
     }
     val website=remember(p.rules){publicSourceWebsite(p)}
-    val compatible=l.sourceReasons.containsKey(p.id)&&l.sourceReasons[p.id]==null
+    val compatible=remember(p.rules){SourceCapability.DISCOVER in SourceRouter.capabilities(p)}
     var chosen by remember(p.id){mutableStateOf<DiscoveryFeedRule?>(null)}
     var retry by remember(p.id){mutableIntStateOf(0)}
     var books by remember(p.id){mutableStateOf<List<Book>>(emptyList())}
@@ -412,7 +458,7 @@ private fun SourceBrowse(l:Library,p:Provider,close:()->Unit,details:()->Unit,op
         if(!p.active||!compatible){error="请先启用兼容图源";return@LaunchedEffect}
         busy=true
         try{
-            books=sourceToolNetwork{Network.discover(p,feed)}
+            books=sourceToolNetwork{SourceRouter.discover(p,feed)}
             if(books.isEmpty())error="此栏目暂时没有漫画"
         }catch(e:CancellationException){throw e}
         catch(e:Exception){error=sourceDiagnostic(e.message)}
@@ -425,8 +471,9 @@ private fun SourceBrowse(l:Library,p:Provider,close:()->Unit,details:()->Unit,op
                 runCatching{l.host.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(website)).addCategory(Intent.CATEGORY_BROWSABLE))}
                     .onFailure{l.notify("没有可打开网站的浏览器")}
             }
-            if(!compatible)Hint("此图源暂不支持原生阅读，可直接访问原网站。")
-            else if(!p.active)Hint("图源已停用，启用后可浏览原生栏目。")
+            SourceCapabilities(p)
+            if(!p.active)Hint("已停用，启用后才可使用受支持的功能。")
+            else if(!compatible)Hint("未提供兼容的推荐栏目，仍可使用受支持的功能。")
             if(feeds.isNotEmpty()&&compatible&&p.active){
                 Text("站点栏目",fontSize=16.sp,fontWeight=FontWeight.SemiBold)
                 val index=feeds.indexOf(chosen)
@@ -473,6 +520,8 @@ private fun SourceDetail(l:Library,p:Provider,close:()->Unit,onTest:()->Unit,onD
     val reason=l.sourceReasons[p.id]
     val health=l.sourceInfo[p.id]
     val condition=sourceCondition(reason,compatible,health)
+    val plugin=remember(p.rules){MistPluginManifest.ofProvider(p)}
+    val discoveryRecords=l.discoveryDiagnostics[p.id].orEmpty()
     val warnings by produceState<List<String>>(emptyList(),p.rules,diagnostics){
         value=if(diagnostics)withContext(Dispatchers.IO){runCatching{p.compatibilityWarnings}.getOrDefault(emptyList())}else emptyList()
     }
@@ -482,16 +531,30 @@ private fun SourceDetail(l:Library,p:Provider,close:()->Unit,onTest:()->Unit,onD
             Text(condition.title,color=conditionColor(condition),fontSize=14.sp,fontWeight=FontWeight.SemiBold)
             Text(p.host,color=mute,fontSize=12.sp,maxLines=2,overflow=TextOverflow.Ellipsis)
             if(condition==SourceCondition.NativePending)Text("当前原生解析器不支持此规则，不代表网站已失效。",color=mute,fontSize=12.sp)
-            if(compatible)TextButton(onClick=onTest,enabled=!l.testingSources){Text("手动校验图源")}
+            SourceCapabilities(p)
+            if(compatible)Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                TextButton(onClick=onTest,enabled=!l.testingSources){Text("手动校验图源")}
+                TextButton(onClick={l.setSourceEnabled(setOf(p.id),!p.active)},enabled=!l.importing&&!l.sourcesSaving){
+                    Text(if(p.active)"停用" else "启用")
+                }
+            }
             ListMenuRow(if(diagnostics)"收起检测记录" else "检测记录"){diagnostics=!diagnostics}
             if(diagnostics){
                 reason?.let{Hint(it)}
                 health?.let{Hint("${it.detail} · ${it.ms} ms")}
                 if(reason==null&&health==null)Hint("暂无检测记录")
                 if(warnings.isNotEmpty())Hint(warnings.joinToString("；",prefix="部分规则被忽略："))
+                HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant.copy(.35f))
+                Text("推荐栏目诊断",fontSize=13.sp,fontWeight=FontWeight.Medium)
+                if(discoveryRecords.isEmpty())Text("暂无推荐检测记录",color=mute,fontSize=12.sp)
+                discoveryRecords.take(8).forEach{entry->
+                    Text("${entry.title} · ${entry.result}",fontSize=12.sp,color=mute)
+                }
+                if(p.active&&SourceCapability.DISCOVER in SourceRouter.capabilities(p))
+                    TextButton(onClick={l.retryDiscovery(p.id)}){Text("手动重试推荐")}
             }
-            ListMenuRow(if(edit)"收起规则编辑" else "编辑规则"){edit=!edit}
-            if(edit){
+            if(plugin==null)ListMenuRow(if(edit)"收起规则编辑" else "编辑规则"){edit=!edit}
+            if(edit&&plugin==null){
                 Field(group,"图源分组"){group=it}
                 Filters(listOf("搜索地址","搜索列表","标题","链接","封面","目录地址","章节","章节名","章节链接","图片",
                     "推荐地址","推荐列表","推荐标题","推荐链接","推荐封面"),ruleKey){ruleKey=it}
@@ -504,8 +567,8 @@ private fun SourceDetail(l:Library,p:Provider,close:()->Unit,onTest:()->Unit,onD
                 },enabled=!l.importing,modifier=Modifier.fillMaxWidth()){Text("保存规则")}
             }
             ListMenuRow(if(debug)"收起制源调试器" else "制源调试器"){debug=!debug}
-            if(debug)SourceDebugger(draftProvider)
-            ListMenuRow("删除此图源",destructive=true){if(!l.importing)onDelete()}
+            if(debug)SourceDebugger(if(plugin!=null)p else draftProvider)
+            ListMenuRow(if(plugin!=null)"卸载此插件" else "删除此图源",destructive=true){if(!l.importing)onDelete()}
         }
     }
 }
@@ -530,6 +593,7 @@ private fun SourceDebugger(provider:Provider){
             finally{running=false}
         }
     },modifier=Modifier.fillMaxWidth()){Text("开始分步调试")}
+    SourceScriptPreview()
     sourceDebugStageFields.forEach{(label,fields)->
         val result=stages.firstOrNull{it.label==label}
         val ink=when(result?.outcome){
@@ -555,7 +619,7 @@ private fun SourceDebugger(provider:Provider){
 private fun SourcesPreview(l:Library){
     Column(Modifier.fillMaxSize().padding(horizontal=15.dp,vertical=8.dp),verticalArrangement=Arrangement.spacedBy(5.dp)){
         Text("图源",fontSize=26.sp,fontWeight=FontWeight.Bold)
-        Text("${l.providers.size} 个图源",color=mute,fontSize=12.sp)
+        Text(sourceCountLabel(l.providers),color=mute,fontSize=12.sp)
         if(l.providers.isNotEmpty())LazyColumn(Modifier.weight(1f).fillMaxWidth(),contentPadding=PaddingValues(bottom=108.dp),
             verticalArrangement=Arrangement.spacedBy(5.dp)){
             items(l.providers,key={it.id}){p->

@@ -23,8 +23,9 @@ class SourceDebugTest {
         runBlocking {
             val results=mutableListOf<SourceDebugStage>()
             debugSource(provider,"漫畫",backend){results+=it}
-            assertEquals(listOf("搜索","封面","目录","画页"),results.map{it.label})
-            assertTrue(results.all{it.outcome==DebugOutcome.Pass})
+            assertEquals(listOf("搜索","封面","目录","画页","推荐"),results.map{it.label})
+            assertTrue(results.take(4).all{it.outcome==DebugOutcome.Pass})
+            assertEquals(DebugOutcome.Skipped,results.last().outcome)
         }
     }
 
@@ -49,7 +50,7 @@ class SourceDebugTest {
                 search=backend.search,image={if(it==book.cover)error("HTTP 403")},
                 catalog=backend.catalog,pages=backend.pages)){results+=it}
             assertEquals(DebugOutcome.Warning,results[1].outcome)
-            assertEquals(DebugOutcome.Pass,results.last().outcome)
+            assertEquals(DebugOutcome.Pass,results.first{it.label=="画页"}.outcome)
         }
     }
 
@@ -64,5 +65,15 @@ class SourceDebugTest {
             assertEquals(DebugOutcome.Fail,results.first().outcome)
             assertTrue(results.first().detail.contains("ruleSearchName"))
         }
+    }
+    @Test fun recommendationIsIndependentlyCheckedWithoutSearchResults()=runBlocking{
+        val p=provider.copy(rules=provider.rules+("ruleRecommendUrl" to "/recommend"))
+        val results=mutableListOf<SourceDebugStage>()
+        debugSource(p,"未知",SourceDebugBackend(
+            search={_,_->emptyList()},image=backend.image,catalog=backend.catalog,pages=backend.pages,
+            discover={_,_->listOf(book)})){results+=it}
+        assertEquals(DebugOutcome.Warning,results.first{it.label=="搜索"}.outcome)
+        assertEquals(DebugOutcome.Pass,results.first{it.label=="推荐"}.outcome)
+        assertEquals(DebugOutcome.Pass,results.first{it.label=="画页"}.outcome)
     }
 }

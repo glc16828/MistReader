@@ -76,7 +76,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
     private val discovery = DiscoveryController(scope, fetch = { task ->
         // Only real, independently declared browse/recommendation feeds contribute to Home.
         network {
-            if(task.rule!=null) Network.discover(task.provider,task.rule)
+            if(task.rule!=null) SourceRouter.discover(task.provider,task.rule)
             else emptyList()
         }
     }, readCache={ recommendationPrefs.getString("good_rows","[]") ?: "[]" },
@@ -93,12 +93,15 @@ class Library(val host: Main, val scope: CoroutineScope) {
     val discoveryStatus:String get()=discovery.status
     val discoveryHasMore:Boolean get()=discovery.hasMore
     fun refreshDiscovery()=discovery.refresh()
+    internal val discoveryDiagnostics:Map<String,List<HomeFeedDiagnostic>> get()=discovery.diagnostics
+    fun retryDiscovery(providerId:String)=discovery.retry(providerId)
     fun loadMoreDiscovery()=discovery.loadMore()
     private fun onDiscoverySourcesChanged() {
         if(ready) {
-            discovery.setHomeVisible(screen==Screen.Home)
+            // Synchronize providers before exposing Home; no stale snapshot restart.
             discovery.sourcesChanged(providers.filter { it.active &&
                 sourceReasons.containsKey(it.id) && sourceReasons[it.id]==null })
+            discovery.setHomeVisible(screen==Screen.Home)
         }
     }
     private val chapterFingerprints=LinkedHashMap<String,Pair<Map<String,String>,String>>()
@@ -137,6 +140,8 @@ class Library(val host: Main, val scope: CoroutineScope) {
     var sourcesSaving by mutableStateOf(false)
         private set
     var previewSources by mutableStateOf<List<Provider>>(emptyList())
+        private set
+    var previewImportReport by mutableStateOf<SourceImportBatch?>(null)
         private set
     var importSummary by mutableStateOf("")
         private set
@@ -270,7 +275,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
                     sourceReadBlocked=true; warning="图源文件无法读取，已保留原文件"
                     emptyList()
                 }
-                Triple(items, warning, items.associate { it.id to it.unsupportedReason })
+                Triple(items, warning, items.associate { it.id to it.enableUnsupportedReason })
             }
             providers=loaded.first
             durableProviders=providers
@@ -350,7 +355,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
         val old = baseline.associateBy { it.id }
         val list = next.distinctBy { it.id }
         val reasons = list.associate { p ->
-            p.id to if (old[p.id]?.rules == p.rules && known.containsKey(p.id)) known[p.id] else p.unsupportedReason
+            p.id to if (old[p.id]?.rules == p.rules && known.containsKey(p.id)) known[p.id] else p.enableUnsupportedReason
         }
         return list.map { p -> if (p.active && reasons[p.id] != null) p.copy(active = false) else p } to reasons
     }
@@ -555,7 +560,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
                     try {
                         if(shelf.none{it.id==b.id})continue
                         val provider = providers.find { it.id == b.sid && it.active } ?: continue
-                        val data=withTimeoutOrNull(18_000L){network { Network.catalog(provider,b) }} ?: continue
+                        val data=withTimeoutOrNull(18_000L){network { SourceRouter.catalog(provider,b) }} ?: continue
                         // A source changed or disabled while the request was in flight: never trust that snapshot.
                         if(providers.none{it.id==provider.id&&it.active&&it.rules==provider.rules}||
                             shelf.none{it.id==b.id}||incognito)continue
@@ -578,8 +583,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
         if(offlineOnly || book.sid.isBlank() || book.title.isBlank())return
         alternativeJob?.cancel()
         val gen=++alternativeGeneration
-        val selected=providers.filter { it.id!=book.sid && it.active &&
-            sourceReasons.containsKey(it.id) && sourceReasons[it.id]==null }
+        val selected=providers.filter { it.id!=book.sid && it.active && it.usable }
             .sortedByDescending { when(sourceInfo[it.id]?.status) { "正常" -> 2; "失败" -> -1; else -> 0 } }
         val eligible=selected.associateBy { it.id }
         val identity=sourceIdentity(book.title)+"|"+sourceIdentity(book.author)
@@ -589,8 +593,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
         }
         alternativeBook=book.id
         val found=linkedMapOf<Pair<String,String>,Book>()
-        fun eligibleNow(p:Provider)=providers.any { it.id==p.id && it.active && it.rules==p.rules } &&
-            sourceReasons.containsKey(p.id) && sourceReasons[p.id]==null
+        fun eligibleNow(p:Provider)=providers.any { it.id==p.id && it.active && it.rules==p.rules && it.usable }
         fun add(books:List<Book>) {
             if(gen!=alternativeGeneration || current.id!=book.id)return
             for (candidate in books) {
@@ -626,7 +629,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
                             try {
                                 if(!eligibleNow(provider))return@withPermit
                                 val result=withTimeoutOrNull(7_000L) {
-                                    network { Network.search(provider,book.title,1) }
+                                    network { SourceRouter.search(provider,book.title,1) }
                                 }
                                 ensureActive()
                                 if(gen==alternativeGeneration && current.id==book.id && eligibleNow(provider)) {
@@ -669,8 +672,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
         val original=current
         if(original.id==target.id || busy || target.sid.isBlank() ||
             alternativeMatch(original,target)==AlternativeMatch.Different) return
-        if(!providers.any { it.id==target.sid && it.active } ||
-            !sourceReasons.containsKey(target.sid) || sourceReasons[target.sid]!=null) {
+        if(!providers.any { it.id==target.sid && it.active && it.usable }) {
             notify("目标图源未启用或已不兼容");return
         }
         busy=true
@@ -689,7 +691,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
         loading=scope.launch {
             try {
                 val provider=source(target)
-                val (book,newChapters)=network { Network.catalog(provider,target) }
+                val (book,newChapters)=network { SourceRouter.catalog(provider,target) }
                 ensureActive()
                 if(generation!=loadingGeneration || current.id!=original.id || screen!=initialScreen ||
                     sheet!=initialSheet) return@launch
@@ -709,7 +711,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
                 val mappedReaderPages=if(mappedReaderChapter!=null) {
                     val local=saved.find{it.book.id==book.id && chapterKey(it.chapter)==chapterKey(mappedReaderChapter)}
                     val items=if(local!=null) List(local.count){"/local/"+local.folder+"/"+it}
-                        else network { Network.pages(provider,book,mappedReaderChapter) }
+                        else network { SourceRouter.pages(provider,book,mappedReaderChapter) }
                     require(items.isNotEmpty()) {"目标图源没有画页，已保留原阅读页"}
                     val candidatePosition=switchedReaderPosition(originalPage,originalOffset,originalCount,items.size)
                     // Probe only the page about to be shown; a successful catalogue alone does
@@ -1103,10 +1105,20 @@ class Library(val host: Main, val scope: CoroutineScope) {
 
     suspend fun fetchChapterForCache(b:Book,c:Chapter):List<String> {
         val provider=source(b)
-        return network { Network.pages(provider,b,c) }
+        return network { SourceRouter.pages(provider,b,c) }
     }
 
+    fun websiteOnly(b:Book):Boolean = !b.local && b.pages==null && providers.any { it.id==b.sid && it.active && !it.readUsable }
     fun open(b: Book, resume: Boolean = false, offline: Boolean = false, target: Spot? = null) {
+        if(!offline && websiteOnly(b)) {
+            val p=providers.firstOrNull { it.id==b.sid } ?: return
+            val url=publicSourceWebsite(p.copy(rules=p.rules+("bookSourceUrl" to b.url)))
+                ?: publicSourceWebsite(p)
+            if(url==null){notify("此图源仅支持漫画资料，暂无安全的原网站地址");return}
+            runCatching { host.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE)) }
+                .onFailure { notify("此图源仅支持漫画资料，无法打开浏览器") }
+            return
+        }
         val directResume=(resume || target!=null) && screen!=Screen.Detail && screen!=Screen.Reader
         if (screen != Screen.Detail && screen != Screen.Reader) previous = screen
         current = b
@@ -1127,7 +1139,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
                         offline -> chapters = local
                         else -> {
                             val provider = source(b)
-                            val data = network { Network.catalog(provider, b) }
+                            val data = network { SourceRouter.catalog(provider, b) }
                             ensureActive()
                             if(generation!=loadingGeneration || screen!=Screen.Detail || current.id!=b.id)return@launch
                             current = data.first
@@ -1270,7 +1282,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
                 .filter { it.id !in sampleIds && (it.local || it in shelf) && it.title.contains(word,true) }
         }
         reports = emptyList()
-        val selected = providers.filter { it.active && it.id !in exhaustedSources }
+        val selected = providers.filter { it.active && it.searchUsable && it.id !in exhaustedSources }
         pending = selected.size
         searchPage = page
         val seen = results.map { it.id }.toMutableSet()
@@ -1281,7 +1293,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
                     val start = System.currentTimeMillis()
                     var result = ""
                     try {
-                        val found = network { Network.search(provider, word, page) }
+                        val found = network { SourceRouter.search(provider, word, page) }
                         ensureActive()
                         if (gen != searchGeneration) return@withPermit
                         val fresh = found.filter { seen.add(it.id) }
@@ -1301,21 +1313,15 @@ class Library(val host: Main, val scope: CoroutineScope) {
         }
     }
 
-    suspend fun readSourceInput(uri: Uri?, address: String): List<Provider> {
+    suspend fun readSourceInput(uri: Uri?, address: String): SourceImportBatch {
         val bytes = if (uri != null) withContext(Dispatchers.IO) {
             requireNotNull(host.contentResolver.openInputStream(uri)) { "无法打开图源文件" }.use {
                 readLimit(it, 16_000_000)
             }
         } else network { Network.bytes(address) }
         return withContext(Dispatchers.IO) {
-            parseSources(unpack(bytes)).distinctBy { it.id }
+            importSourceBatch(runCatching { unpack(bytes) }.getOrElse { bytes.toString(Charsets.UTF_8) })
         }
-    }
-
-    private fun summary(old: List<Provider>, incoming: List<Provider>, usable: Int): String {
-        val ids = old.map { it.id }.toSet()
-        val duplicates = incoming.count { it.id in ids }
-        return "读取 ${incoming.size} 条 · 新增 ${incoming.size - duplicates} · 重复 $duplicates · 原生规则通过 $usable · 原生待适配 ${incoming.size - usable}"
     }
 
     private suspend fun saveSubscriptions(next: List<SourceSubscription>) {
@@ -1329,9 +1335,10 @@ class Library(val host: Main, val scope: CoroutineScope) {
         subscriptions=next
     }
 
-    private suspend fun commitImported(data: List<Provider>, address: String? = null) {
+    private suspend fun commitImported(report: SourceImportBatch, address: String? = null) {
         val old = providers
-        val usable = withContext(Dispatchers.IO) { data.count { runCatching { it.usable }.getOrDefault(false) } }
+        val data = report.accepted
+        require(data.isNotEmpty()) { "没有兼容图源，已跳过 ${report.rejected.size} 条" }
         val safeAddress = address?.let(::safeSubscriptionAddress)
         val previous = subscriptions.firstOrNull { it.url == safeAddress }
         val canRemember=!subscriptionReadBlocked && (previous!=null || subscriptions.size<MAX_SOURCE_SUBSCRIPTIONS)
@@ -1354,8 +1361,9 @@ class Library(val host: Main, val scope: CoroutineScope) {
                 catch (_:Exception) { subscriptionWarning=true }
             } else subscriptionWarning=true
         }
-        importSummary = summary(old, data, usable)
+        importSummary = report.summary(old)
         previewSources = emptyList()
+        previewImportReport = null
         previewSubscriptionAddress = null
         sourceText = ""
         notify("保存成功，$importSummary" +
@@ -1380,14 +1388,15 @@ class Library(val host: Main, val scope: CoroutineScope) {
         val address = sourceText.trim()
         importing = true
         previewSources=emptyList()
+        previewImportReport=null
         previewSubscriptionAddress=null
         scope.launch {
             try {
-                val data = readSourceInput(uri, address)
-                val usable = withContext(Dispatchers.IO) { data.count { runCatching { it.usable }.getOrDefault(false) } }
-                previewSources = data
+                val report = readSourceInput(uri, address)
+                previewSources = report.accepted
+                previewImportReport = report
                 previewSubscriptionAddress=address.takeIf { uri==null }
-                importSummary = summary(providers,data,usable)
+                importSummary = report.summary(providers)
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { notify("导入预览失败：${sourceDiagnostic(e.message)}") }
             finally { importing=false }
@@ -1396,18 +1405,18 @@ class Library(val host: Main, val scope: CoroutineScope) {
 
     fun confirmSourceImport() {
         if (previewSources.isEmpty() || importing || sourcesSaving) return
-        val list = previewSources
+        val report = previewImportReport ?: return
         val address=previewSubscriptionAddress
         importing=true
         scope.launch {
-            try { commitImported(list,address) }
+            try { commitImported(report,address) }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) { notify("图源保存失败：${sourceDiagnostic(e.message)}") }
             finally { importing=false }
         }
     }
 
-    fun cancelSourceImport() { previewSources=emptyList();previewSubscriptionAddress=null;importSummary="" }
+    fun cancelSourceImport() { previewSources=emptyList();previewImportReport=null;previewSubscriptionAddress=null;importSummary="" }
 
     /** Refresh one subscription explicitly. Never remove sources missing upstream or resurrect
      * a source deleted by the user; preserve local IDs/enable switches for updated records. */
@@ -1421,7 +1430,9 @@ class Library(val host: Main, val scope: CoroutineScope) {
         scope.launch {
             var committed=false
             try {
-                val incoming=readSourceInput(null,record.url)
+                val report=readSourceInput(null,record.url)
+                val incoming=report.accepted
+                require(incoming.isNotEmpty()) { "没有兼容图源" }
                 var planned: SubscriptionPlan?=null
                 commitSources { existing ->
                     planSubscriptionUpdate(existing,incoming,record.url,record).also { planned=it }.providers
@@ -1430,7 +1441,8 @@ class Library(val host: Main, val scope: CoroutineScope) {
                 val result=checkNotNull(planned).subscription
                 saveSubscriptions(subscriptions.map { if(it.url==record.url) result else it })
                 notify("订阅更新：新增 ${result.added} · 更新 ${result.updated} · 上游缺少 ${result.disappeared}（保留）" +
-                    if(result.skippedDeleted>0) " · 跳过已删除 ${result.skippedDeleted}" else "")
+                    (if(result.skippedDeleted>0) " · 跳过已删除 ${result.skippedDeleted}" else "") +
+                    (if(report.rejected.isNotEmpty()) " · 跳过不兼容 ${report.rejected.size}" else ""))
             } catch (e:CancellationException) { throw e }
             catch (_:Exception) {
                 notify(if(committed) "图源规则已保存，但订阅状态保存失败，请稍后重试"
@@ -1502,14 +1514,21 @@ class Library(val host: Main, val scope: CoroutineScope) {
                                 var stage = "规则"
                                 val health = try {
                                     val reason = sourceReasons[provider.id] ?: if (!sourceReasons.containsKey(provider.id))
-                                        withContext(Dispatchers.Default) { provider.unsupportedReason } else null
+                                        withContext(Dispatchers.Default) { provider.enableUnsupportedReason } else null
                                     if (reason != null) SourceHealth("原生待适配",reason)
-                                    else {
+                                    else if(!provider.readUsable || !provider.searchUsable) {
+                                        val probe=provider.copy(active=true)
+                                        stage = if(probe.searchUsable) "搜索" else "推荐"
+                                        val records=if(probe.searchUsable) network { SourceRouter.search(probe,word.ifBlank{"漫画"},1) }
+                                            else discoveryFeeds(probe).firstOrNull()?.let { feed->network { SourceRouter.discover(probe,feed) } }.orEmpty()
+                                        if (records.isEmpty()) error("暂未获取漫画资料；请检查栏目或搜索关键词")
+                                        SourceHealth("待检查", "${records.size} 部漫画资料 · ${if(provider.readUsable) "支持原生阅读" else "仅支持资料，阅读请访问原网站"}",System.currentTimeMillis()-start)
+                                    } else {
                                         stage = "搜索"
                                         val words = if (word.isBlank()) listOf("漫画","冒险","恋爱") else listOf(word.trim())
                                         var books = emptyList<Book>()
                                         for (term in words) {
-                                            books = network { Network.search(provider, term, 1) }
+                                            books = network { SourceRouter.search(provider, term, 1, allowDisabled=true) }
                                             if (books.isNotEmpty()) break
                                         }
                                         if (books.isEmpty()) error("未找到匹配漫画；请尝试其他关键词")
@@ -1518,10 +1537,10 @@ class Library(val host: Main, val scope: CoroutineScope) {
                                         for (book in books.take(2)) {
                                             try {
                                                 stage = "目录"
-                                                val data = network { Network.catalog(provider, book) }
+                                                val data = network { SourceRouter.catalog(provider, book, allowDisabled=true) }
                                                 val chapter = data.second.firstOrNull() ?: throw SourceContentFailure("已匹配漫画，但未获取章节")
                                                 stage = "画页"
-                                                val pages = network { Network.pages(provider,data.first,chapter) }
+                                                val pages = network { SourceRouter.pages(provider,data.first,chapter, allowDisabled=true) }
                                                 if (pages.isEmpty()) throw SourceContentFailure("已获取章节，但没有画页")
                                                 stage = "图片"
                                                 network { Network.testImage(pages.first()) }
@@ -1692,7 +1711,7 @@ class Library(val host: Main, val scope: CoroutineScope) {
                         updateTask(id) { it.copy(status="下载中",error="") }
                         val provider=source(job.book)
                         progress="正在读取 · ${job.chapter.name}"
-                        val urls=network { Network.pages(provider,job.book,job.chapter) }
+                        val urls=network { SourceRouter.pages(provider,job.book,job.chapter) }
                         require(urls.isNotEmpty()) { "没有画页" }
                         val dir=File(files,id)
                         var completed=withContext(Dispatchers.IO) {

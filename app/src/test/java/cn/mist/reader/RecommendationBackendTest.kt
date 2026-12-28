@@ -176,6 +176,70 @@ class RecommendationBackendTest {
         assertEquals("站点发现",homeFeedHeading(DiscoveryKind.Category))
     }
 
+    @Test fun importedMetadataOnlyFixtureShowsHomeWithoutNativeReader()=runBlocking {
+        val raw="""[{
+            "bookSourceName":"本地合成图源","bookSourceUrl":"https://fixture.invalid",
+            "ruleSearchUrl":"/search?q={{searchKey}}","ruleSearchList":"$.books",
+            "ruleSearchName":"$.title","ruleSearchNoteUrl":"$.url",
+            "ruleRecommendUrl":"/home","ruleRecommendList":"$.cards",
+            "ruleRecommendName":"$.name","ruleRecommendNoteUrl":"$.link",
+            "ruleRecommendCoverUrl":"$.image"
+        }]"""
+        val imported=parseSources(raw).single()
+        assertTrue(imported.searchUsable)
+        assertTrue(imported.discoveryUsable)
+        assertTrue(imported.canEnable)
+        assertFalse(imported.usable)
+        val active=imported.copy(active=true)
+        // Exercise the durable source-loading validation, the same entry path Library uses.
+        val restored=validatedProviderRecords(com.google.gson.Gson().toJsonTree(listOf(active)).asJsonArray).single()
+        assertTrue(restored.active)
+        val response=com.google.gson.JsonParser.parseString("""{"cards":[{"name":"合成小辣椒漫画","link":"/comic/1","image":"/cover.png"}]}""")
+        val controller=DiscoveryController(this,fetch={task->
+            Network.discoveryBooks(task.provider,requireNotNull(task.rule),response,"https://fixture.invalid/home")
+        },debounceMs=0)
+        controller.setHomeVisible(false)
+        controller.sourcesChanged(listOf(restored))
+        assertTrue(controller.sections.isEmpty())
+        controller.setHomeVisible(true)
+        await(controller)
+        assertEquals("合成小辣椒漫画",aggregateHomeBooks(controller.sections).single().book.title)
+        assertEquals("成功 · 1 部漫画",controller.diagnostics[restored.id]!!.single().result)
+        val searchOnly=restored.copy(rules=restored.rules.filterKeys{!it.startsWith("ruleRecommend")})
+        assertTrue(searchOnly.searchUsable)
+        assertFalse(searchOnly.discoveryUsable)
+        assertTrue(searchOnly.canEnable)
+        controller.sourcesChanged(listOf(searchOnly));await(controller)
+        assertTrue(controller.sections.isEmpty())
+        assertTrue(controller.diagnostics[searchOnly.id]!!.single().result.contains("未提供"))
+    }
+
+    @Test fun fastPartialResultSurvivesNavigationAndExplicitRetryOverridesCooldown()=runBlocking {
+        val slow=sourceSimple(1);val fast=sourceSimple(2)
+        var disk="[]"
+        val controller=DiscoveryController(this,fetch={task->
+            if(task.provider.id==slow.id)delay(20_000)
+            result(task)
+        },debounceMs=0,readCache={disk},writeCache={disk=it})
+        controller.sourcesChanged(listOf(slow,fast))
+        withTimeout(5_000){while(controller.sections.isEmpty())delay(5)}
+        assertEquals(fast.id,controller.sections.single().providerId)
+        controller.setHomeVisible(false)
+        assertEquals(fast.id,decodeRecommendationCache(disk).single().section.providerId)
+        var attempts=0
+        val retry=DiscoveryController(this,fetch={task->
+            if(++attempts==1)throw IOException("HTTP 403")
+            result(task)
+        },debounceMs=0)
+        retry.sourcesChanged(listOf(fast));await(retry)
+        assertEquals("网站拒绝访问",retry.diagnostics[fast.id]!!.single().result)
+        retry.setHomeVisible(false)
+        retry.retry(fast.id)
+        await(retry)
+        assertEquals(2,attempts)
+        assertEquals(1,retry.sections.size)
+    }
+
     @Test fun localizedTransportFailuresAndRuleFailureRemainDistinct(){
         assertEquals("HTTPS 证书验证失败",sourceDiagnostic("Chain validation failed"))
         assertEquals("连接超时",sourceDiagnostic("Read timed out"))
