@@ -16,10 +16,10 @@ internal fun retainLocalSourcePresentation(incoming:Provider,old:Provider?):Prov
 
 /** Identity excludes provenance, not behavior. Conservatively distinct unknown fields
  * must never collapse two chapter/page variants. Length-framed map hashing is deterministic. */
+private val sourceIdentityExcludedKeys=setOf("sourceImportFormat","sourceImportNote","id","active","enabled","enable")+localSourcePresentationKeys
+
 internal fun sourceRuleIdentity(p: Provider): String =
-    stableRulesFingerprint(p.rules.filterKeys {
-        it !in setOf("sourceImportFormat","sourceImportNote","id","active","enabled","enable","bookSourceDisplayName","sourceDisplayGroup","sourceDisplayRemark")
-    })
+    stableRulesFingerprint(p.rules.filterKeys { it !in sourceIdentityExcludedKeys })
 
 internal fun isRetiredPlugin(p: Provider): Boolean =
     p.rules.keys.any { it.startsWith("mistPlugin",true) } ||
@@ -51,9 +51,26 @@ private fun safeDeclaration(value:String):Boolean {
     var s=value
     repeat(3){
         if(sensitiveField.containsMatchIn(s))return false
-        s=runCatching { URLDecoder.decode(s,"UTF-8") }.getOrDefault(s)
+        // Re-scanning identical text cannot reveal another encoding layer. Most
+        // ordinary selectors and descriptions never need URLDecoder.
+        if('%' !in s && '+' !in s)return true
+        val decoded=runCatching { URLDecoder.decode(s,"UTF-8") }.getOrDefault(s)
+        if(decoded==s)return true
+        s=decoded
     }
     return true
+}
+
+/** Memo for this one import only. Safe checks are deterministic; don't retain
+ * rejected declarations or let large/bulk input create an unbounded cache. */
+internal class SourceDeclarationSafetyMemo {
+    private val valid=HashSet<String>()
+    fun isSafe(value:String):Boolean {
+        if(value in valid)return true
+        val safe=safeDeclaration(value)
+        if(safe&&value.length<=4096&&valid.size<512)valid.add(value)
+        return safe
+    }
 }
 private val portableRuleFields=setOf(
     "bookSourceDisplayName","sourceDisplayGroup","sourceDisplayRemark","bookSourceName","bookSourceUrl","sourceName","sourceUrl","bookSourceType","sourceType","type",
@@ -134,11 +151,11 @@ fun nativeSourceAiPrompt(siteUrl:String="",siteDescription:String="",originalRul
 /** Preserve incompatibility without persisting sensitive or executable foreign text.
  * Hashes keep unsupported variants distinct; no untrusted script is ever evaluated.
  * Keep already-compiled, strict native declaration syntax intact. */
-internal fun sanitizeImportedProvider(p:Provider):Provider {
+internal fun sanitizeImportedProvider(p:Provider,memo:SourceDeclarationSafetyMemo?=null):Provider {
     var omitted=false
     val fields=p.rules.mapValues { (key,value)->
         val sensitiveKey=sensitiveKey(key)
-        if(sensitiveKey || !safeDeclaration(value)) {
+        if(sensitiveKey || !(memo?.isSafe(value) ?: safeDeclaration(value))) {
             omitted=true
             val fallback=if(key.startsWith("rule")&&!sensitiveKey&&!sensitiveField.containsMatchIn(value)&&value.length<=65536)
                 compiledSafeImportFallback(value)?.takeIf(::safeDeclaration) else null

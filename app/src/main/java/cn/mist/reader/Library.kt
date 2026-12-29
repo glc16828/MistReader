@@ -180,10 +180,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         private set
     var previewImportReport by mutableStateOf<SourceImportBatch?>(null)
         private set
-    private var rawPreviewImportReport by mutableStateOf<SourceImportBatch?>(null)
-    var importKeepMetadataOnly by mutableStateOf(false)
         private set
-    val importMetadataOnlyCount:Int get()=rawPreviewImportReport?.let { it.catalogOnly+it.searchOnly } ?: 0
     var importSummary by mutableStateOf("")
         private set
     var lastImportDiagnostics by mutableStateOf(validatedImportDiagnostics(prefs.getString("lastSourceImportDiagnostics",null)))
@@ -2171,26 +2168,39 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         subscriptions=next
     }
 
-    private fun rememberImportDiagnostics(report:SourceImportBatch,existing:List<Provider>) {
-        val diagnostic=report.diagnostics(existing)
-        lastImportDiagnostics=diagnostic
-        scope.launch(SourceHealthPersistence.writes+NonCancellable) {
-            prefs.edit().putString("lastSourceImportDiagnostics",gson.toJson(diagnostic)).apply()
+    /** Build import reports on the worker pool. The UI thread must never
+     * re-run static rules or redact hundreds of audit rows to open a preview. */
+    private suspend fun recordImportReport(report:SourceImportBatch,existing:List<Provider>,phase:String) {
+        if(importing)sourceImportPhase="正在整理导入报告…"
+        val time=importAuditPreviewTime ?: System.currentTimeMillis()
+        val (diagnostic,audit)=runInterruptible(Dispatchers.Default) {
+            val info=report.diagnostics(existing)
+            info to importAudit(report,existing,time,phase,info.summary)
         }
+        lastImportDiagnostics=diagnostic
+        importSummary=diagnostic.summary
+        installImportAudit(audit,diagnostic)
     }
 
-    private fun rememberImportAudit(report:SourceImportBatch?,phase:String,existing:List<Provider> = providers,message:String = "") {
-        val time=importAuditPreviewTime ?: System.currentTimeMillis()
-        val previous=sourceImportAudit.firstOrNull{it.time==time}
-        val audit=if(report!=null)importAudit(report,existing,time,phase).let{if(message.isBlank())it else it.copy(summary=(it.summary+"；"+message).take(300))}
-            else previous?.copy(phase=phase,summary=if(message.isBlank())previous.summary else message.take(300))
-                ?: SourceImportAudit(time,phase,message.take(300),0,emptyList())
-        sourceImportAudit=compactImportAudit(listOf(audit)+sourceImportAudit.filter{it.time!=time})
+    private fun installImportAudit(audit:SourceImportAudit,diagnostic:SourceImportDiagnostics?=null) {
+        sourceImportAudit=compactImportAudit(listOf(audit)+sourceImportAudit.filter{it.time!=audit.time})
         val snapshot=sourceImportAudit
         scope.launch(SourceHealthPersistence.writes+NonCancellable) {
-            prefs.edit().putString("sourceImportAudit42",gson.toJson(snapshot)).apply()
+            val editor=prefs.edit().putString("sourceImportAudit42",gson.toJson(snapshot))
+            if(diagnostic!=null)editor.putString("lastSourceImportDiagnostics",gson.toJson(diagnostic))
+            editor.apply()
         }
-        importAuditPreviewTime=if(phase=="预览")time else null
+        importAuditPreviewTime=if(audit.phase=="预览")audit.time else null
+    }
+
+    /** Cancellation or failure preserves the existing bounded audit, rather than
+     * performing a second full validation pass while closing the preview. */
+    private fun rememberImportOutcome(phase:String,message:String="") {
+        val time=importAuditPreviewTime ?: System.currentTimeMillis()
+        val previous=sourceImportAudit.firstOrNull{it.time==time}
+        val audit=previous?.copy(phase=phase,summary=if(message.isBlank())previous.summary else message.take(300))
+            ?: SourceImportAudit(time,phase,message.take(300),0,emptyList())
+        installImportAudit(audit)
     }
 
     fun exportSourceAudit(uri:Uri) {
@@ -2223,7 +2233,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         sourceImportPhase="正在保存图源…"
         val old = providers
         val data = report.accepted
-        if(data.isEmpty()){rememberImportDiagnostics(report,old);rememberImportAudit(report,"失败",old)}
+        if(data.isEmpty())recordImportReport(report,old,"失败")
         require(data.isNotEmpty()) { "没有兼容图源，已跳过 ${report.rejected.size} 条" }
         val safeAddress = address?.let(::safeSubscriptionAddress)
         val previous = subscriptions.firstOrNull { it.url == safeAddress }
@@ -2247,14 +2257,10 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 catch (_:Exception) { subscriptionWarning=true }
             } else subscriptionWarning=true
         }
-        importSummary = report.summary(old)
-        rememberImportDiagnostics(report,old)
-        rememberImportAudit(report,"已保存",old)
+        recordImportReport(report,old,"已保存")
 
         previewSources = emptyList()
         previewImportReport = null
-        rawPreviewImportReport = null
-        importKeepMetadataOnly=false
         previewSubscriptionAddress = null
         sourceText = ""
         notify("保存成功，$importSummary" +
@@ -2274,8 +2280,8 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 pendingSourceImportJob=null
                 commitImported(report,address.takeIf { uri==null })
             }
-            catch (e: CancellationException) { rememberImportAudit(null,"已取消",message="已取消读取或检查");throw e }
-            catch (e: Exception) { rememberImportAudit(null,"失败",message=sourceDiagnostic(e.message));notify("导入失败：${sourceDiagnostic(e.message)}") }
+            catch (e: CancellationException) { rememberImportOutcome("已取消","已取消读取或检查");throw e }
+            catch (e: Exception) { rememberImportOutcome("失败",sourceDiagnostic(e.message));notify("导入失败：${sourceDiagnostic(e.message)}") }
             finally { pendingSourceImportJob=null;importing = false;sourceImportPhase="" }
         }
     }
@@ -2288,22 +2294,17 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
 
         previewSources=emptyList()
         previewImportReport=null
-        rawPreviewImportReport=null
-        importKeepMetadataOnly=false
         previewSubscriptionAddress=null
         pendingSourceImportJob=scope.launch {
             try {
                 val raw = readSourceInput(uri, address)
-                rawPreviewImportReport=raw
-                val report=withContext(Dispatchers.Default){raw.nativeOnly()}
+                val report=runInterruptible(Dispatchers.Default){raw.nativeOnly()}
+                recordImportReport(report,providers,"预览")
                 previewSources = report.accepted
                 previewImportReport = report
                 previewSubscriptionAddress=address.takeIf { uri==null }
-                importSummary = report.summary(providers)
-                rememberImportDiagnostics(report,providers)
-                rememberImportAudit(report,"预览")
-            } catch (e: CancellationException) { rememberImportAudit(null,"已取消",message="已取消读取或检查");throw e }
-            catch (e: Exception) { rememberImportAudit(null,"失败",message=sourceDiagnostic(e.message));notify("导入预览失败：${sourceDiagnostic(e.message)}") }
+            } catch (e: CancellationException) { rememberImportOutcome("已取消","已取消读取或检查");throw e }
+            catch (e: Exception) { rememberImportOutcome("失败",sourceDiagnostic(e.message));notify("导入预览失败：${sourceDiagnostic(e.message)}") }
             finally { pendingSourceImportJob=null;importing=false;sourceImportPhase="" }
         }
     }
@@ -2317,27 +2318,17 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         scope.launch {
             try { commitImported(report,address) }
             catch (e: CancellationException) { throw e }
-            catch (e: Exception) { rememberImportAudit(report,"失败",message=sourceDiagnostic(e.message));notify("图源保存失败：${sourceDiagnostic(e.message)}") }
+            catch (e: Exception) { rememberImportOutcome("失败",sourceDiagnostic(e.message));notify("图源保存失败：${sourceDiagnostic(e.message)}") }
             finally { importing=false;sourceImportPhase="" }
         }
     }
 
-    fun changeImportKeepMetadataOnly(keep:Boolean) {
-        if(importing || sourcesSaving)return
-        val raw=rawPreviewImportReport ?: return
-        importKeepMetadataOnly=keep
-        val report=if(keep)raw else raw.nativeOnly()
-        previewSources=report.accepted
-        previewImportReport=report
-        importSummary=report.summary(providers)
-        rememberImportAudit(report,"预览")
-    }
-
     fun cancelSourceImport() {
-        if(importAuditPreviewTime!=null)rememberImportAudit(previewImportReport,"已取消")
-
-        previewSources=emptyList();previewImportReport=null;rawPreviewImportReport=null
-        importKeepMetadataOnly=false;previewSubscriptionAddress=null;importSummary=""
+        if(importAuditPreviewTime!=null)rememberImportOutcome("已取消")
+        previewSources=emptyList()
+        previewImportReport=null
+        previewSubscriptionAddress=null
+        importSummary=""
     }
 
     /** Refresh one subscription explicitly. Never remove sources missing upstream or resurrect
@@ -2356,8 +2347,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 // refresh by exact remote identity. Never downgrade a native source.
                 val allowedMetadata=providers.filter { !it.usable }.map { it.remoteIdentity }.toSet()
                 val report=readSourceInput(null,record.url).nativeOnly(allowedMetadata)
-                rememberImportDiagnostics(report,providers)
-                rememberImportAudit(report,"订阅刷新")
+                recordImportReport(report,providers,"订阅刷新")
                 val incoming=report.accepted
                 require(incoming.isNotEmpty()) { "没有兼容图源" }
                 var planned: SubscriptionPlan?=null

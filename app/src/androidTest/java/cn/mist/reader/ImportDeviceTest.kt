@@ -11,15 +11,24 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class ImportDeviceTest {
-    private fun await(scenario: ActivityScenario<Main>, condition: (Library) -> Boolean) {
-        val deadline = System.currentTimeMillis() + 45_000L
+    private fun await(scenario: ActivityScenario<Main>, stage:String="", condition: (Library) -> Boolean) {
+        val start=System.currentTimeMillis()
+        val deadline = start + 45_000L
+        var state = ""
         do {
             var ready = false
-            scenario.onActivity { ready = condition(it.lib) }
-            if (ready) return
+            scenario.onActivity {
+                val lib=it.lib
+                ready=condition(lib)
+                if(stage.isNotBlank())state="ready=${lib.ready}; importing=${lib.importing}; phase=${lib.sourceImportPhase}; saving=${lib.sourcesSaving}; preview=${lib.previewSources.size}; providers=${lib.providers.size}"
+            }
+            if (ready) {
+                if(stage.isNotBlank())println("848 source stage $stage: ${System.currentTimeMillis()-start} ms")
+                return
+            }
             Thread.sleep(100)
         } while (System.currentTimeMillis() < deadline)
-        fail("等待图源保存或 Activity 重新加载超时")
+        fail("等待图源保存或 Activity 重新加载超时 $stage $state")
     }
 
     private fun fixture(name: String): Map<String, String> = mapOf(
@@ -91,16 +100,16 @@ class ImportDeviceTest {
                 input.writeText(Gson().toJson(data))
                 host.lib.prepareSourceImport(Uri.fromFile(input))
             }
-            await(activity) { !it.importing && it.previewSources.size == 848 }
+            await(activity,"preview") { !it.importing && it.previewSources.size == 848 }
             activity.onActivity { it.lib.confirmSourceImport() }
-            await(activity) { !it.importing && !it.sourcesSaving && it.providers.count { p -> p.name.startsWith(prefix) } == 848 }
+            await(activity,"save") { !it.importing && !it.sourcesSaving && it.providers.count { p -> p.name.startsWith(prefix) } == 848 }
             activity.onActivity { host ->
                 assertFalse(host.lib.testingSources)
                 assertTrue(host.lib.providers.filter { it.name.startsWith(prefix) }.none{it.id in host.lib.sourceInfo})
             }
             androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().waitForIdleSync()
             activity.recreate()
-            await(activity) { it.ready && it.providers.count { p -> p.name.startsWith(prefix) } == 848 }
+            await(activity,"recreate") { it.ready && it.providers.count { p -> p.name.startsWith(prefix) } == 848 }
             activity.onActivity { host ->
                 host.lib.go(Screen.Sources)
                 val group = host.lib.providers.filter { it.name.startsWith(prefix) }
@@ -113,7 +122,7 @@ class ImportDeviceTest {
                 host.lib.setSourceEnabled(ids, false)
                 host.lib.persistSources(host.lib.providers.filterNot { it.name.startsWith(prefix) })
             }
-            await(activity) { !it.sourcesSaving && it.providers.none { p -> p.name.startsWith(prefix) } }
+            await(activity,"cleanup") { !it.sourcesSaving && it.providers.none { p -> p.name.startsWith(prefix) } }
         }
     }
 

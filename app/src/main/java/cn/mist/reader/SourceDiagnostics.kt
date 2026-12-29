@@ -107,9 +107,9 @@ data class SourceImportAuditEntry(val index:Int,val name:String,val format:Strin
 data class SourceImportAudit(val time:Long,val phase:String,val summary:String,val total:Int,
     val entries:List<SourceImportAuditEntry>,val reasonCounts:Map<String,Int> = emptyMap())
 
+private val auditRedaction=Regex("(?i)https?://[^\\s；，]+|Bearer[ \\t]+[^\\s；，]+|(?:cookie|authorization|access[_-]?token|token|password|passwd|secret|api[_-]?key)\\s*[:=]\\s*[^\\s；，]+")
 internal fun auditText(raw:String,limit:Int):String =
-    Regex("(?i)https?://[^\\s；，]+|Bearer[ \\t]+[^\\s；，]+|(?:cookie|authorization|access[_-]?token|token|password|passwd|secret|api[_-]?key)\\s*[:=]\\s*[^\\s；，]+")
-        .replace(raw.filterNot(Char::isISOControl),"[已隐藏]").take(limit)
+    auditRedaction.replace(raw.filterNot(Char::isISOControl),"[已隐藏]").take(limit)
 
 private const val IMPORT_AUDIT_LATEST_LIMIT=12_000
 private const val IMPORT_AUDIT_HISTORICAL_LIMIT=500
@@ -132,7 +132,7 @@ internal fun compactImportAudit(records:List<SourceImportAudit>):List<SourceImpo
     records.take(5).mapIndexed{index,audit->audit.copy(entries=audit.entries.take(
         if(index==0)IMPORT_AUDIT_LATEST_LIMIT else IMPORT_AUDIT_HISTORICAL_LIMIT))}
 
-internal fun importAudit(report:SourceImportBatch,existing:List<Provider>,time:Long,phase:String):SourceImportAudit {
+internal fun importAudit(report:SourceImportBatch,existing:List<Provider>,time:Long,phase:String,summary:String=report.summary(existing)):SourceImportAudit {
     val accepted=report.accepted.map { p ->
         val format=p["sourceImportFormat"].ifBlank{if(isRetiredPlugin(p))"不支持的旧格式" else "原生规则"}
         SourceImportAuditEntry(report.itemIndices[p.id] ?: 0,auditText(p.name,100),auditText(format,50),
@@ -141,7 +141,7 @@ internal fun importAudit(report:SourceImportBatch,existing:List<Provider>,time:L
     }
     val rejected=report.rejected.map { i -> SourceImportAuditEntry(i.index,auditText(i.name,100),auditText(i.format,50),
         "待适配",auditText(i.reason,220)) }
-    return SourceImportAudit(time,phase,auditText(report.summary(existing),300),report.total,
+    return SourceImportAudit(time,phase,auditText(summary,300),report.total,
         (accepted+rejected).sortedBy{it.index}.take(IMPORT_AUDIT_LATEST_LIMIT),
         report.rejected.groupingBy{sourceImportReasonCategory(it.reason)}.eachCount())
 }

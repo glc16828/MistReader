@@ -87,7 +87,15 @@ data class Provider(val rules: Map<String, String>, val active: Boolean = false,
     val name get() = this["bookSourceName"]
     val host get() = this["bookSourceUrl"]
     val legacyRemoteIdentity get() = listOf(name, host, this["ruleSearchUrl"]).joinToString("|")
-    val remoteIdentity get() = "$name|$host|rules-v2:${sourceRuleIdentity(this)}"
+    @Transient @Volatile private var cachedRemoteIdentity:String?=null
+    val remoteIdentity:String get() {
+        cachedRemoteIdentity?.let{return it}
+        return "$name|$host|rules-v2:${sourceRuleIdentity(this)}".also{cachedRemoteIdentity=it}
+    }
+    internal fun withCurrentRemoteId():Provider {
+        val identity=remoteIdentity
+        return copy(stableId=identity).also { it.cachedRemoteIdentity=identity }
+    }
     // Subscription updates may replace a search rule. Retain the local identity only
     // within the exact same named website; never accept arbitrary remote IDs.
     val id get() = stableId?.takeIf { validStableSourceId(it) } ?: legacyRemoteIdentity
@@ -99,11 +107,16 @@ data class Provider(val rules: Map<String, String>, val active: Boolean = false,
         if(raw.trim() in explicitCurrentPageMarkers) "@pageUrl" else raw
     }
 
-    private fun identityIssue():String? = when {
-        isRetiredPlugin(this) -> "旧插件格式不支持，请使用雾漫原生图源"
-        name.isBlank() -> "缺少图源名称"
-        publicSourceWebsite(this)==null -> "仅支持不含凭据的公网 HTTP(S)"
-        else -> null
+    private fun identityIssue():String? {
+        identityCheck?.let{return it.issue}
+        val issue=when {
+            isRetiredPlugin(this) -> "旧插件格式不支持，请使用雾漫原生图源"
+            name.isBlank() -> "缺少图源名称"
+            publicSourceWebsite(this)==null -> "仅支持不含凭据的公网 HTTP(S)"
+            else -> null
+        }
+        identityCheck=CapabilityCheck(issue)
+        return issue
     }
 
     private fun ruleIssue(selected:List<String>):String? {
@@ -154,6 +167,7 @@ data class Provider(val rules: Map<String, String>, val active: Boolean = false,
      * Transient fields never enter exported/backup JSON. This avoids reparsing hundreds
      * of identical selectors each time import preview counts capabilities. */
     private data class CapabilityCheck(val issue:String?)
+    @Transient @Volatile private var identityCheck:CapabilityCheck?=null
     @Transient @Volatile private var searchCheck:CapabilityCheck?=null
     @Transient @Volatile private var readCheck:CapabilityCheck?=null
     @Transient @Volatile private var catalogCheck:CapabilityCheck?=null
@@ -181,6 +195,8 @@ data class Provider(val rules: Map<String, String>, val active: Boolean = false,
     val searchUsable:Boolean get()=searchUnsupportedReason==null
     val catalogUnsupportedReason:String? get() {
         catalogCheck?.let { return it.issue }
+        // Full read validation includes every required/optional catalog rule.
+        readCheck?.let { if(it.issue==null) { catalogCheck=CapabilityCheck(null);return null } }
         val issue=try {
             identityIssue() ?: ruleIssue(listOf("ruleChapterList","ruleContentUrl")+listOf("ruleChapterUrl","ruleChapterNextUrl").filter{this[it].trim() !in missingRuleMarkers})
         }catch(_:Exception){"目录规则格式无效"}
@@ -192,7 +208,7 @@ data class Provider(val rules: Map<String, String>, val active: Boolean = false,
     val discoveryUsable:Boolean get() {
         discoverCheck?.let { return it }
         val enabled=runCatching {
-            identityIssue()==null &&
+            rules.keys.any { it in discoveryUrlKeys } && identityIssue()==null &&
                 discoveryFeeds(if(active)this else copy(active=true)).isNotEmpty()
         }.getOrDefault(false)
         discoverCheck=enabled
@@ -515,7 +531,29 @@ private val valueOrPageAlias=Regex("(?is)^(.{1,4096}?)@js:\\s*result\\s*\\?\\s*r
 // escaped expression or second instruction can reach this rewrite.
 private val staticHeaderAlias=Regex("(?is)^(.{1,4096}?)<js>\\s*result\\s*\\+\\s*'(@header:\\{[^'\\r\\n]{1,4096}\\})'\\s*;?\\s*</js>$")
 
-private fun parseRule(input: String): RuleSpec {
+/** Pure parsing and selector syntax results are reused only inside one import's
+ * worker thread. No cross-import/global source or credential cache. A failed
+ * validation is never memoized, and URL/method/host checks stay per Provider. */
+private class ImportSyntaxMemo {
+    val rules=HashMap<String,RuleSpec>()
+    val selectors=HashSet<String>()
+}
+private val importSyntaxMemo=ThreadLocal<ImportSyntaxMemo?>()
+internal fun <T> withImportSyntaxMemo(block:()->T):T {
+    val previous=importSyntaxMemo.get()
+    if(previous!=null)return block()
+    importSyntaxMemo.set(ImportSyntaxMemo())
+    return try{block()}finally{importSyntaxMemo.remove()}
+}
+private fun parseRule(input:String):RuleSpec {
+    val memo=importSyntaxMemo.get() ?: return parseRuleUncached(input)
+    memo.rules[input]?.let{return it}
+    val result=parseRuleUncached(input)
+    if(input.length<=4096&&memo.rules.size<512)memo.rules[input]=result
+    return result
+}
+
+private fun parseRuleUncached(input: String): RuleSpec {
     require(input.length <= 65536) { "规则过长" }
     var raw=compileNativeAlias(input).trim()
     val warnings=mutableListOf<String>()
@@ -992,7 +1030,10 @@ internal fun stableRulesFingerprint(rules: Map<String,String>):String {
     val digest=java.security.MessageDigest.getInstance("SHA-256")
     fun field(text:String) {
         val bytes=text.toByteArray(Charsets.UTF_8)
-        digest.update(java.nio.ByteBuffer.allocate(4).putInt(bytes.size).array());digest.update(bytes)
+        // Same big-endian, length-framed digest without allocating a ByteBuffer per field.
+        val size=bytes.size
+        digest.update((size ushr 24).toByte());digest.update((size ushr 16).toByte())
+        digest.update((size ushr 8).toByte());digest.update(size.toByte());digest.update(bytes)
     }
     for((key,value) in rules.toSortedMap()) { field(key);field(value) }
     val hex="0123456789abcdef"
@@ -1105,11 +1146,23 @@ private fun parseJsonFilter(raw:String):SafeJsonFilter {
 
 private val literalAttributeMatch=Regex("""\[\s*[A-Za-z0-9_:-]{1,64}\s*~=\s*(?:[A-Za-z0-9_-]{1,64}|'[A-Za-z0-9_-]{1,64}'|"[A-Za-z0-9_-]{1,64}")\s*\]""")
 
-internal fun validateSelection(raw: String) {
+private val selectionFilterMarker=Regex("""\[\?\(""")
+private val forbiddenSelectorRegex=Regex("""(?i):matches(?:Own|WholeText|WholeOwnText)?\s*\(|\[.*?~=""")
+
+internal fun validateSelection(raw:String) {
+    val memo=importSyntaxMemo.get()
+    if(memo!=null && raw in memo.selectors)return
+    validateSelectionUncached(raw)
+    if(raw.length<=4096&&memo!=null&&memo.selectors.size<512)memo.selectors.add(raw)
+}
+
+private fun validateSelectionUncached(raw: String) {
     if (raw.isBlank() || raw.trim() in listOf("\"\"", "''")) return
     // Structured declarations may appear in explicit top-level alternatives.
     // Split only at the same outer expression boundaries as ordinary Rules.values.
-    val structuredParts=splitOuter(raw.removePrefix("-"),listOf("||","|","&&","&"))
+    val structuredParts=if(raw.contains("@data:",true)||raw.contains("@nodes:",true)||
+        raw.contains(NATIVE_VALUE_PREFIX,true)||raw.contains(PIPELINE_PREFIX,true))
+        splitOuter(raw.removePrefix("-"),listOf("||","|","&&","&")) else emptyList()
     if(structuredParts.any { structuredRulePrefix(it.trim()) || it.trim().startsWith(NATIVE_VALUE_PREFIX,true) || it.trim().startsWith(PIPELINE_PREFIX,true) }) {
         require(raw.length<=4096 && structuredParts.size<=32) { "声明式分支过长" }
         if(structuredParts.size>1) {
@@ -1131,14 +1184,14 @@ internal fun validateSelection(raw: String) {
     val getRemoved = getVariable.replace(raw, "")
     require(!getRemoved.contains("@get:", true)) { "未知变量格式" }
     require(!getRemoved.contains("@put:", true)) { "变量声明必须在规则末尾" }
-    for(filter in Regex("""\[\?\(""").findAll(raw)) {
+    for(filter in selectionFilterMarker.findAll(raw)) {
         val finish=jsonBracketEnd(raw,filter.range.first)
         parseJsonFilter(raw.substring(filter.range.first+1,finish).trim())
     }
     // Java/jsoup matching accepts only literal alphanumeric attribute regex here.
     // All other selector regex remains disabled; use bounded RE2/J instead.
     val noLiteralAttrs=literalAttributeMatch.replace(raw,"")
-    require(!Regex("(?i):matches(?:Own|WholeText|WholeOwnText)?\\s*\\(|\\[.*?~=").containsMatchIn(noLiteralAttrs)) {
+    require(!forbiddenSelectorRegex.containsMatchIn(noLiteralAttrs)) {
         "选择器内嵌正则暂不支持，请使用独立替换规则"
     }
     // Validate the simple replacement syntax early; malformed regex never reaches composition.

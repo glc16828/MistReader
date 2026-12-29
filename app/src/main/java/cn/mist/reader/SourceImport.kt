@@ -225,7 +225,9 @@ private fun format(o: JsonObject): String = when {
     else -> "未知格式"
 }
 
-internal fun importSourceBatch(text: String): SourceImportBatch {
+internal fun importSourceBatch(text:String):SourceImportBatch = withImportSyntaxMemo { importSourceBatchUncached(text) }
+
+private fun importSourceBatchUncached(text: String): SourceImportBatch {
     val root=runCatching { boundedSourceJson(text) }.getOrElse {
         if(it is java.util.concurrent.CancellationException)throw it
         return SourceImportBatch(emptyList(), listOf(SourceImportIssue(1,"","未知格式","非 JSON 明文；不支持专用编码或脚本文件")),0,0,0)
@@ -242,6 +244,7 @@ internal fun importSourceBatch(text: String): SourceImportBatch {
     val itemIndices=mutableMapOf<String,Int>()
     val issues=mutableListOf<SourceImportIssue>()
     var duplicates=0
+    val declarationSafety=SourceDeclarationSafetyMemo()
     nodes.forEachIndexed { i, node ->
         if(Thread.currentThread().isInterrupted) throw java.util.concurrent.CancellationException("已取消转换")
         if(!node.isJsonObject) {
@@ -274,7 +277,7 @@ internal fun importSourceBatch(text: String): SourceImportBatch {
                 else -> error("未知格式或专用脚本，需手动适配")
             }
             require(!isRetiredPlugin(rawProvider)){"插件格式已停用；请使用雾漫原生图源"}
-            val safe=sanitizeImportedProvider(rawProvider)
+            val safe=sanitizeImportedProvider(rawProvider,declarationSafety)
             // Retain a non-sensitive capability note even when legacy login fields
             // were stripped. Public rules can still be verified independently.
             val declaresLogin=listOfNotNull(obj,obj.obj("rules"),obj.obj("config")).any{ candidate->
@@ -289,15 +292,16 @@ internal fun importSourceBatch(text: String): SourceImportBatch {
                 val previous=safe["bookSourceComment"].take(1000).takeUnless{Provider.unsafe.containsMatchIn(it)}.orEmpty()
                 safe.copy(rules=safe.rules+("bookSourceComment" to listOf(previous,note).filter{it.isNotBlank()}.distinct().joinToString("\n")))
             }else safe
-            require(sanitized.name.length in 1..256 && !Provider.unsafe.containsMatchIn(sanitized.name) && sanitized.host.length in 1..4096 && sanitized.validStableSourceId(sanitized.remoteIdentity)) { "图源身份或长度无效" }
-            val p=sanitized.copy(stableId=sanitized.remoteIdentity)
+            val identity=sanitized.remoteIdentity
+            require(sanitized.name.length in 1..256 && !Provider.unsafe.containsMatchIn(sanitized.name) && sanitized.host.length in 1..4096 && sanitized.validStableSourceId(identity)) { "图源身份或长度无效" }
+            val p=sanitized.withCurrentRemoteId()
             require(p.canEnable) {
                 val searchReason=p.searchUnsupportedReason
                 val discoverReason="未提供可用的推荐规则，请检查推荐地址、列表、标题与链接"
                 val readReason=p.readUnsupportedReason
                 listOfNotNull(searchReason,discoverReason,readReason?.takeUnless { it==searchReason }).distinct().joinToString("；").ifBlank { "未提供可用的目录或搜索规则" }
             }
-            val old=accepted[p.remoteIdentity]
+            val old=accepted[identity]
             if(old!=null) {
                 duplicates++
                 // Prefer the fully usable, more capable declaration over an incomplete
