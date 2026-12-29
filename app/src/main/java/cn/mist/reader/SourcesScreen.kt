@@ -785,7 +785,7 @@ private fun SourceListRow(
         AnimatedVisibility(visible=swipeOpen&&!selecting,
             enter=if(reduced)EnterTransition.None else expandVertically(),
             exit=if(reduced)ExitTransition.None else shrinkVertically()){
-            Column(Modifier.fillMaxWidth().padding(horizontal=5.dp,bottom=4.dp)){
+            Column(Modifier.fillMaxWidth().padding(start=5.dp,end=5.dp,bottom=4.dp)){
                 HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant.copy(.3f))
                 Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
                     SourceAction(Icons.Rounded.CheckCircleOutline,"选择",Modifier.weight(1f),action=onLongPress)
