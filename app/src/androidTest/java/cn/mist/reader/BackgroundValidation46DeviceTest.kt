@@ -96,7 +96,7 @@ class BackgroundValidation46DeviceTest {
                 activity.onActivity{host->
                     host.lib.cancelSourceTests()
                     host.lib.sourceHealthProbeOverride=null
-                    host.lib.setSmartSourceValidation(oldSmart)
+                    host.lib.changeSmartSourceValidation(oldSmart)
                     host.lib.deleteSources(host.lib.providers.filter{it.name.startsWith(prefix)}.mapTo(hashSetOf()){it.id})
                 }
             }

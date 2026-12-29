@@ -200,6 +200,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         private set
     var smartSourceValidation by mutableStateOf(prefs.getBoolean("smartSourceValidation",true))
         private set
+        private set
     var categories by mutableStateOf(decode<String>(prefs.getString("categories", "[]")!!))
         private set
     var bookMeta by mutableStateOf(decodeValue<Map<String, BookMeta>>(prefs.getString("bookMeta", "{}"), emptyMap()))
@@ -1127,7 +1128,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         host.bars()
         scheduleBackup()
     }
-    fun setSmartSourceValidation(value:Boolean) {
+    fun changeSmartSourceValidation(value:Boolean) {
         smartSourceValidation=value
         prefs.edit().putBoolean("smartSourceValidation",value).apply()
         scheduleBackup()

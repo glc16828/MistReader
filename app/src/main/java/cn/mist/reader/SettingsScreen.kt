@@ -194,7 +194,7 @@ internal fun ReadingSettings43(l:Library) {
         }
         if(l.screen!=Screen.Reader)SettingsGroup("图源"){
             SettingsToggle("智能校验",Icons.Outlined.FactCheck,l.smartSourceValidation,
-                "导入新增图源后自动后台校验",change=l::setSmartSourceValidation)
+                "导入新增图源后自动后台校验",change=l::changeSmartSourceValidation)
         }
     }
 }
