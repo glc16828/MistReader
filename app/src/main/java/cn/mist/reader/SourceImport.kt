@@ -14,11 +14,29 @@ data class SourceImportBatch(
 ) {
     val total get() = accepted.size + rejected.size + duplicateCount
     val fullNative get() = accepted.size - catalogOnly - searchOnly
-    fun summary(existing: List<Provider>): String {
-        val identities = existing.map { it.remoteIdentity }.toSet()
-        val existingDuplicates = accepted.count { it.remoteIdentity in identities }
-        return "读取 $total 条 · 新增 ${accepted.size-existingDuplicates} · 重复 ${existingDuplicates+duplicateCount} · 完整 $fullNative · 仅目录 $catalogOnly · 仅搜索 $searchOnly · 跳过 ${rejected.size}"
+    fun mergePlan(existing:List<Provider>):SourceImportMergePlan {
+        val identities=existing.mapTo(hashSetOf()){it.remoteIdentity}
+        val additions=accepted.filterNot{it.remoteIdentity in identities}
+        val all=(existing+additions).distinctBy{it.remoteIdentity}
+        val bySite=all.groupingBy{it.name to it.host}.eachCount()
+        val variants=mutableListOf<Provider>()
+        val suspected=mutableListOf<Provider>()
+        val suspectedCounts=all.filter{(bySite[it.name to it.host]?:0)>1}.groupingBy(::suspectedSourceKey).eachCount()
+        for(p in additions){
+            if((bySite[p.name to p.host]?:0)<=1)continue
+            if((suspectedCounts[suspectedSourceKey(p)]?:0)>1)suspected+=p else variants+=p
+        }
+        return SourceImportMergePlan(additions,accepted.size-additions.size,duplicateCount,
+            variants,rejected.size,suspected)
+
     }
+    fun summary(existing: List<Provider>): String = mergePlan(existing).summary(total)
+
+}
+
+data class SourceImportMergePlan(val additions:List<Provider>,val existingDuplicates:Int,
+    val fileDuplicates:Int,val variants:List<Provider>,val incompatible:Int,val suspected:List<Provider> = emptyList()) {
+    fun summary(total:Int)="读取 $total 条 · 新增 ${additions.size} · 库内重复 $existingDuplicates · 文件内重复 $fileDuplicates · 疑似同站版本 ${suspected.size} · 同站同名变体 ${variants.size} · 不兼容 $incompatible"
 }
 
 /** Default new imports are native-read only. A separate explicit UI opt-in
@@ -97,8 +115,9 @@ private fun mapSelector(raw: String): String {
 /** Canonicalize only supported legacy selector idioms, not source identities, URLs, or plugins.
  * Untranslated expressions retain their field-specific incompatibility for static diagnostics. */
 private fun normalizeFlatRules(fields:MutableMap<String,String>):MutableMap<String,String> {
+    val selectorAliases=editableSourceAliases.filterKeys{it.startsWith("rule")&&it!="ruleSearchUrl"}.values.flatten().toSet()
     for(key in fields.keys.toList()) {
-        if(key.startsWith("rule") && key !in discoveryAddresses &&
+        if((key.startsWith("rule")||key in selectorAliases) && key !in discoveryAddresses &&
             key !in setOf("ruleSearchUrl","ruleSearchMethod","ruleSearchBody","ruleSearchContentType","ruleBookContentDecoder"))
             fields[key]=compileNativeAlias(fields.getValue(key))
     }

@@ -78,9 +78,9 @@ internal fun planSubscriptionUpdate(
     for (source in fresh) {
         val identity = source.remoteIdentity
         val site = source.name to source.host
-        val exactMember=previousByRemote[identity] ?: previousBySite[site]?.singleOrNull()?.takeIf{
+        val exactMember=previousByRemote[identity] ?: previousBySite[site]?.filter{
             byLocal[it.localId]?.remoteIdentity==identity
-        }
+        }?.singleOrNull()
         val oldMember = (exactMember ?: previousBySite[site]?.singleOrNull()
             ?.takeIf { incomingBySite[site]?.size == 1 && it.remoteId !in matched &&
                 !isRetiredPlugin(source) &&
@@ -98,7 +98,7 @@ internal fun planSubscriptionUpdate(
             continue
         }
         val localId = old?.id ?: oldMember?.localId?.takeIf { source.validStableSourceId(it) && byLocal[it]==null } ?: allocateSourceLocalId(source,byLocal)
-        val next = retainLocalSourcePresentation(source,old).copy(
+        val next = if(old!=null&&sameEffectiveSourceRules(old.rules,source.rules))old else retainLocalSourcePresentation(source,old).copy(
             active = old?.active ?: true,
             stableId = localId.takeIf { source.validStableSourceId(it) },
         )

@@ -166,6 +166,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         private set
     private var updateJob: Job? = null
     private var backupJob: Job? = null
+    private val backupLock=Mutex()
     private var historySaveJob: Job? = null
     private var historyDirty=false
     private var historyRevision=0L
@@ -174,7 +175,9 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 key in portablePreferenceKeys)) scheduleBackup()
     }
     private var searchGeneration = 0
-    private val exhaustedSources = mutableSetOf<String>()
+    private val sourceSearchPages = mutableMapOf<String,SourceSearchProgress>()
+    var canSearchMore by mutableStateOf(false)
+        private set
     private var sourceReadBlocked=false
     private var downloadRevision=0L
     private var downloadCommittedRevision=0L
@@ -260,7 +263,12 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     // SAF tree and document URIs belong to this device and must not be exported.
     var backupFolder by mutableStateOf(prefs.getString("backupFolderUri","").orEmpty())
         private set
-    var lastBackupAt by mutableLongStateOf(prefs.getLong("lastBackupAt",0L))
+    var lastBackupAt by mutableLongStateOf(prefs.getLong("localBackupAt",0L))
+        private set
+    var lastExternalBackupAt by mutableLongStateOf(prefs.getLong("externalBackupAt",0L))
+        private set
+    var backupFailure by mutableStateOf("")
+        private set
         private set
     var wifiOnly by mutableStateOf(prefs.getBoolean("wifiOnly", false))
         private set
@@ -342,6 +350,8 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     private val terminalImageFailures=mutableSetOf<String>()
     private var terminalImageAccessBlocked=false
     var transfer: Job? = null
+    private val resumeTransfer=DownloadResumeBarrier()
+    private var transferTaskId:String?=null
     var progress by mutableStateOf("")
     var importing by mutableStateOf(false)
     var sourceImportPhase by mutableStateOf("")
@@ -369,7 +379,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
             val loaded=withContext(writes) {
                 var warning=""
                 val items=try {
-                    val raw=providerFile.openRead().use { readLimit(it,48_000_000) }
+                    val raw=providerFile.openRead().use { readLimit(it,SOURCE_STORAGE_LIMIT) }
                     try {
                         validatedProviderRecords(com.google.gson.JsonParser.parseString(String(raw,Charsets.UTF_8)).asJsonArray)
                     } catch(e:Exception) {
@@ -399,7 +409,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 val pending=SourceHealthPersistence.get(sourceHealthFile.baseFile.path)
                 if(pending!=null)return@withContext matchingSourceHealth(pending,loaded.first)
                 try {
-                    val raw=sourceHealthFile.openRead().use { readLimit(it,48_000_000) }
+                    val raw=sourceHealthFile.openRead().use { readLimit(it,SOURCE_STORAGE_LIMIT) }
                     runCatching { validatedSourceHealth(raw.toString(Charsets.UTF_8),loaded.first) }.getOrElse {
                         // Diagnostics are reconstructible; preserve corrupt original separately.
                         runCatching { File(files,"source-health-recovery-${System.currentTimeMillis()}.json").writeBytes(raw) }
@@ -416,7 +426,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
             subscriptions = withContext(writes) {
                 try {
                     subscriptionFile.openRead().use {
-                        validatedSubscriptions(String(readLimit(it,48_000_000),Charsets.UTF_8))
+                        validatedSubscriptions(String(readLimit(it,SOURCE_STORAGE_LIMIT),Charsets.UTF_8))
                     }
                 } catch (e:java.io.FileNotFoundException) {
                     subscriptionReadBlocked=subscriptionFile.baseFile.exists() ||
@@ -431,7 +441,8 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
             try { migrate() }
             catch(e:CancellationException) { throw e }
             catch(e:Exception) { notify("旧版迁移暂不可用，已保留原始记录") }
-            queue = queue.filterNot { task -> saved.any { it.book.id == task.book.id && chapterKey(it.chapter) == chapterKey(task.chapter) } }
+            migrateBookOwnership48()
+            queue = queue.filterNot { task -> saved.any { sameOwnedBook(it.book,task.book) && chapterKey(it.chapter) == chapterKey(task.chapter) } }
             saveQueue()
             ready = true
             maybeResumeStartup()
@@ -443,6 +454,36 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 if (updateFrequency > 0 && wifiConnected(host)) maybeUpdateShelf()
             }
         }
+    }
+
+    private suspend fun migrateBookOwnership48(){
+        val oldBooks=shelf+retainedLocalBooks+history.map{it.book}+marks.map{it.book}+saved.map{it.book}+queue.map{it.book}
+        val aliases=uniquelyOwnedLegacyIds(oldBooks)
+        if(oldBooks.none{canonicalOwnedBook(it)!=it})return
+        val books=shelf.map(::canonicalOwnedBook).distinctBy{it.sid to it.id}
+        val local=retainedLocalBooks.map(::canonicalOwnedBook)
+        val recent=history.map{it.copy(book=canonicalOwnedBook(it.book))}
+        val bookmarks=marks.map{it.copy(book=canonicalOwnedBook(it.book))}
+        val downloads=saved.map{it.copy(book=canonicalOwnedBook(it.book))}
+        val tasks=queue.map{it.copy(book=canonicalOwnedBook(it.book))}
+        val metadata=migrateOwnedValues(bookMeta,aliases)
+        val coverMap=decodeValue<Map<String,String>>(prefs.getString("shelfCoverOverrides","{}"),emptyMap())
+        val covers=migrateOwnedValues(coverMap,aliases)
+        val scrolls=migratedOwnedScrolls(prefs.getString("reader.scrolls","[]")?:"[]",aliases,
+            history+marks+saved.map{Spot(it.book,it.chapter,0,it.count)})
+        // One preference transaction; no download file or cover is moved or deleted.
+        val ok=withContext(writes){
+            prefs.edit().putString("shelf",gson.toJson(books)).putString("retainedLocalBooks",gson.toJson(local))
+                .putString("recent",gson.toJson(recent)).putString("marks",gson.toJson(bookmarks))
+                .putString("saved",gson.toJson(downloads)).putString("downloadQueue",gson.toJson(tasks))
+                .putString("bookMeta",gson.toJson(metadata)).putString("shelfCoverOverrides",gson.toJson(covers))
+                .putString("reader.scrolls",scrolls).commit()
+        }
+        if(ok){
+            shelf=books;retainedLocalBooks=local;history=recent;historySavedSnapshot=recent
+            marks=bookmarks;saved=downloads;queue=tasks;bookMeta=metadata
+            reloadOwnedCovers(this)
+        }else notify("旧阅读记录归属升级暂未保存，原文件仍保留")
     }
 
     fun toggle(key: String, on: Boolean) {
@@ -461,7 +502,8 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         results = emptyList()
         reports = emptyList()
         searchPage = 0
-        exhaustedSources.clear()
+        sourceSearchPages.clear()
+        canSearchMore=false
     }
 
     private fun installSourceState(next: List<Provider>, reasons: Map<String, String?>) {
@@ -600,7 +642,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 val known = durableSourceReasons
                 val result = withContext(writes + NonCancellable) {
                     val checked = validateSources(transform(old), old, known)
-                    writeAtomic(providerFile, checked.first)
+                    if(checked.first!=old)writeAtomic(providerFile, checked.first)
                     checked
                 }
                 pruneDurableHealth(old,result.first)
@@ -794,20 +836,20 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
             var changedBooks=0
             var successes=0
             fun failure(b:Book,reason:String){
-                if(shelf.any{it.id==b.id}&&!incognito)shelfUpdateFailures=shelfUpdateFailures+(b.id to reason)
+                if(shelf.any{sameOwnedBook(it,b)}&&!incognito)shelfUpdateFailures=shelfUpdateFailures+(b.id to reason)
             }
             try{
                 for(b in snapshot){
                     ensureActive()
                     if(incognito||(automatic&&(!wifiConnected(host)||screen==Screen.Reader)))break
                     try{
-                        if(shelf.none{it.id==b.id})continue
+                        if(shelf.none{sameOwnedBook(it,b)})continue
                         val provider=eligibleProvider(b)
                         if(provider==null){failure(b,"图源已删除、停用或不支持阅读");continue}
                         val data=withTimeoutOrNull(18_000L){network{SourceRouter.catalog(provider,b)}}
                         if(data==null){failure(b,"连接超时");continue}
                         if(providers.none{it.id==provider.id&&it.active&&it.rules==provider.rules}||
-                            shelf.none{it.id==b.id}||incognito){
+                            shelf.none{sameOwnedBook(it,b)}||incognito){
                             failure(b,"检查期间图源或收藏发生变化");continue
                         }
                         if(noteCatalog(data.first,data.second)>0)changedBooks++
@@ -966,7 +1008,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         val originalPage=pos
         val originalOffset=scrollOffset
         val originalCount=pages.size.takeIf { it>0 } ?: history
-            .find { it.book.id==original.id && chapterKey(it.chapter)==chapterKey(oldChapters.getOrNull(originalPart) ?: Chapter("")) }
+            .find { sameOwnedBook(it.book,original) && chapterKey(it.chapter)==chapterKey(oldChapters.getOrNull(originalPart) ?: Chapter("")) }
             ?.total ?: 0
         val originalChapter=oldChapters.getOrNull(originalPart)
         val generation=++loadingGeneration
@@ -1011,7 +1053,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 } else null
                 val preserveReaderPosition=mappedReaderChapter!=null && mappedReaderChapter==equivalent
                 val mappedReaderPages=if(mappedReaderChapter!=null) {
-                    val local=saved.find{it.book.id==book.id && chapterKey(it.chapter)==chapterKey(mappedReaderChapter)}
+                    val local=saved.find{sameOwnedBook(it.book,book) && chapterKey(it.chapter)==chapterKey(mappedReaderChapter)}
                     val items=if(local!=null) List(local.count){"/local/"+local.folder+"/"+it}
                         else network { SourceRouter.pages(provider,book,mappedReaderChapter) }
                     require(items.isNotEmpty()) {"目标图源没有画页，已保留原阅读页"}
@@ -1036,9 +1078,9 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 require(providers.any { it.id==provider.id && it.active && it.rules==provider.rules }) {
                     "目标图源已更改，已保留原阅读页"
                 }
-                val oldProgress=history.find { it.book.id==original.id }
+                val oldProgress=history.find { sameOwnedBook(it.book,original) }
                 val progress=oldProgress?.let { spot -> match(spot.chapter)?.let { spot.copy(book=book,chapter=it) } }
-                val transferredMarks=marks.filter { it.book.id==original.id }.mapNotNull { spot ->
+                val transferredMarks=marks.filter { sameOwnedBook(it.book,original) }.mapNotNull { spot ->
                     match(spot.chapter)?.let { spot.copy(book=book,chapter=it) }
                 }
                 val oldMeta=bookMeta[original.id]?.takeIf{sameWork}
@@ -1047,10 +1089,10 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 val known=newChapters.map(::chapterKey).toSet()
                 val newMeta=mergeMigratedMeta(oldMeta,bookMeta[book.id],transferredRead,known)
                 // Keep old records and downloads; migrate progress only by an exact, unambiguous chapter title.
-                val nextShelf=if(sameWork && shelf.any { it.id==original.id }) (listOf(book)+shelf).distinctBy { it.id } else shelf
-                val nextHistory=if(progress!=null && history.none { it.book.id == book.id })
-                    (listOf(progress)+history).sortedByDescending { it.time }.distinctBy { it.book.id }.take(100) else history
-                val nextMarks=(marks+transferredMarks).distinctBy { Triple(it.book.id,chapterKey(it.chapter),it.page) }
+                val nextShelf=if(sameWork && shelf.any { sameOwnedBook(it,original) }) (listOf(book)+shelf).distinctBy { it.id } else shelf
+                val nextHistory=if(progress!=null && history.none { sameOwnedBook(it.book,book) })
+                    (listOf(progress)+history).sortedByDescending { it.time }.distinctBy { it.book.sid to it.book.id }.take(100) else history
+                val nextMarks=(marks+transferredMarks).distinctBy { Triple(it.book.sid to it.book.id,chapterKey(it.chapter),it.page) }
                 val nextMeta=if(sameWork)bookMeta+(book.id to newMeta) else bookMeta
                 if(!incognito) {
                     // No suspend between validation and UI commit. A cancelled or stale probe
@@ -1202,9 +1244,13 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
 
     fun readerPrefsChanged() { scheduleBackup() }
 
-    private fun recordBackupSaved() {
+    private fun recordLocalBackupSaved() {
         lastBackupAt=System.currentTimeMillis()
-        prefs.edit().putLong("lastBackupAt",lastBackupAt).apply()
+        prefs.edit().putLong("localBackupAt",lastBackupAt).apply()
+    }
+    private fun recordExternalBackupSaved() {
+        lastExternalBackupAt=System.currentTimeMillis()
+        prefs.edit().putLong("externalBackupAt",lastExternalBackupAt).apply()
     }
     fun changeBackupFolder(uri:Uri) {
         try {
@@ -1215,7 +1261,9 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
             val previous=backupFolder
             backupFolder=uri.toString()
             if(previous!=backupFolder){
-                prefs.edit().putString("backupFolderUri",backupFolder).remove("automaticBackupDocumentUri").apply()
+                prefs.edit().putString("backupFolderUri",backupFolder).remove("automaticBackupDocumentUri")
+                    .remove("previousBackupDocumentUri").remove("externalBackupAt").apply()
+                lastExternalBackupAt=0L
                 // Release only this app's superseded backup tree permission.
                 if(previous.isNotBlank())runCatching {resolver.releasePersistableUriPermission(Uri.parse(previous),flags)}
             }
@@ -1226,40 +1274,42 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     fun useDefaultBackupFolder() {
         val previous=backupFolder
         backupFolder=""
-        prefs.edit().remove("backupFolderUri").remove("automaticBackupDocumentUri").apply()
+        prefs.edit().remove("backupFolderUri").remove("automaticBackupDocumentUri")
+            .remove("previousBackupDocumentUri").remove("externalBackupAt").apply()
+        lastExternalBackupAt=0L
         if(previous.isNotBlank())runCatching {
             host.contentResolver.releasePersistableUriPermission(Uri.parse(previous),
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
         }
         scheduleBackup()
     }
-    private fun writeFolderBackup(tree:Uri,snapshot:ReaderBackup,automatic:Boolean,existing:Uri?):Uri {
+    private fun belongsToBackupTree(tree:Uri,target:Uri):Boolean =
+        target.scheme=="content" && target.authority==tree.authority &&
+            runCatching{DocumentsContract.getTreeDocumentId(target)==DocumentsContract.getTreeDocumentId(tree)}.getOrDefault(false)
+
+    private fun writeFolderBackup(tree:Uri,bytes:ByteArray,automatic:Boolean):Uri {
         val resolver=host.contentResolver
-        require(resolver.persistedUriPermissions.any{it.uri==tree&&it.isWritePermission&&it.isReadPermission})
+        require(resolver.persistedUriPermissions.any{it.uri==tree&&it.isWritePermission&&it.isReadPermission}) { "文件夹授权失效" }
         val folder=DocumentsContract.buildDocumentUriUsingTree(tree,DocumentsContract.getTreeDocumentId(tree))
-        val filename=if(automatic)"雾漫自动备份.json" else "雾漫备份-${System.currentTimeMillis()}.json"
-        val target=existing?.takeIf {
-            automatic&&it.scheme=="content"&&it.authority==tree.authority&&
-                runCatching{DocumentsContract.getTreeDocumentId(it)==DocumentsContract.getTreeDocumentId(tree)}.getOrDefault(false)
-        } ?: requireNotNull(DocumentsContract.createDocument(resolver,folder,"application/json",filename))
-        try {
-            requireNotNull(resolver.openOutputStream(target,"wt")).use{it.writer(Charsets.UTF_8).use{writer->gson.toJson(portableBackup(snapshot),writer)}}
-        } catch(e:Exception) {
-            if(existing==null||target!=existing)runCatching{DocumentsContract.deleteDocument(resolver,target)}
-            throw e
-        }
-        return target
+        val prefix=if(automatic)"雾漫自动备份" else "雾漫备份"
+        return verifiedBackupGeneration(
+            create={requireNotNull(DocumentsContract.createDocument(resolver,folder,"application/json",
+                "$prefix-${System.currentTimeMillis()}-${java.util.UUID.randomUUID()}.json"))},
+            write={target->requireNotNull(resolver.openOutputStream(target,"wt")).use{it.write(bytes)}},
+            verify={target->requireNotNull(resolver.openInputStream(target)).use{verifyBackupBytes(it,bytes)}},
+            discard={target->DocumentsContract.deleteDocument(resolver,target)}
+        )
     }
     fun exportBackupToFolder() {
         val location=backupFolder.takeIf{it.isNotBlank()}?:return
         val snapshot=backupSnapshot()
         scope.launch {
             try {
-                withContext(Dispatchers.IO){writeFolderBackup(Uri.parse(location),snapshot,false,null)}
-                recordBackupSaved()
+                withContext(writes){writeFolderBackup(Uri.parse(location),boundedJsonBytes(portableBackup(snapshot),BACKUP_STORAGE_LIMIT),false)}
+                recordExternalBackupSaved()
                 notify("备份已保存（不含本地/下载漫画文件）")
             }catch(e:CancellationException){throw e}
-            catch(_:Exception){notify("备份失败，请重新选择备份位置")}
+            catch(e:Exception){notify("外部备份失败：${e.message ?: "请重新选择备份位置"}")}
         }
     }
 
@@ -1268,19 +1318,51 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         backupJob?.cancel()
         backupJob = scope.launch {
             delay(2000L)
-            val snapshot = backupSnapshot()
+            val snapshot=backupSnapshot()
             val location=backupFolder
-            val existing=prefs.getString("automaticBackupDocumentUri",null)?.let(Uri::parse)
-            try {
-                withContext(writes) { writeAtomic(AtomicFile(File(files, "library-backup.json")), portableBackup(snapshot)) }
-                recordBackupSaved()
-                if(location.isNotBlank()){
-                    // Always retain the atomic local fallback if an external provider fails.
-                    val target=withContext(writes){writeFolderBackup(Uri.parse(location),snapshot,true,existing)}
-                    if(location==backupFolder)prefs.edit().putString("automaticBackupDocumentUri",target.toString()).apply()
+            // Do not leave a committed generation unrecorded if a new preference
+            // change cancels the debounce job during a blocking SAF write.
+            withContext(NonCancellable) { backupLock.withLock {
+                val bytes=try {
+                    withContext(writes){boundedJsonBytes(portableBackup(snapshot),BACKUP_STORAGE_LIMIT)}
+                } catch(e:Exception) {
+                    backupFailure="本机备份失败：${e.message ?: "数据无法保存"}"
+                    notify(backupFailure);return@withLock
                 }
-            } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { notify("自动备份未完整保存，请检查位置") }
+                try {
+                    withContext(writes){writeAtomicBytes(AtomicFile(File(files,"library-backup.json")),bytes,BACKUP_STORAGE_LIMIT)}
+                    recordLocalBackupSaved()
+                    backupFailure=""
+                } catch(e:Exception) {
+                    backupFailure="本机备份失败：${e.message ?: "请检查存储空间"}"
+                    notify(backupFailure);return@withLock
+                }
+                if(location.isNotBlank() && location==backupFolder && autoBackup) {
+                    try {
+                        val tree=Uri.parse(location)
+                        val target=withContext(writes){writeFolderBackup(tree,bytes,true)}
+                        if(location==backupFolder) {
+                            val current=prefs.getString("automaticBackupDocumentUri",null)
+                            val retired=prefs.getString("previousBackupDocumentUri",null)
+                            // Commit the pointer first. Keep current as previous; only
+                            // retire the oldest app-tracked generation after commit.
+                            val at=System.currentTimeMillis()
+                            check(prefs.edit().putString("automaticBackupDocumentUri",target.toString())
+                                .putString("previousBackupDocumentUri",current).putLong("externalBackupAt",at).commit()) { "无法记录外部备份" }
+                            lastExternalBackupAt=at
+                            if(retired!=null && retired!=current && retired!=target.toString()){
+                                val old=Uri.parse(retired)
+                                if(belongsToBackupTree(tree,old))withContext(writes){
+                                    runCatching{DocumentsContract.deleteDocument(host.contentResolver,old)}
+                                }
+                            }
+                        }
+                    } catch(e:Exception) {
+                        backupFailure="外部备份失败（本机备份已保存）：${e.message ?: "请检查外部位置"}"
+                        notify(backupFailure)
+                    }
+                }
+            } }
         }
     }
 
@@ -1289,25 +1371,25 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         scope.launch {
             try {
                 withContext(Dispatchers.IO) {
-                    requireNotNull(host.contentResolver.openOutputStream(uri, "wt")) { "无法打开备份文件" }.use {
-                        it.writer().use { writer -> gson.toJson(portableBackup(snapshot), writer) }
-                    }
+                    val bytes=boundedJsonBytes(portableBackup(snapshot),BACKUP_STORAGE_LIMIT)
+                    requireNotNull(host.contentResolver.openOutputStream(uri,"wt")){"无法打开备份文件"}.use{it.write(bytes)}
+                    requireNotNull(host.contentResolver.openInputStream(uri)).use{verifyBackupBytes(it,bytes)}
                 }
-                recordBackupSaved()
+                recordExternalBackupSaved()
                 notify("备份已保存（不含本地/下载漫画文件）")
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { notify("备份失败，请检查文件保存位置") }
+            catch (e: Exception) { notify("备份失败：${e.message ?: "请检查文件保存位置"}") }
         }
     }
 
     internal suspend fun previewBackup(uri: Uri?): BackupPreview = withContext(Dispatchers.IO) {
         val raw = if(uri != null) {
             requireNotNull(host.contentResolver.openInputStream(uri)) { "无法读取备份" }.use {
-                validatedBackup(String(readLimit(it, 24_000_000), Charsets.UTF_8))
+                validatedBackup(String(readLimit(it, BACKUP_STORAGE_LIMIT), Charsets.UTF_8))
             }
         } else {
             AtomicFile(File(files,"library-backup.json")).openRead().use {
-                validatedBackup(String(readLimit(it,24_000_000),Charsets.UTF_8))
+                validatedBackup(String(readLimit(it,BACKUP_STORAGE_LIMIT),Charsets.UTF_8))
             }
         }
         BackupPreview.of(raw)
@@ -1321,16 +1403,16 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         importing = true
         scope.launch {
             try {
-                val backup = withContext(Dispatchers.IO) { load() }
+                val backup = withContext(Dispatchers.IO) { normalizeOwnedBackup(load()) }
                 // Add/merge rather than remove existing data. Keep local books and downloads untouched.
                 val oldSnapshot = backupSnapshot()
                 val oldProviders = providers
                 val oldPreferences = prefs.all.toMap()
                 val restoredKeys=mutableSetOf("shelf","recent","marks","categories","bookMeta")
-                withContext(writes) { writeAtomic(AtomicFile(File(files, "before-restore.json")), portableBackup(oldSnapshot)) }
+                withContext(writes) { writeAtomic(AtomicFile(File(files, "before-restore.json")), portableBackup(oldSnapshot),BACKUP_STORAGE_LIMIT) }
                 val newShelf = (shelf + backup.shelf).distinctBy { it.id }
-                val newHistory = (history + backup.history).sortedByDescending { it.time }.distinctBy { it.book.id }.take(100)
-                val newMarks = (marks + backup.marks).distinctBy { Triple(it.book.id, chapterKey(it.chapter), it.page) }
+                val newHistory = (history + backup.history).sortedByDescending { it.time }.distinctBy { it.book.sid to it.book.id }.take(100)
+                val newMarks = (marks + backup.marks).distinctBy { Triple(it.book.sid to it.book.id, chapterKey(it.chapter), it.page) }
                 val newCats = (categories + backup.categories).distinct().take(100)
                 val newMetadata = (backup.metadata + bookMeta)
                 commitSources { old -> (backup.providers + old).associateBy { it.id }.values.toList() }
@@ -1438,7 +1520,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 file.path.startsWith(files.canonicalPath+File.separator) && file.isFile
             }.getOrDefault(false) else page.matches(Regex("p[0-2][0-3]\\.jpg"))
         }
-        val copy=saved.firstOrNull{it.book.id==book.id &&
+        val copy=saved.firstOrNull{sameOwnedBook(it.book,book) &&
             chapterKey(it.chapter)==chapterKey(spot.chapter) && it.count>0} ?: return false
         return runCatching {
             val file=File(files,copy.folder+"/"+spot.page.coerceIn(0,copy.count-1)).canonicalFile
@@ -1458,6 +1540,14 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
      * mode the transient session is the sole progress source. If its original
      * source is unavailable, keep the detail recovery route (e.g.换源). */
     fun readingSpotFor(book:Book):Spot?=collectionResumeSpot(book,history,incognito,sessionReadingSpot)
+
+    fun openDownloaded(download:Saved){
+        val book=download.book
+        val spot=collectionResumeSpot(book,history,incognito,sessionReadingSpot,download.chapter)
+            ?:Spot(book,download.chapter,0,download.count)
+        val offset=if(incognito && sessionReadingSpot==spot)sessionReadingOffset else null
+        open(book,true,true,spot,targetOffset=offset)
+    }
 
     fun openFavorite(book:Book) {
         val spot=readingSpotFor(book)
@@ -1498,11 +1588,11 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         saveHistory(forceRecord=true)
     }
 
-    fun saveHistory(lastVisiblePage: Int = pos,forceRecord:Boolean=false) {
+    fun saveHistory(lastVisiblePage: Int = pos,forceRecord:Boolean=false,terminalVisibleDecoded:Boolean=false) {
         if (screen!=Screen.Reader || actualReadingRequest!=requestId || actualReadingBook?.id!=current.id ||
             pages.isEmpty() || part !in chapters.indices) return
         val spot = Spot(current, chapters[part], pos.coerceIn(pages.indices), pages.size)
-        fun samePosition(old:Spot?)=old!=null && old.book.id==spot.book.id &&
+        fun samePosition(old:Spot?)=old!=null && sameOwnedBook(old.book,spot.book) &&
             chapterKey(old.chapter)==chapterKey(spot.chapter) && old.page==spot.page && old.total==spot.total
         if(incognito) {
             if(forceRecord || !samePosition(sessionReadingSpot))sessionReadingSpot=spot
@@ -1510,7 +1600,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
             return
         }
         if(forceRecord || !samePosition(history.firstOrNull())) {
-            history = (listOf(spot) + history.filterNot { it.book.id == current.id }).take(100)
+            history = (listOf(spot) + history.filterNot { sameOwnedBook(it.book,current) }).take(100)
             historyDirty=true;historyRevision++
             // Bound writes even while continuously scrolling; only real page changes
             // change the history list. Serialization happens off the UI thread.
@@ -1529,7 +1619,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 }
             }
         }
-        if (lastVisiblePage >= pages.lastIndex && chapterKey(chapters[part]) !in bookMeta[current.id]?.read.orEmpty())
+        if (terminalVisibleDecoded && lastVisiblePage >= pages.lastIndex && chapterKey(chapters[part]) !in bookMeta[current.id]?.read.orEmpty())
             markChapters(current, listOf(chapters[part]), true)
     }
 
@@ -1654,7 +1744,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     fun addLinkedFavorite(book:Book):Boolean{
         if(canonicalFavoriteUrl(book.url)==null||normalizedComicBook(book)==null||
             providers.none{it.id==book.sid&&it.active&&it.readUsable}){notify("图源已失效，请重新识别");return false}
-        if(shelf.any{it.id==book.id||it.sid==book.sid&&canonicalFavoriteUrl(it.url)==canonicalFavoriteUrl(book.url)}){
+        if(shelf.any{sameOwnedBook(it,book)||it.sid==book.sid&&canonicalFavoriteUrl(it.url)==canonicalFavoriteUrl(book.url)}){
             notify("已经收藏");return true
         }
         shelf=listOf(book)+shelf
@@ -1664,8 +1754,8 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
 
     fun favorite() {
         val b=current
-        if(shelf.any{it.id==b.id}) {
-            removeFavorites(setOf(b.id))
+        if(shelf.any{sameOwnedBook(it,b)}) {
+            removeFavorites(shelf.filter{sameOwnedBook(it,b)}.map{it.id}.toSet())
             notify("已移出收藏")
         }else{
             shelf=listOf(b)+shelf
@@ -1691,10 +1781,10 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 if(!removed){notify("本地副本删除失败");return@launch}
                 shelf=shelf.filterNot{it.id==b.id}
                 retainedLocalBooks=retainedLocalBooks.filterNot{it.id==b.id}
-                history=history.filterNot{it.book.id==b.id}
+                history=history.filterNot{sameOwnedBook(it.book,b)}
                 historyDirty=true;historyRevision++
                 if(sessionReadingSpot?.book?.id==b.id){sessionReadingSpot=null;sessionReadingOffset=0}
-                marks=marks.filterNot{it.book.id==b.id}
+                marks=marks.filterNot{sameOwnedBook(it.book,b)}
                 results=results.filterNot{it.id==b.id}
                 val collection=shelf; val local=retainedLocalBooks;val bookmarks=marks
                 flushHistory()
@@ -1717,7 +1807,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         val spot = Spot(current, chapters[part], pos, pages.size)
         val rest =
             marks.filterNot {
-                it.book.id == current.id && chapterKey(it.chapter) == chapterKey(spot.chapter) && it.page == pos
+                sameOwnedBook(it.book,current) && chapterKey(it.chapter) == chapterKey(spot.chapter) && it.page == pos
             }
         marks = if (rest.size == marks.size) listOf(spot) + marks else rest
         keep("marks", marks)
@@ -1805,7 +1895,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     fun websiteOnly(b:Book):Boolean = !b.local && b.pages==null && providers.any { it.id==b.sid && it.active && !it.readUsable }
     fun nativeResultAvailable(b:Book):Boolean = b.local || b.pages!=null ||
         providers.any{it.id==b.sid && it.active && it.readUsable} ||
-        saved.any{it.book.id==b.id && it.count>0}
+        saved.any{sameOwnedBook(it.book,b) && it.count>0}
     /** A smart switch verifies the destination, but never treats one decoded sample
      * as a full-chapter guarantee. Old shelf/history/downloads stay intact. The new
      * request records progress only when the actual Reader view decodes a page. */
@@ -1993,7 +2083,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         loading =
             scope.launch {
                 val local =
-                    saved.filter { it.book.id == b.id }.sortedBy { it.order }.map { it.chapter }
+                    saved.filter { sameOwnedBook(it.book,b) }.sortedBy { it.order }.map { it.chapter }
                 try {
                     when {
                         b.pages != null -> chapters = listOf(Chapter("全一话"))
@@ -2036,8 +2126,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
 
     fun resumeFrom(target: Spot? = null,directResume:Boolean=false,
                    targetOffset:Int?=null,restoreTargetOffset:Boolean=false) {
-        val r = target ?: if(incognito)sessionReadingSpot?.takeIf{it.book.id==current.id}
-            else history.find { it.book.id == current.id }
+        val r = target?.takeIf{sameOwnedBook(it.book,current)} ?: readingSpotFor(current)
         val i = chapters.indexOfFirst { r != null && chapterKey(it) == chapterKey(r.chapter) }
         if (target != null && i < 0) {
             notify("目录中没有该章节")
@@ -2081,13 +2170,13 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         val c = chapters[i]
         val visiblePart=if(keepPrevious)previousPart else i
         val oldCount=if(keepPrevious && previousPart==i)previousPages.size else
-            history.firstOrNull{it.book.id==b.id && chapterKey(it.chapter)==chapterKey(c)}?.total ?: 0
+            history.firstOrNull{sameOwnedBook(it.book,b) && chapterKey(it.chapter)==chapterKey(c)}?.total ?: 0
         fun mayRetryChapter(failure:Throwable)=readerSmartSwitch && !incognito && !offlineOnly &&
             providers.firstOrNull{it.id==b.sid}?.let(::smartSourceAllowed)==true && smartSwitchFailureAllowed(failure)
         loading =
             scope.launch {
                 try {
-                    val download = saved.find { it.book.id == b.id && chapterKey(it.chapter) == chapterKey(c) }
+                    val download = saved.find { sameOwnedBook(it.book,b) && chapterKey(it.chapter) == chapterKey(c) }
                     var proof:Pair<String,String>?=null
                     val items =
                         b.pages
@@ -2183,18 +2272,19 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         val gen = ++searchGeneration
         val append = more && activeQuery == word
         activeQuery = word
-        val page = if (append) searchPage + 1 else 1
+        
         if (!append) {
-            exhaustedSources.clear()
+            sourceSearchPages.clear()
             val sampleIds=stories.map { it.id }.toSet()
             results = (shelf+history.map { it.book }).distinctBy { it.id }
                 .filter { it.id !in sampleIds && nativeResultAvailable(it) && displayComicText(it.title).contains(word,true) }
                 .mapNotNull(::normalizedComicBook)
         }
         reports = emptyList()
-        val selected = providers.filter { it.active && it.searchUsable && it.readUsable && it.id !in exhaustedSources }
+        val selected = providers.filter { it.active && it.searchUsable && it.readUsable && sourceSearchPages[it.id]?.ended != true }
         pending = selected.size
-        searchPage = page
+        searchPage = if(append) searchPage+1 else 1
+        canSearchMore=selected.isNotEmpty()
         val seen = results.map { it.sid to it.url.ifBlank{it.id} }.toMutableSet()
         searchJob = scope.launch {
             val slots = Semaphore(searchConcurrency)
@@ -2203,12 +2293,15 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                     val start = System.currentTimeMillis()
                     var result = ""
                     try {
-                        val found = network { SourceRouter.search(provider, word, page) }
+                        val cursor=sourceSearchPages[provider.id] ?: SourceSearchProgress()
+                        val response = withTimeoutOrNull(55_000L){network { SourceRouter.searchPage(provider,word,cursor.page) }}
+                            ?: throw IOException("搜索超时")
+                        val found=response.books
                         ensureActive()
                         if (gen != searchGeneration) return@withPermit
                         val fresh = found.mapNotNull(::normalizedComicBook).filter { it.sid==provider.id && seen.add(it.sid to it.url.ifBlank{it.id}) }
                         results = results + fresh
-                        if (fresh.isEmpty()) exhaustedSources.add(provider.id)
+                        sourceSearchPages[provider.id]=cursor.accept(response)
                         result = "${fresh.size} 部"
                     } catch (e: CancellationException) { throw e }
                     catch (e: Exception) { result = sourceDiagnostic(e.message) }
@@ -2216,6 +2309,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                         if (gen == searchGeneration && isActive) {
                             reports = reports + "${provider.name} · $result · ${System.currentTimeMillis()-start} ms"
                             pending = (pending-1).coerceAtLeast(0)
+                            canSearchMore=providers.any{it.active && it.searchUsable && it.readUsable && sourceSearchPages[it.id]?.ended!=true}
                         }
                     }
                 }
@@ -2313,7 +2407,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
 
     private suspend fun commitImported(report: SourceImportBatch, address: String? = null) {
         sourceImportPhase="正在保存图源…"
-        val old = providers
+        var old = providers
         val data = report.accepted.map(::sourceForOrdinaryImport)
         if(data.isEmpty())recordImportReport(report,old,"失败")
         require(data.isNotEmpty()) { "没有兼容图源，已跳过 ${report.rejected.size} 条" }
@@ -2323,6 +2417,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         var plan: SubscriptionPlan? = null
         var subscriptionWarning = false
         val savedSources=commitSources { existing ->
+            old=existing // Re-plan against the durable library, not a stale preview snapshot.
             if (safeAddress != null && canRemember) {
                 // Explicit import can restore removed members; routine refresh cannot.
                 plan = runCatching {
@@ -2440,7 +2535,10 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                     planSubscriptionUpdate(existing,incoming,record.url,record).also { planned=it }.providers
                 }
                 committed=true
-                if(smartSourceValidation)enqueueSourceValidation(newlyAddedSources(before,savedSources),"",manual=false)
+                if(smartSourceValidation){
+                    val previousById=before.associateBy{it.id}
+                    enqueueSourceValidation(savedSources.filter { p->previousById[p.id]?.let{!sameEffectiveSourceRules(it.rules,p.rules)} ?: true },"",manual=false)
+                }
                 val result=checkNotNull(planned).subscription
                 saveSubscriptions(subscriptions.map { if(it.url==record.url) result else it })
                 notify("订阅更新：新增 ${result.added} · 更新 ${result.updated} · 上游缺少 ${result.disappeared}（保留）" +
@@ -2726,8 +2824,8 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         val list=chapters
         val tasks=indices.distinct().mapNotNull { i ->
             val c=list.getOrNull(i) ?: return@mapNotNull null
-            if (saved.any { it.book.id==b.id && chapterKey(it.chapter)==chapterKey(c) } ||
-                queue.any { it.book.id==b.id && chapterKey(it.chapter)==chapterKey(c) }) null
+            if (saved.any { sameOwnedBook(it.book,b) && chapterKey(it.chapter)==chapterKey(c) } ||
+                queue.any { sameOwnedBook(it.book,b) && chapterKey(it.chapter)==chapterKey(c) }) null
             else DownloadTask(UUID.randomUUID().toString(),b,c,i)
         }
         if (tasks.isEmpty()) { notify("所选章节已下载或在队列中"); return }
@@ -2737,6 +2835,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     }
 
     fun pauseDownloads() {
+        resumeTransfer.cancel()
         queue=queue.map { if(it.status=="下载中" || it.status=="等待") it.copy(status="已暂停") else it }
         saveQueue()
         transfer?.cancel()
@@ -2744,7 +2843,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     }
 
     fun resumeDownloads() {
-        if(transfer?.isActive == true) return
+        if(resumeTransfer.awaitPrevious(scope,transfer,::resumeDownloads))return
         if(wifiOnly && !wifiConnected(host)) {
             queue=queue.map { if(it.status=="下载中"||it.status=="等待") it.copy(status="已暂停") else it }
             saveQueue()
@@ -2767,7 +2866,8 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                     val job=queue.firstOrNull { it.status=="等待" } ?: break
                     if(wifiOnly && !wifiConnected(host)) { pauseDownloads(); break }
                     val id=job.id
-                    if(saved.any { it.book.id==job.book.id && chapterKey(it.chapter)==chapterKey(job.chapter) }) {
+                    transferTaskId=id
+                    if(saved.any { sameOwnedBook(it.book,job.book) && chapterKey(it.chapter)==chapterKey(job.chapter) }) {
                         queue=queue.filterNot { it.id==id }; saveQueue(); continue
                     }
                     try {
@@ -2799,8 +2899,10 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                                 BitmapFactory.decodeByteArray(data,0,data.size,bounds)
                                 require(bounds.outWidth>0 && bounds.outHeight>0) { "第 ${j+1} 页图片无效" }
                                 val tmp=File(dir,"$j.part")
-                                tmp.writeBytes(data)
-                                check(tmp.renameTo(File(dir,"$j"))) { "画页写入失败" }
+                                try {
+                                    tmp.writeBytes(data)
+                                    check(tmp.renameTo(File(dir,"$j"))) { "画页写入失败" }
+                                } finally { tmp.delete() }
                             }
                             completed=j+1
                             updateTask(id) { it.copy(completed=completed) }
@@ -2812,7 +2914,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                         if (queue.none { it.id==id }) continue
                         // Publish this change to the latest state before yielding, then commit the pair.
                         val record=Saved(job.book,job.chapter,id,urls.size,bytes,job.order)
-                        saved=(listOf(record)+saved).distinctBy { it.book.id to chapterKey(it.chapter) }
+                        saved=(listOf(record)+saved).distinctBy { (it.book.sid to it.book.id) to chapterKey(it.chapter) }
                         queue=queue.filterNot { it.id==id }
                         val revision=saveQueue()
                         if (!awaitDownloadWrite(revision)) {
@@ -2823,7 +2925,21 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                             saveQueue()
                         }
                     } catch(e:CancellationException) {
-                        updateTask(id) { if(it.status=="下载中") it.copy(status="已暂停") else it }
+                        // withContext may finish an atomic page write after cancellation while
+                        // suppressing its normal UI callback. Reconcile the contiguous files
+                        // before this generation exits; the resume barrier waits for this.
+                        val task=queue.firstOrNull{it.id==id}
+                        if(task!=null && id.matches(Regex("[a-f0-9-]{36}"))) {
+                            val count=withContext(NonCancellable+Dispatchers.IO) {
+                                val dir=File(files,id)
+                                var n=0
+                                while(n<task.urls.size && File(dir,"$n").isFile && File(dir,"$n").length()>0)n++
+                                n
+                            }
+                            if(queue.any{it.id==id})updateTask(id) {
+                                it.copy(status=if(it.status=="下载中")"已暂停" else it.status,completed=count)
+                            }
+                        }
                         throw e
                     } catch(e:Exception) {
                         updateTask(id) { it.copy(status="失败",error=e.message.orEmpty().take(150)) }
@@ -2832,13 +2948,14 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 if(queue.isEmpty()) notify("离线下载完成")
             } finally {
                 wifiGuard.cancel()
+                transferTaskId=null
                 progress=""
             }
         }
     }
 
     fun retryDownload(id: String) {
-        if(queue.none { it.id==id }) return
+        if(queue.none { it.id==id && it.status in setOf("失败","已暂停") }) return
         updateTask(id) { it.copy(status="等待",error="") }
         resumeDownloads()
     }
@@ -2846,10 +2963,11 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     fun removeDownload(id: String) {
         val active=queue.find { it.id==id } ?: return
         val wasActive=active.status=="下载中"
-        val running=if(wasActive) transfer else null
+        val running=if(transferTaskId==id) transfer else null
         running?.cancel()
         queue=queue.filterNot { it.id==id }
         val revision=saveQueue()
+        if(wasActive)resumeDownloads()
         scope.launch {
             running?.join()
             if (awaitDownloadWrite(revision)) {
@@ -2859,7 +2977,6 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 queue=queue+active.copy(status="已暂停")
                 saveQueue()
             }
-            if(wasActive) resumeDownloads()
         }
     }
 
@@ -2875,7 +2992,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 }
                 withContext(Dispatchers.IO) { folders.forEach { File(files,it).deleteRecursively() } }
             } else {
-                saved=(saved+removing).distinctBy { it.book.id to chapterKey(it.chapter) }
+                saved=(saved+removing).distinctBy { (it.book.sid to it.book.id) to chapterKey(it.chapter) }
                 saveQueue()
             }
         }

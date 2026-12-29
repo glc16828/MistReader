@@ -188,7 +188,7 @@ fun Field(
 }
 
 fun request(l: Library, path: String, allowRollingCache:Boolean=true): ImageRequest {
-    val b = ImageRequest.Builder(l.host).allowHardware(false)
+    val b = ImageRequest.Builder(l.host).allowHardware(false).apply { if(l.incognito) { memoryCachePolicy(coil.request.CachePolicy.DISABLED); diskCachePolicy(coil.request.CachePolicy.DISABLED) } }
     if(allowRollingCache&&!l.incognito)rollingChapterCache(l).imageFile(path)?.let{
         return b.data(it).error(R.drawable.mist).build()
     }
@@ -220,8 +220,8 @@ fun Cover(l: Library, b: Book, mod: Modifier, morphKey:String?=null) {
         if (b.sid.isEmpty() || l.providers.any { it.id == b.sid && it.active }) b.cover else ""
     val custom = customCoverFile(l,b.id)
     AsyncImage(
-        remember(path,custom) {
-            if(custom!=null) ImageRequest.Builder(l.host).data(custom).allowHardware(false).error(R.drawable.mist).build()
+        remember(path,custom,l.incognito) {
+            if(custom!=null) ImageRequest.Builder(l.host).data(custom).allowHardware(false).apply { if(l.incognito){ memoryCachePolicy(coil.request.CachePolicy.DISABLED); diskCachePolicy(coil.request.CachePolicy.DISABLED) } }.error(R.drawable.mist).build()
             else request(l, path, allowRollingCache=false)
         },
         b.title,
@@ -1012,7 +1012,7 @@ fun Search(l: Library) {
                         if(books.size>1)Link("${books.size} 个匹配图源"){group=books}
                     }
                 }
-                if(!initial && l.pending==0&&l.providers.any{it.active && it.searchUsable && it.readUsable})item(span={GridItemSpan(maxLineSpan)}){Link("加载更多"){l.search(true)}}
+                if(!initial && l.pending==0&&l.canSearchMore)item(span={GridItemSpan(maxLineSpan)}){Link("加载更多"){l.search(true)}}
             }
         }
     }
@@ -1069,8 +1069,7 @@ fun Downloads(l: Library) {
                 }
                 items(l.saved,key={it.folder}){saved->
                     Glass(Modifier.fillMaxWidth(),radius=22.dp,panel=true){
-                    Row(Modifier.fillMaxWidth().clickable{l.open(saved.book,true,true,l.history.find{it.book.id==saved.book.id&&it.chapter.url==saved.chapter.url}
-                            ?:Spot(saved.book,saved.chapter,0,saved.count))}.padding(14.dp),
+                    Row(Modifier.fillMaxWidth().clickable{l.openDownloaded(saved)}.padding(14.dp),
                         verticalAlignment=Alignment.CenterVertically){
                         Column(Modifier.weight(1f)){Line(saved.book.title,true);Small("${saved.chapter.name} · ${saved.count} 页")}
                         Link("删除"){l.erase(listOf(saved))}
@@ -1175,16 +1174,17 @@ fun Dialogs(l: Library) {
         else -> ReaderDialogs(l)
     }
     if(l.sheet.isEmpty())l.favoritePrompt?.let{book->
-        Panel("喜欢这个故事吗？",{l.confirmFavoritePrompt(false)}){
+        Panel("喜欢这个故事吗？",{l.confirmFavoritePrompt(false)},centered=true,footer={
+            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End){
+                Link("暂不收藏"){l.confirmFavoritePrompt(false)}
+                Button(onClick={l.confirmFavoritePrompt(true)}){Text("加入收藏")}
+            }
+        }){
             Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)){
                 Cover(l,book,Modifier.size(52.dp,72.dp).clip(rounded))
                 Text(book.title,Modifier.weight(1f),maxLines=2,overflow=TextOverflow.Ellipsis)
             }
             Hint("收藏后可在书架继续阅读。")
-            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End){
-                Link("暂不收藏"){l.confirmFavoritePrompt(false)}
-                Button(onClick={l.confirmFavoritePrompt(true)}){Text("加入收藏")}
-            }
         }
     }
 }

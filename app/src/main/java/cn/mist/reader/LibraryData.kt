@@ -73,8 +73,9 @@ fun mergeImportedSources(old:List<Provider>,incoming:List<Provider>):List<Provid
         if(isRetiredPlugin(p)) return@forEach
         val previous=byRemote[p.remoteIdentity]?.firstOrNull()
         // A new variant gets its full fingerprint; old records and their history stay untouched.
-        val targetId=previous?.id ?: allocateSourceLocalId(p,byId)
-        val retained=retainLocalSourcePresentation(p,previous).copy(active=previous?.active ?: true,
+        if(previous!=null)return@forEach // preserve rule bytes, health, active state and presentation
+        val targetId=allocateSourceLocalId(p,byId)
+        val retained=p.copy(active=true,
             stableId=targetId.takeIf { p.validStableSourceId(it) })
         byId[retained.id]=retained
     }
@@ -119,27 +120,46 @@ data class ReaderBackup(
     val settings: Map<String, JsonElement> = emptyMap(),
 )
 
-fun writeAtomic(file: AtomicFile, value: Any) {
+internal const val SOURCE_STORAGE_LIMIT = 48_000_000
+internal const val BACKUP_STORAGE_LIMIT = 24_000_000
+
+/** Count actual UTF-8 bytes while serializing. A too-large replacement never opens
+ * the old file for writing, nor allocates an unbounded buffer. */
+internal fun boundedJsonBytes(value:Any,limit:Int):ByteArray {
+    val output=java.io.ByteArrayOutputStream()
+    val bounded=object:java.io.OutputStream() {
+        private var size=0
+        private fun checkRoom(n:Int) {
+            require(n>=0 && n<=limit-size) { "数据超过 ${limit} 字节上限，请清理数据或分批导出图源" }
+            size+=n
+        }
+        override fun write(b:Int) { checkRoom(1);output.write(b) }
+        override fun write(bytes:ByteArray,off:Int,len:Int) { checkRoom(len);output.write(bytes,off,len) }
+    }
+    OutputStreamWriter(bounded,Charsets.UTF_8).use { gson.toJson(value,it) }
+    return output.toByteArray()
+}
+
+internal fun verifyBackupBytes(input:java.io.InputStream,expected:ByteArray) {
+    val actual=readLimit(input,BACKUP_STORAGE_LIMIT)
+    check(expected.contentEquals(actual)) { "备份读回校验失败" }
+}
+
+fun writeAtomic(file: AtomicFile, value: Any,limit:Int=SOURCE_STORAGE_LIMIT) {
+    writeAtomicBytes(file,boundedJsonBytes(value,limit),limit)
+}
+
+internal fun writeAtomicBytes(file:AtomicFile,bytes:ByteArray,limit:Int) {
+    require(bytes.size<=limit) { "数据超过 ${limit} 字节上限，请清理数据或分批导出图源" }
     val out = file.startWrite()
     var finished=false
     try {
-        val digest=java.security.MessageDigest.getInstance("SHA-256")
-        val writer=OutputStreamWriter(java.security.DigestOutputStream(out,digest),Charsets.UTF_8)
-        gson.toJson(value,writer)
-        writer.flush()
+        out.write(bytes)
         file.finishWrite(out)
         finished=true
-        // AtomicFile may report a failed rename in logs rather than throw. Verify actual stored bytes.
-        val expected=digest.digest()
-        val actual=java.security.MessageDigest.getInstance("SHA-256")
         file.openRead().use { input ->
-            val buffer=ByteArray(32768)
-            while(true) {
-                val count=input.read(buffer); if(count<0) break
-                actual.update(buffer,0,count)
-            }
+            check(bytes.contentEquals(readLimit(input,limit))) { "文件写入验证失败" }
         }
-        check(expected.contentEquals(actual.digest())) { "文件写入验证失败" }
     } catch (t: Throwable) {
         if(!finished) file.failWrite(out)
         throw t
@@ -201,7 +221,7 @@ fun validatedBackup(json: String): ReaderBackup {
         require(b.pages == null || stories.any { it.id == b.id && it.pages == b.pages }) { "备份画页路径不安全" }
         return true
     }
-    val books = parsed.shelf.filter(::validBook).distinctBy { it.id }
+    val books = parsed.shelf.filter(::validBook).distinctBy { it.sid to it.id }
     fun spots(items: List<Spot>) = items.filter { s ->
         validBook(s.book) && s.page >= 0 && s.total >= 0 && s.chapter.name.isNotBlank()
     }
@@ -265,3 +285,11 @@ fun safeReaderSetting(key:String, value:String):String? = runCatching {
         else -> null
     }
 }.getOrNull()
+
+
+/** A generation is always newly created; never truncate the previous verified copy. */
+internal fun <T> verifiedBackupGeneration(create:()->T,write:(T)->Unit,verify:(T)->Unit,discard:(T)->Unit):T {
+    val new=create()
+    try { write(new); verify(new); return new }
+    catch(t:Throwable) { runCatching{discard(new)};throw t }
+}

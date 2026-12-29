@@ -774,9 +774,30 @@ internal fun searchRequest(s:Provider,word:String,page:Int,headers:Map<String,St
     return builder.post(oneShot).tag(ApprovedSearchPost::class.java,ApprovedSearchPost()).build()
 }
 
+internal data class SearchPageResult(val books:List<Book>, val hasNext:Boolean)
+
+internal fun searchTemplateHasNext(s:Provider,q:String,page:Int):Boolean {
+    if(page !in 1 until 50 || s["ruleSearchQueryMode"]=="publicIndex")return false
+    val current=searchRequest(s,q,page)
+    val next=searchRequest(s,q,page+1)
+    fun body(r:Request)=r.body?.let{okio.Buffer().also(it::writeTo).readByteString()}
+    return current.url!=next.url || body(current)!=body(next)
+}
+
+internal fun explicitSearchNext(origin:String,current:Pair<Any,String>,rule:String,vars:Map<String,String>):Boolean {
+    val (node,address)=current
+    val raw=Rules.value(node,rule,vars,address)
+    val next=samePublicPipelineUrl(origin,absolute(address,raw)) ?: return false
+    return next!=samePublicPipelineUrl(origin,address)
+}
+
 /** Follow only explicit same-origin links; cycles, unsafe next URLs and excess pages stop
  * traversal rather than allowing a remote rule to generate unbounded requests. */
 internal fun <T> boundedRulePages(first:Pair<Any,String>,nextRule:String,limit:Int,vars:Map<String,String>,
+    fetchNext:(String,String)->Pair<Any,String>, parse:(Any,String)->List<T>):List<T> =
+    boundedRulePages(first,nextRule,limit,vars,false,fetchNext,parse)
+
+internal fun <T> boundedRulePages(first:Pair<Any,String>,nextRule:String,limit:Int,vars:Map<String,String>,strict:Boolean,
     fetchNext:(String,String)->Pair<Any,String>, parse:(Any,String)->List<T>):List<T> {
     require(limit in 1..24)
     if(nextRule.isBlank())return parse(first.first,first.second)
@@ -784,19 +805,29 @@ internal fun <T> boundedRulePages(first:Pair<Any,String>,nextRule:String,limit:I
     val visited=mutableSetOf<String>()
     val result=mutableListOf<T>()
     val origin=first.second.toHttpUrlOrNull() ?: return emptyList()
+    val deadline=System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(55)
+    fun stop(message:String):List<T> { if(strict)throw IOException(message);return result }
     fun sameOrigin(url:String):Boolean {
         val u=url.toHttpUrlOrNull() ?: return false
         return u.scheme==origin.scheme && u.host==origin.host && u.port==origin.port && !hasStaticCredential(url)
     }
     repeat(limit) {
+        if(Thread.currentThread().isInterrupted)throw java.util.concurrent.CancellationException("分页已取消")
+        if(System.nanoTime()>deadline)return stop("分页超时，结果尚未完整")
         val (node,address)=current
-        val key=address.toHttpUrlOrNull()?.newBuilder()?.fragment(null)?.build()?.toString() ?: return result
-        if((it>0 && !sameOrigin(address)) || !visited.add(key))return result
-        result+=parse(node,address).take(MAX_NODES-result.size)
-        if(result.size>=MAX_NODES || nextRule.isBlank())return result
-        val next=absolute(address,Rules.value(node,nextRule,vars,address))
+        val key=address.toHttpUrlOrNull()?.newBuilder()?.fragment(null)?.build()?.toString() ?: return stop("分页地址无效")
+        if((it>0 && !sameOrigin(address)) || !visited.add(key))return stop("分页地址跨域或循环")
+        if(strict)detectSourcePageRestriction(node)?.let{throw SourceAccessException(it)}
+        val parsed=parse(node,address)
+        if(strict && result.size+parsed.size>MAX_NODES)return stop("分页结果数量超出限制")
+        result+=parsed.take(MAX_NODES-result.size)
+        val links=Rules.values(node,nextRule,false,vars,address).map{it.toString()}.filter{it.isNotBlank()}.distinct()
+        if(links.isEmpty())return result
+        if(strict && links.size!=1)return stop("下一页规则返回多个不同地址")
+        val next=absolute(address,links.first())
         val nextKey=next.toHttpUrlOrNull()?.newBuilder()?.fragment(null)?.build()?.toString()
-        if(nextKey==null || !sameOrigin(next) || nextKey in visited || it==limit-1)return result
+        if(nextKey==null || !sameOrigin(next) || nextKey in visited)return stop("下一页地址无效、跨域或循环")
+        if(it==limit-1 || result.size>=MAX_NODES)return stop("分页超过上限，结果尚未完整")
         current=fetchNext(next,address)
     }
     return result
@@ -1834,11 +1865,13 @@ object Network {
     private fun picture(base:String,path:String,headers:Map<String,String>):String =
         imagePath(absolute(base,path),base,headers)
 
-    fun search(s:Provider,q:String,page:Int):List<Book> {
+    fun search(s:Provider,q:String,page:Int):List<Book> = searchPage(s,q,page).books
+
+    internal fun searchPage(s:Provider,q:String,page:Int):SearchPageResult {
         require(s.searchUsable){s.searchUnsupportedReason?:"原生搜索规则不支持"}
         val steps=s["ruleSearchRequestSteps"]; val structured=s["ruleSearchPaging"]
         if(steps.isNotBlank()||structured.isNotBlank()){
-            if(page !in 1..10)return emptyList()
+            if(page !in 1..10)return SearchPageResult(emptyList(),false)
             val nextRule=s["ruleSearchNextUrl"]
             val startPage=if(structured.isNotBlank()||nextRule.isNotBlank())1 else page
             val initial=guardedFlowAddress(s.host,s.query(q,startPage)) ?: error("公开搜索地址无效")
@@ -1849,23 +1882,28 @@ object Network {
                 structured.isNotBlank()->publicStructuredResponse(start,s.host,parsePublicPaging(structured),page,flow.variables){next,ref->fetch(next,ref,s,"",paging=true,pipelineOrigin=s.host)}
                 nextRule.isNotBlank()->cursorResponse(start,nextRule,page,flow.variables){next,ref->fetch(next,ref,s,nextRule,paging=true,pipelineOrigin=s.host)}
                 else->start
-            } ?: return emptyList()
-            return searchBooks(s,result.first,result.second,q,flow.variables)
+            } ?: return SearchPageResult(emptyList(),false)
+            val hasNext=when {
+                structured.isNotBlank()->parsePublicPaging(structured).next(result.first,result.second,s.host,flow.variables)!=null
+                nextRule.isNotBlank()->explicitSearchNext(s.host,result,nextRule,flow.variables)
+                else->searchTemplateHasNext(s,q,page)
+            }
+            return SearchPageResult(searchBooks(s,result.first,result.second,q,flow.variables),page<10 && hasNext)
         }
         if(s["ruleSearchNextUrl"].isNotBlank()) {
-            if(page !in 1..10)return emptyList()
+            if(page !in 1..10)return SearchPageResult(emptyList(),false)
             val initial=samePublicPipelineUrl(s.host,s.query(q,1)) ?: error("游标搜索地址无效")
             val first=fetch(initial,s.host,s,s["ruleSearchUrl"],search=q to 1,paging=true,pipelineOrigin=s.host)
             val (root,base)=cursorResponse(first,s["ruleSearchNextUrl"],page){next,ref->
                 fetch(next,ref,s,s["ruleSearchNextUrl"],paging=true,pipelineOrigin=s.host)
-            } ?: return emptyList()
-            return searchBooks(s,root,base,q)
+            } ?: return SearchPageResult(emptyList(),false)
+            return SearchPageResult(searchBooks(s,root,base,q),page<10 && explicitSearchNext(s.host,root to base,s["ruleSearchNextUrl"],emptyMap()))
         }
         if(s["ruleSearchQueryMode"]!="publicIndex") {
             val (root,base)=fetch(s.query(q,page),s.host,s,s["ruleSearchUrl"],search=q to page)
-            return searchBooks(s,root,base,q)
+            return SearchPageResult(searchBooks(s,root,base,q),searchTemplateHasNext(s,q,page))
         }
-        if(page>1)return emptyList()
+        if(page>1)return SearchPageResult(emptyList(),false)
         val found=linkedMapOf<String,Book>()
         for(index in 1..publicIndexPageCount(s)) {
             try {
@@ -1878,7 +1916,7 @@ object Network {
             }
             if(found.size>=80)break
         }
-        return found.values.take(80)
+        return SearchPageResult(found.values.take(80),false)
     }
 
     /** The publicIndex mode filters only the fixed, publicly rendered index; no search endpoint is invented. */
@@ -1890,7 +1928,7 @@ object Network {
             val title=Rules.value(n,s["ruleSearchName"],vars)
             val link=absolute(base,Rules.value(n,s["ruleSearchNoteUrl"],vars,base))
             if(title.isBlank()||unresolvedRuleTemplate(title)||link.isEmpty())null else Book(
-                s.name+"|"+link,title,s.name,
+                ownedBookId(s.id,link),title,s.name,
                 picture(s,base,Rules.value(n,s["ruleSearchCoverUrl"],vars),s["ruleSearchCoverUrl"]),
                 sid=s.id,url=link,author=Rules.value(n,s["ruleSearchAuthor"],vars),
                 comicId=vars["comic_id"].orEmpty(),
@@ -1917,7 +1955,7 @@ object Network {
             val title=Rules.value(n,feed.titleRule,vars).take(200)
             val link=absolute(base,Rules.value(n,feed.detail,vars,base))
             if(title.isBlank() || unresolvedRuleTemplate(title) || link.isBlank() || !seen.add(link)) null else Book(
-                s.name+"|"+link,title,s.name,
+                ownedBookId(s.id,link),title,s.name,
                 picture(s,base,Rules.value(n,feed.cover,vars),feed.cover),
                 sid=s.id,url=link,author=Rules.value(n,feed.author,vars).take(200),
                 comicId=vars["comic_id"].orEmpty(),
@@ -1985,7 +2023,7 @@ object Network {
         val chapters=(if(structured.isNotBlank()){
             publicStructuredPages(first,s.host,parsePublicPaging(structured),24,vars,
                 {next,ref->fetch(next,ref,s,"",paging=true,pipelineOrigin=s.host)},::parse)
-        }else boundedRulePages(first,s["ruleChapterNextUrl"],12,vars,
+        }else boundedRulePages(first,s["ruleChapterNextUrl"],12,vars,true,
             { next,ref -> fetch(next,ref,s,s["ruleChapterNextUrl"],paging=true,pipelineOrigin=origin) },::parse))
             .let{if(s["ruleChapterNextUrl"].isBlank()&&structured.isBlank())it else it.distinctBy{chapter->chapter.url to chapter.name}}
         require(chapters.isNotEmpty()) { "未解析到章节，请检查图源" }
@@ -2018,7 +2056,7 @@ object Network {
         val references=if(structured.isNotBlank()){
             publicStructuredPages(first,s.host,parsePublicPaging(structured),24,flow.variables,
                 {next,ref->fetch(next,ref,s,"",paging=true,pipelineOrigin=s.host)},::parse)
-        }else boundedRulePages(first,s["ruleContentNextUrl"],24,flow.variables,
+        }else boundedRulePages(first,s["ruleContentNextUrl"],24,flow.variables,true,
             { next,ref -> fetch(next,ref,s,s["ruleContentNextUrl"],paging=true,pipelineOrigin=origin) },::parse)
         val base=flow.address
         val output=if(resolve!=null) {

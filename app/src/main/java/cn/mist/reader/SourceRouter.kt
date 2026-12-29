@@ -94,6 +94,10 @@ internal object SourceRouter {
 
     fun search(p: Provider, query: String, page: Int, allowDisabled: Boolean = false) =
         dispatcher.search(p, query, page, allowDisabled)
+    fun searchPage(p:Provider,query:String,page:Int):SearchPageResult {
+        require(p.active && !isRetiredPlugin(p)){"请先启用对应图源"}
+        return Network.searchPage(p,query,page).also{result->require(result.books.all{it.sid==p.id}){"漫画与图源不匹配"}}
+    }
     fun discover(p: Provider, feed: DiscoveryFeedRule, allowDisabled: Boolean = false,page:Int=1) =
         dispatcher.discover(p, feed, allowDisabled,page)
     fun catalog(p: Provider, b: Book, allowDisabled: Boolean = false) =

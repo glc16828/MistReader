@@ -7,19 +7,56 @@ import java.io.StringReader
 import java.net.URLDecoder
 
 internal val localSourcePresentationKeys=setOf("bookSourceDisplayName","sourceDisplayGroup","sourceDisplayRemark","sourceDisplayPinned")
-internal fun sameEffectiveSourceRules(first:Map<String,String>?,second:Map<String,String>):Boolean =
-    first==second || (first!=null && first.filterKeys{it !in localSourcePresentationKeys}==second.filterKeys{it !in localSourcePresentationKeys})
+/** Keep this legacy evidence hash stable for installed health records. Equivalent imports
+ * do not replace bytes, so provenance/alias-only changes need no evidence migration. */
 internal fun effectiveSourceFingerprint(rules:Map<String,String>):String =
     stableRulesFingerprint(rules.filterKeys{it !in localSourcePresentationKeys})
 internal fun retainLocalSourcePresentation(incoming:Provider,old:Provider?):Provider =
     if(old==null)incoming else incoming.copy(rules=incoming.rules+old.rules.filterKeys{it in localSourcePresentationKeys})
 
-/** Identity excludes provenance, not behavior. Conservatively distinct unknown fields
- * must never collapse two chapter/page variants. Length-framed map hashing is deterministic. */
 private val sourceIdentityExcludedKeys=setOf("sourceImportFormat","sourceImportNote","id","active","enabled","enable")+localSourcePresentationKeys
+// Only exact aliases used by Provider.get. Never infer equivalence of URL spelling,
+// selector expressions, source comments, access notes, request/paging or discovery rules.
+internal val editableSourceAliases=mapOf(
+    "bookSourceName" to listOf("sourceName"), "bookSourceUrl" to listOf("sourceUrl"),
+    "ruleSearchUrl" to listOf("searchUrl"), "ruleSearchList" to listOf("ruleSearchBookList","searchList"),
+    "ruleSearchName" to listOf("ruleSearchBookName","searchName"),
+    "ruleSearchNoteUrl" to listOf("ruleSearchBookUrl","ruleSearchDetailUrl","searchBookUrl"),
+    "ruleSearchCoverUrl" to listOf("ruleSearchBookCoverUrl","searchCoverUrl"),
+    "ruleSearchAuthor" to listOf("ruleSearchBookAuthor","searchAuthor"),
+    "ruleChapterList" to listOf("ruleCatalogList","chapterList"), "ruleChapterName" to listOf("ruleCatalogName","chapterName"),
+    "ruleContentUrl" to listOf("ruleChapterLink","ruleChapterContentUrl","chapterLink"),
+    "ruleBookContent" to listOf("rulePageList","ruleImageList","bookContent"),
+    "ruleChapterNextUrl" to listOf("ruleChapterUrlNext"), "ruleContentNextUrl" to listOf("ruleContentUrlNext"))
+internal fun canonicalSourceRules(rules:Map<String,String>):Map<String,String> {
+    val p=Provider(rules)
+    val result=rules.filter{(key,value)->key !in sourceIdentityExcludedKeys &&
+        !(value.isBlank()&&key.startsWith("rule")&&(key in portableRuleFields||portableDiscoveryRule.matches(key)))}.toMutableMap()
+    for((key,aliases) in editableSourceAliases){
+        val value=p[key]
+        if(value.isNotBlank())result[key]=value else result.remove(key)
+        // Keep conflicting or unsupported shadowed values; the conservative
+        // alternative is a separate variant rather than silently losing rules.
+        for(alias in aliases)if(result[alias].isNullOrBlank()||result[alias]==value)result.remove(alias)
+    }
+    return result
+}
+internal fun sourceRuleIdentity(p:Provider):String=stableRulesFingerprint(canonicalSourceRules(p.rules))
+internal fun sameEffectiveSourceRules(first:Map<String,String>?,second:Map<String,String>):Boolean =
+    first==second || (first!=null && canonicalSourceRules(first)==canonicalSourceRules(second))
 
-internal fun sourceRuleIdentity(p: Provider): String =
-    stableRulesFingerprint(p.rules.filterKeys { it !in sourceIdentityExcludedKeys })
+/** Actual edits only; clearing removes aliases as well, preventing hidden fallback. */
+internal fun editedSourceRules(p:Provider,drafts:Map<String,String>):Provider {
+    val changed=drafts.filter{(key,value)->value!=p[key]}
+    if(changed.isEmpty())return p
+    val rules=p.rules.toMutableMap()
+    changed.forEach{(key,value)->
+        rules.remove(key)
+        editableSourceAliases[key].orEmpty().forEach(rules::remove)
+        if(value.isNotBlank())rules[key]=value
+    }
+    return p.copy(rules=rules,stableId=p.id)
+}
 
 internal fun isRetiredPlugin(p: Provider): Boolean =
     p.rules.keys.any { it.startsWith("mistPlugin",true) } ||
@@ -84,6 +121,14 @@ private val portableRuleFields=setOf(
     "ruleCatalogList","ruleCatalogName","ruleChapterLink","ruleChapterContentUrl","rulePageList","ruleImageList",
     "recommendUrl","rankUrl","categoryUrl","updateUrl","exploreUrl","findUrl","discoverUrl","discoveryUrl")
 private val portableDiscoveryRule=Regex("rule(?:Recommend|Recommendation|Rank|Ranking|Category|Classification|Update|Latest|Find|Discover|Discovery|Explore)(?:Url|NextUrl|Paging|RequestSteps|List|BookList|Name|BookName|BookTitle|NoteUrl|BookUrl|DetailUrl|InfoUrl|BookNoteUrl|BookDetailUrl|CoverUrl|Cover|BookCoverUrl|Author|BookAuthor)")
+/** Similarity is for explanation only, never identity or automatic merging.
+ * Unknown declarations and access hints remain in the exact fingerprint. */
+internal fun suspectedSourceKey(p:Provider):String = stableRulesFingerprint(
+    canonicalSourceRules(p.rules).filter { (key,value)->
+        value.isNotBlank() && (key=="bookSourceName"||key=="bookSourceUrl"||key=="httpUserAgent"||
+            key.startsWith("rule")&&(key in portableRuleFields||portableDiscoveryRule.matches(key))||
+            key in setOf("recommendUrl","rankUrl","categoryUrl","updateUrl","exploreUrl","findUrl","discoverUrl","discoveryUrl"))
+    })
 private val sensitiveKeyName=Regex("(?i)(?:login|password|passwd|token|cookie|authorization|credential|secret|signature|session|api[_-]?key|jslib|proxy)")
 private fun sensitiveKey(key:String)=sensitiveKeyName.containsMatchIn(key)
 private fun nativeWrapper(p:Provider):JsonObject? {

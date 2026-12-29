@@ -148,7 +148,7 @@ internal fun normalizedComicBook(book:Book):Book? {
         title.startsWith("http://",true) || title.startsWith("https://",true)) return null
     if(!book.local && book.pages==null && book.sid.isNotBlank() &&
         (hasUnresolvedTemplate(book.url) || absolute("",book.url).isBlank())) return null
-    return book.copy(title=title,author=displayComicText(book.author),intro=displayComicText(book.intro),
+    return canonicalOwnedBook(book).copy(title=title,author=displayComicText(book.author),intro=displayComicText(book.intro),
         cover=book.cover.takeUnless(::hasUnresolvedTemplate).orEmpty())
 }
 internal fun searchGroups(input:List<Book>):List<List<Book>> {

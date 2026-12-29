@@ -18,5 +18,23 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity-alias>
+        <activity-alias android:name="cn.mist.reader.IconPage" android:targetActivity="cn.mist.reader.Main" android:enabled="false" android:exported="true" android:icon="@mipmap/ic_launcher_page" android:label="雾漫">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name="cn.mist.reader.IconDawn" android:targetActivity="cn.mist.reader.Main" android:enabled="false" android:exported="true" android:icon="@mipmap/ic_launcher_dawn" android:label="雾漫">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name="cn.mist.reader.IconCat" android:targetActivity="cn.mist.reader.Main" android:enabled="false" android:exported="true" android:icon="@mipmap/ic_launcher_cat" android:label="雾漫">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
     </application>
 </manifest>

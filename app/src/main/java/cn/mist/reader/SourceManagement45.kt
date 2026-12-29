@@ -84,3 +84,7 @@ internal fun sourceBulkPosition(providers:List<Provider>, ids:Set<String>, toTop
 /** Offset is non-positive for leftward reveal; rightward swipes cannot open. */
 internal fun sourceSwipeShouldOpen(offset:Float,revealWidth:Float):Boolean =
     revealWidth>0f && offset < -revealWidth*.30f
+
+/** Already revealed rows close on a short forward drag instead of traversing the entire rail. */
+internal fun sourceSwipeSettlesOpen(wasOpen:Boolean,delta:Float,offset:Float,reveal:Float,closeThreshold:Float):Boolean =
+    if(wasOpen) delta < minOf(closeThreshold,reveal*.25f) else sourceSwipeShouldOpen(offset,reveal)

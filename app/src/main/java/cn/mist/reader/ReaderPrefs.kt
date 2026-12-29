@@ -167,6 +167,23 @@ private fun hashedKey(text: String): String =
     MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it.toInt() and 255) }
 
+/** 4.7 offsets were keyed by a one-way hash. Copy only offsets whose chapter
+ * and single source ownership can be recovered from actual legacy progress. */
+internal fun migratedOwnedScrolls(raw:String, aliases:Map<String,String>, spots:List<Spot>):String {
+    if(aliases.isEmpty())return raw
+    val rows=decode<ScrollEntry>(raw).associateBy{it.key}.toMutableMap()
+    for(spot in spots) {
+        val newId=aliases[spot.book.id]?:continue
+        val chapter=chapterKey(spot.chapter)
+        val old=hashedKey(spot.book.id+'\u0000'+chapter)
+        val next=hashedKey(newId+'\u0000'+chapter)
+        val entry=rows[old]?:continue
+        if(next !in rows)rows[next]=entry.copy(key=next)
+        if(rows[next]?.copy(key=old)==entry)rows.remove(old)
+    }
+    return gson.toJson(rows.values.toList())
+}
+
 /** Avoid parsing/serializing hundreds of entries or hashing keys on every animation frame.
  * Main-thread cache is invalidated if backup restoration changes the underlying preferences.
  * Writes are coalesced and flushed when the reader exits or the activity pauses. */

@@ -133,10 +133,11 @@ internal fun compactImportAudit(records:List<SourceImportAudit>):List<SourceImpo
         if(index==0)IMPORT_AUDIT_LATEST_LIMIT else IMPORT_AUDIT_HISTORICAL_LIMIT))}
 
 internal fun importAudit(report:SourceImportBatch,existing:List<Provider>,time:Long,phase:String,summary:String=report.summary(existing)):SourceImportAudit {
+    val existingIdentities=existing.mapTo(hashSetOf()){it.remoteIdentity}
     val accepted=report.accepted.map { p ->
         val format=p["sourceImportFormat"].ifBlank{if(isRetiredPlugin(p))"不支持的旧格式" else "原生规则"}
         SourceImportAuditEntry(report.itemIndices[p.id] ?: 0,auditText(p.name,100),auditText(format,50),
-            if(p.usable)"可导入" else "仅资料",
+            if(phase!="订阅刷新"&&p.remoteIdentity in existingIdentities)"库内重复" else if(p.usable)"可导入" else "仅资料",
             ("搜索 ${if(p.searchUsable)"支持" else "无"} · 发现 ${if(p.discoveryUsable)"支持" else "无"} · 目录 ${if(p.catalogUsable)"支持" else "无"} · 画页 ${if(p.readUsable)"支持" else "无"}"+p["sourceImportNote"].takeIf{it.isNotBlank()}?.let{" · "+auditText(it,140)}.orEmpty()).take(220))
     }
     val rejected=report.rejected.map { i -> SourceImportAuditEntry(i.index,auditText(i.name,100),auditText(i.format,50),
@@ -157,7 +158,7 @@ internal fun validatedImportAudit(raw:String?):List<SourceImportAudit> = runCatc
             val entries=o.getAsJsonArray("entries").take(if(index==0)IMPORT_AUDIT_LATEST_LIMIT else IMPORT_AUDIT_HISTORICAL_LIMIT).mapNotNull { item -> runCatching {
                 val a=item.asJsonObject
                 val result=a.get("result").asString
-                if(result !in setOf("可导入","仅资料","待适配"))null
+                if(result !in setOf("可导入","仅资料","待适配","库内重复"))null
                 else SourceImportAuditEntry(a.get("index").asInt.coerceIn(0,12000),auditText(a.get("name").asString,100),
                     auditText(a.get("format").asString,50),result,auditText(a.get("detail").asString,220))
             }.getOrNull() }

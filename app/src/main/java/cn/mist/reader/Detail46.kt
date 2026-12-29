@@ -29,11 +29,11 @@ import androidx.compose.ui.unit.*
 @Composable
 fun Detail(l:Library){
     val b=l.current
-    val favorite=l.shelf.any{it.id==b.id}
+    val favorite=l.shelf.any{sameOwnedBook(it,b)}
     val history=l.readingSpotFor(b)
     val read=l.bookMeta[b.id]?.read.orEmpty()
     val chapters=l.chapters
-    val downloads=remember(l.saved,b.id){l.saved.asSequence().filter{it.book.id==b.id}.map{chapterKey(it.chapter)}.toSet()}
+    val downloads=remember(l.saved,b.id,b.sid){l.saved.asSequence().filter{sameOwnedBook(it.book,b)}.map{chapterKey(it.chapter)}.toSet()}
     val currentKey=history?.chapter?.let(::chapterKey)
     val view=LocalView.current
     fun feedback(long:Boolean=false){if(l.touch)view.performHapticFeedback(

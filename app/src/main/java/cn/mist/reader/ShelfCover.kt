@@ -21,6 +21,10 @@ private val coverStates = WeakHashMap<Library,ShelfCoverState>()
 private fun covers(l:Library) = coverStates.getOrPut(l){ShelfCoverState(l)}
 private fun coverDirectory(l:Library) = l.files.resolve("shelf-covers")
 
+internal fun reloadOwnedCovers(l:Library){
+    coverStates.remove(l)
+}
+
 /** Return only file names minted by us, and ignore missing files gracefully. */
 internal fun customCoverFile(l:Library,bookId:String): File? =
     covers(l).files[bookId]?.let{coverDirectory(l).resolve(it)}?.takeIf{it.isFile}
@@ -63,7 +67,7 @@ internal fun changeShelfCover(l:Library,book:Book,uri:Uri) {
             if(!l.prefs.edit().putString(CoverPreference,gson.toJson(next)).commit())error("设置保存失败")
             state.files=next
             created=null
-            old?.let{withContext(Dispatchers.IO){coverDirectory(l).resolve(it).delete()}}
+            old?.takeUnless{it in next.values}?.let{withContext(Dispatchers.IO){coverDirectory(l).resolve(it).delete()}}
             l.notify("封面已更换")
         }catch(e:CancellationException){throw e}
         catch(_:Exception){l.notify("无法保存封面，请选择有效图片")}
@@ -82,6 +86,6 @@ internal fun resetShelfCover(l:Library,bookId:String) {
         return
     }
     state.files=next
-    l.scope.launch(Dispatchers.IO){coverDirectory(l).resolve(old).delete()}
+    if(old !in next.values)l.scope.launch(Dispatchers.IO){coverDirectory(l).resolve(old).delete()}
     l.notify("已恢复原封面")
 }

@@ -109,6 +109,7 @@ class Appearance(context:Context) {
 }
 
 class Main : ComponentActivity() {
+    internal val launcherIcon by lazy { LauncherIcon48(this) }
     lateinit var lib: Library
     lateinit var appearance: Appearance
     val keys = MutableSharedFlow<Int>(extraBufferCapacity = 5)
@@ -171,31 +172,27 @@ class Main : ComponentActivity() {
             val d=when(appearance.theme){1->isSystemInDarkTheme();2->true;else->lib.dark}
             val pure=appearance.theme==2
             val reduced=systemReducedMotion||lib.reduceMotionPreference
-            // The neutral palette must not subscribe to recommendations,
-            // history, or every loaded cover. Cover mode reuses the prepared hero
-            // (stable for a selected source while that book remains available).
-            val tintBook=if(appearance.palette==PaletteCover){
-                val active=if(lib.screen==Screen.Detail||lib.screen==Screen.Reader)
-                    lib.current.takeIf{lib.nativeResultAvailable(it)} else null
-                val recent=lib.dockSpot?.book?.takeIf{!lib.incognito&&it.cover.isNotBlank()}
-                active?.takeIf{it.cover.isNotBlank()||customCoverFile(lib,it.id)!=null}
-                    ?:recent?:lib.discoveryPresentation.hero
-            }else null
-            // Decode a single selected cover, only if it is not already sampled.
-            // No remote request in incognito, and never fetch artwork for a removed source.
+            // Global glass tint follows only the recommendation hero; neither
+            // reading history nor incognito session progress can change it.
+            // The hero itself is public recommendation presentation, not private
+            // browsing state. Ordinary cover sampling is limited to this target.
+            val tintBook=if(appearance.palette==PaletteCover)lib.discoveryPresentation.hero else null
             if(appearance.palette==PaletteCover){
                 val tintPath=tintBook?.cover.orEmpty()
                 val tintCustom=tintBook?.let{customCoverFile(lib,it.id)}
-                LaunchedEffect(appearance.palette,tintBook?.id,tintPath,tintCustom,lib.ready,lib.incognito) {
+                LaunchedEffect(appearance.palette,tintBook?.id,tintPath,tintCustom,lib.ready) {
                     val b=tintBook ?: return@LaunchedEffect
                     val model=tintCustom?.name?:tintPath
-                    if(appearance.palette!=PaletteCover || !lib.ready||lib.incognito||appearance.hasCoverSample(b.id,model))return@LaunchedEffect
+                    if(appearance.palette!=PaletteCover || !lib.ready || appearance.hasCoverSample(b.id,model))return@LaunchedEffect
                     if(tintCustom==null&&!tintPath.startsWith("/img?")&&!tintPath.startsWith("/local/"))return@LaunchedEffect
                     if(tintCustom==null&&tintPath.startsWith("/img?")&&b.sid.isNotBlank()&&lib.providers.none{it.id==b.sid&&it.active})return@LaunchedEffect
+                    // Don't launch extra image requests in private mode; a
+                    // cached public hero tone (or fixed fallback) remains stable.
+                    if(lib.incognito)return@LaunchedEffect
                     val req=if(tintCustom!=null)ImageRequest.Builder(this@Main).data(tintCustom).allowHardware(false).size(96,96).build()
                         else request(lib,tintPath,allowRollingCache=false).newBuilder().size(96,96).build()
                     val result=images.execute(req) as? SuccessResult
-                    if(result!=null)appearance.recordCover(b.id,model,result.drawable)
+                    if(result!=null&&!lib.incognito)appearance.recordCover(b.id,model,result.drawable)
                 }
             }
             val targetPrimary=appearance.primary(d,tintBook?.id)

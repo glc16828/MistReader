@@ -59,6 +59,7 @@ private data class PanelRequest(
     val contentColor: Color?,
     val colorScheme: ColorScheme?,
     val scrollBody: Boolean,
+    val centered: Boolean,
     val footer: (@Composable ColumnScope.() -> Unit)?,
     val body: @Composable ColumnScope.() -> Unit,
     // Reader uses its neutral dark theme and source screens have their own
@@ -155,13 +156,14 @@ fun Panel(
     contentColor: Color? = null,
     colorScheme: ColorScheme? = null,
     scrollBody: Boolean = true,
+    centered: Boolean = false,
     footer: (@Composable ColumnScope.() -> Unit)? = null,
     body: @Composable ColumnScope.() -> Unit,
 ) {
     val coordinator = checkNotNull(LocalPanelCoordinator.current) { "Panel requires PanelOverlayHost" }
     val parent = LocalPanelParent.current
     val request = rememberUpdatedState(
-        PanelRequest(title, close, containerColor, contentColor, colorScheme, scrollBody,
+        PanelRequest(title, close, containerColor, contentColor, colorScheme, scrollBody, centered,
             footer, body, currentCompositionLocalContext)
     )
     val entry = remember(coordinator, parent) { PanelEntry(request, parent) }
@@ -243,10 +245,11 @@ private fun PanelLayer(request: PanelRequest, active: Boolean) {
                     val compact = maxPanelHeight < 240.dp
                     val handleHeight = if (compact) 16.dp else 30.dp
                     val bottomPadding = if (compact) 4.dp else 12.dp
-                    val shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp,
+                    val shape = if(request.centered) RoundedCornerShape(28.dp) else RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp,
                         bottomStart = 24.dp, bottomEnd = 24.dp)
                     Surface(
-                        modifier = Modifier.align(Alignment.BottomCenter).widthIn(max = 640.dp)
+                        modifier = Modifier.align(if(request.centered) Alignment.Center else Alignment.BottomCenter)
+                            .then(if(request.centered) Modifier.padding(horizontal=22.dp,vertical=6.dp).widthIn(max=400.dp) else Modifier.widthIn(max=640.dp))
                             .fillMaxWidth().heightIn(max = maxPanelHeight)
                             .testTag(if (active) "panel-surface" else "covered-panel-surface")
                             .semantics { if (active) paneTitle = request.title }
@@ -276,7 +279,7 @@ private fun PanelLayer(request: PanelRequest, active: Boolean) {
                             modifier = Modifier.fillMaxWidth().padding(bottom = bottomPadding),
                             header = {
                                 Column(Modifier.fillMaxWidth().testTag("panel-header")) {
-                                    Box(Modifier.fillMaxWidth().height(handleHeight)
+                                    if(!request.centered) Box(Modifier.fillMaxWidth().height(handleHeight)
                                         .pointerInput(gesture, active) {
                                             if (!active) return@pointerInput
                                             detectVerticalDragGestures(

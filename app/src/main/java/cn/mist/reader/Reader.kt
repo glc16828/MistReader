@@ -36,6 +36,9 @@ import androidx.compose.ui.draw.*
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerInputChange
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.geometry.Offset
@@ -44,6 +47,7 @@ import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
@@ -182,7 +186,7 @@ fun ReaderDialogs(l: Library) {
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         AsyncImage(
-                            remember(l.pages[index]) {
+                            remember(l.pages[index],l.incognito) {
                                 request(l, l.pages[index]).newBuilder().size(180, 270).build()
                             }, "第 ${index + 1} 页", imageLoader = l.host.images,
                             modifier = Modifier.fillMaxWidth().aspectRatio(.7f),
@@ -278,7 +282,7 @@ fun ReaderDialogs(l: Library) {
         }
         "marks" ->
             ReaderPanel(l,"我的书签", dismiss,scrollBody=false) {
-                val marks = l.marks.filter { it.book.id == b.id }
+                val marks = l.marks.filter { sameOwnedBook(it.book,b) }
                 if (marks.isEmpty()) Hint("没有已保存的书签。")
                 LazyColumn {
                     items(marks) { s ->
@@ -306,12 +310,12 @@ fun ReaderDialogs(l: Library) {
                 val available =
                     l.chapters.indices.filter { i ->
                         val key = chapterKey(l.chapters[i])
-                        l.saved.none { it.book.id == b.id && chapterKey(it.chapter) == key } &&
-                            l.queue.none { it.book.id == b.id && chapterKey(it.chapter) == key }
+                        l.saved.none { sameOwnedBook(it.book,b) && chapterKey(it.chapter) == key } &&
+                            l.queue.none { sameOwnedBook(it.book,b) && chapterKey(it.chapter) == key }
                     }
                 val current = if(l.screen==Screen.Reader)l.part else
                     l.chapters.indexOfFirst { c ->
-                        c.url == l.history.find { it.book.id == b.id }?.chapter?.url
+                        c.url == l.history.find { sameOwnedBook(it.book,b) }?.chapter?.url
                     }
                 var chosen by remember {
                     mutableStateOf(
@@ -352,7 +356,7 @@ fun ReaderDialogs(l: Library) {
                         ) {
                             Box(Modifier.weight(1f)) { Line(l.chapters[i].name) }
                             if (i in available) Checkbox(i in chosen, null)
-                            else Small(if (l.queue.any { it.book.id == b.id && chapterKey(it.chapter) == chapterKey(l.chapters[i]) }) "已加入队列" else "已保存")
+                            else Small(if (l.queue.any { sameOwnedBook(it.book,b) && chapterKey(it.chapter) == chapterKey(l.chapters[i]) }) "已加入队列" else "已保存")
                         }
                     }
                 }
@@ -367,7 +371,7 @@ private fun ReaderChapterSheet(l: Library, dismiss: () -> Unit) {
     val chapters = l.chapters
     val current = l.part
     val downloaded = remember(book.id, l.saved) {
-        l.saved.filter { it.book.id == book.id }.map { chapterKey(it.chapter) }.toSet()
+        l.saved.filter { sameOwnedBook(it.book,book) }.map { chapterKey(it.chapter) }.toSet()
     }
     val read = l.bookMeta[book.id]?.read.orEmpty()
     var term by rememberSaveable(book.id) { mutableStateOf("") }
@@ -517,7 +521,8 @@ fun Reader(l: Library) {
             // page-list state below is keyed to layout/request changes.
             Reading(l, landscape, foreground, tools, quickPanel,
                 onQuickPanel={quickPanelName=quickPanel.toggled(it).name},
-                onToggleTools={tools=!tools;if(!tools)closeQuickPanel()})
+                onToggleTools={tools=!tools;if(!tools)closeQuickPanel()},
+                onHideTools={tools=false;closeQuickPanel()})
             // An already-warmed chapter may commit within one frame. Do not
             // flash a loading bar for such short requests.
             var showLoading by remember{mutableStateOf(false)}
@@ -534,7 +539,7 @@ fun Reader(l: Library) {
 @OptIn(kotlinx.coroutines.FlowPreview::class)
 @Composable
 private fun Reading(l: Library, landscape: Boolean, foreground:Boolean,tools:Boolean,
-    quickPanel:ReaderQuickPanel,onQuickPanel:(ReaderQuickPanel)->Unit,onToggleTools:()->Unit) {
+    quickPanel:ReaderQuickPanel,onQuickPanel:(ReaderQuickPanel)->Unit,onToggleTools:()->Unit,onHideTools:()->Unit) {
     val images = l.pages
     val chapter = l.chapters.getOrNull(l.part) ?: return
     val bookId = l.current.id
@@ -598,6 +603,26 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean,tools:Boo
         else if (!list.canScrollForward && (list.firstVisibleItemIndex > start ||
                 list.firstVisibleItemScrollOffset > startOffset)) images.lastIndex else i
 
+    val decodedPages = remember(readRequest) { mutableStateMapOf<Int, Boolean>() }
+    fun visiblePageIndices(): List<Int> =
+        if (single) spreads.getOrElse(pager.settledPage) { emptyList() }
+        else list.layoutInfo.visibleItemsInfo.filter { item ->
+            item.offset < list.layoutInfo.viewportEndOffset &&
+                item.offset + item.size > list.layoutInfo.viewportStartOffset
+        }.map { it.index }
+    fun terminalVisibleDecoded() =
+        decodedPages[images.lastIndex] == true && images.lastIndex in visiblePageIndices()
+    LaunchedEffect(layout, foreground) {
+        if (foreground) snapshotFlow {
+            visiblePageIndices().any { decodedPages[it] == true }
+        }.distinctUntilChanged().collect { visible ->
+            if (visible && l.requestId == readRequest && l.current.id == bookId && l.pages === images)
+                l.noteActualReading()
+        }
+    }
+    fun saveVisibleHistory(last: Int) =
+        l.saveHistory(if (terminalVisibleDecoded()) images.lastIndex else last, terminalVisibleDecoded = terminalVisibleDecoded())
+
     fun captureVisiblePosition(): Pair<Int, Int> {
         seekGeneration++
         moving?.cancel()
@@ -609,7 +634,7 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean,tools:Boo
         l.pos = page
         l.scrollOffset = offset
         storeReaderScrollFor(l, bookId, chapter, page, offset)
-        l.saveHistory(displayedLast(page))
+        saveVisibleHistory(displayedLast(page))
         l.flushHistory()
         flushReaderProgress(l)
         return page to offset
@@ -655,14 +680,14 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean,tools:Boo
                     l.pos = i
                     l.scrollOffset = 0
                     storeReaderScrollFor(l, bookId, chapter, i, 0)
-                    l.saveHistory(spreads[group].last())
+                    saveVisibleHistory(spreads[group].last())
                 } else {
                     list.scrollToItem(i)
                     val (page, offset) = stripPosition()
                     l.pos = page
                     l.scrollOffset = offset
                     storeReaderScrollFor(l, bookId, chapter, page, offset)
-                    l.saveHistory(displayedLast(page))
+                    saveVisibleHistory(displayedLast(page))
                 }
             } finally {
                 onDone()
@@ -704,17 +729,17 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean,tools:Boo
             val changed = l.pos != i
             l.pos = i
             l.scrollOffset = offset
-            if (changed) l.saveHistory(displayedLast(i))
+            if (changed) saveVisibleHistory(displayedLast(i))
         }
     }
     LaunchedEffect(single, list, pager, foreground) {
         if (foreground) {
-            snapshotFlow { Triple(l.pos, l.scrollOffset, displayedLast(l.pos)) }
+            snapshotFlow { listOf(l.pos, l.scrollOffset, displayedLast(l.pos), if(terminalVisibleDecoded()) 1 else 0) }
                 .distinctUntilChanged().debounce(350)
                 .collect { (i, offset, last) ->
                     if (i in images.indices && l.requestId==readRequest && l.current.id==bookId && l.pages===images) {
                         storeReaderScrollFor(l, bookId, chapter, i, if (single) 0 else offset)
-                        l.saveHistory(last)
+                        saveVisibleHistory(last)
                     }
                 }
         }
@@ -735,7 +760,7 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean,tools:Boo
                     l.chapters.getOrNull(l.part) == chapter && l.pages === images) {
                     l.pos = i
                     l.scrollOffset = offset
-                    l.saveHistory(displayedLast(i))
+                    saveVisibleHistory(displayedLast(i))
                 }
             } else if (single && l.requestId == readRequest && l.current.id == bookId &&
                 l.chapters.getOrNull(l.part) == chapter && l.pages === images) {
@@ -744,7 +769,7 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean,tools:Boo
                 storeReaderScrollFor(l, bookId, chapter, i, 0)
                 l.pos = i
                 l.scrollOffset = 0
-                l.saveHistory(group.last())
+                saveVisibleHistory(group.last())
             }
             flushReaderProgress(l)
         }
@@ -760,7 +785,7 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean,tools:Boo
                 l.pos = i
                 l.scrollOffset = offset
                 storeReaderScrollFor(l, bookId, chapter, i, offset)
-                l.saveHistory(displayedLast(i))
+                saveVisibleHistory(displayedLast(i))
                 l.flushHistory()
                 flushReaderProgress(l)
             }
@@ -810,7 +835,7 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean,tools:Boo
     val fingerprint = remember(l.current.sid, l.providers) { l.chapterCacheSourceFingerprint(l.current) }
     val nextChapters = remember(l.chapters, l.part, l.saved, bookId) {
         upcomingChapters(l.chapters.size, l.part).map { l.chapters[it] }.filter { next ->
-            l.saved.none { it.book.id == bookId && chapterKey(it.chapter) == chapterKey(next) }
+            l.saved.none { sameOwnedBook(it.book,l.current) && chapterKey(it.chapter) == chapterKey(next) }
         }
     }
     LaunchedEffect(readRequest, fingerprint, nextChapters, profile.chapterPreload, profile.wifiPreload,
@@ -852,12 +877,27 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean,tools:Boo
                     onTap = { x,y -> tapPage((pane + x) / pages.size, y) },
                     onSwitchSource = { switchSource() },
                     onEndSwipe = if (profile.flip && i == images.lastIndex) ({ advanceChapter(); Unit }) else null,
-                    onPalette = { palettes[i]=it }
+                    onPalette = { palettes[i]=it }, onBodyDrag = onHideTools,
+                    onDecode = { decodedPages[i]=it }
                 )
             }
         }
     }
 
+    val hideToolsLatest by rememberUpdatedState(onHideTools)
+    val bodyDragConnection=remember(layout) {
+        object:NestedScrollConnection {
+            override fun onPostScroll(consumed:Offset,available:Offset,source:NestedScrollSource):Offset {
+                // Scroller sends user-input only after touch slop. Transform-only
+                // pan/zoom consumes locally, while programmatic moves/fling use
+                // SideEffect. The artwork-only connection never sees chrome sliders.
+                if(source==NestedScrollSource.UserInput &&
+                    readerBodyDrag(consumed.x,consumed.y,single,profile.mode,.01f))
+                    hideToolsLatest()
+                return Offset.Zero
+            }
+        }
+    }
     val readerScrolling by remember(list,pager,single){derivedStateOf{
         if(single)pager.isScrollInProgress else list.isScrollInProgress
     }}
@@ -867,7 +907,7 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean,tools:Boo
         // The live optical layer is sampled only when controls and artwork settle.
         capture=tools && l.sheet.isBlank() && !readerScrolling && quickPanel==ReaderQuickPanel.None,
         body = {
-            Box(Modifier.fillMaxSize().background(backColor)) {
+            Box(Modifier.fillMaxSize().background(backColor).nestedScroll(bodyDragConnection).testTag("reader-artwork")) {
                 key(layout) {
                 if (single) {
                     if (profile.mode == 7)
@@ -885,7 +925,8 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean,tools:Boo
                             onTap = { _,_ -> toggleTools() },
                             onSwitchSource = { switchSource() },
                             onEndSwipe = if (profile.flip && i==images.lastIndex) ({ if(!list.canScrollForward)advanceChapter(); Unit }) else null,
-                            onPalette = { palettes[i]=it })
+                            onPalette = { palettes[i]=it }, onBodyDrag = onHideTools,
+                    onDecode = { decodedPages[i]=it })
                     }
                     item {
                         Box(
@@ -914,7 +955,7 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean,tools:Boo
                 ) {
                     AnimatedVisibility(
                         tools,
-                        Modifier.align(Alignment.TopCenter),
+                        Modifier.align(Alignment.TopCenter).testTag("reader-top-chrome"),
                         enter = if (l.reduce) EnterTransition.None else fadeIn(tween(180)) + slideInVertically(spring(dampingRatio = 1f, stiffness = 550f)) { -it / 3 },
                         exit = if (l.reduce) ExitTransition.None else fadeOut(tween(135)) + slideOutVertically(tween(160)) { -it / 3 },
                     ) {
@@ -948,7 +989,7 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean,tools:Boo
                     }
                     AnimatedVisibility(
                         tools,
-                        Modifier.align(Alignment.BottomCenter),
+                        Modifier.align(Alignment.BottomCenter).testTag("reader-bottom-chrome"),
                         enter = if (l.reduce) EnterTransition.None else fadeIn(tween(180)) + slideInVertically(spring(dampingRatio = 1f, stiffness = 550f)) { it / 3 },
                         exit = if (l.reduce) ExitTransition.None else fadeOut(tween(135)) + slideOutVertically(tween(160)) { it / 3 },
                     ) {

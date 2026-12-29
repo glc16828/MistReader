@@ -47,10 +47,16 @@ private val publicFeedField = Regex("""rule(?:Recommend|Recommendation|Rank|Rank
  * in a retained rule excludes that provider rather than creating a subtly broken source. */
 private fun portableProvider(p:Provider):Provider? {
     if(isRetiredPlugin(p))return null
-    val filtered=p.rules.filterKeys{ it in ruleFields || publicFeedField.matches(it) }
+    // Resolve legacy paging only through the engine's declarative validation. An
+    // explicitly supplied modern rule wins, and unsupported legacy scripts are ignored.
+    val filtered=p.rules.filterKeys{ it in ruleFields || publicFeedField.matches(it) }.toMutableMap()
+    for(key in listOf("ruleChapterNextUrl","ruleContentNextUrl")) {
+        if(filtered[key].isNullOrBlank()) p[key].takeIf(String::isNotBlank)?.let { filtered[key]=it }
+    }
     if(filtered.values.any{ !portableText(it) || it.contains("@header:",ignoreCase=true) || Provider.unsafe.containsMatchIn(it) })return null
     if(!portableText(p.id))return null
-    val copy=p.copy(rules=filtered)
+    val normalized=p.copy(rules=filtered)
+    val copy=if(normalized.id==p.id)normalized else normalized.copy(stableId=p.id.takeIf { normalized.validStableSourceId(it) })
     if(copy.name.isBlank() || copy.host.isBlank() || copy.id!=p.id)return null
     return copy
 }

@@ -215,6 +215,8 @@ private fun AppearanceSettings(l:Library) {
             SettingsDivider()
             ChoiceRow("主题色",Icons.Outlined.Palette,paletteNames,paletteIds.indexOf(look.palette).coerceAtLeast(0),
                 optionIcons=listOf(Icons.Outlined.Palette,Icons.Outlined.InvertColors)){look.selectPalette(paletteIds[it])}
+            SettingsDivider()
+            LauncherIconChoice(l)
         }
         SettingsGroup("界面"){
             SettingsToggle("触感反馈",Icons.Outlined.Vibration,l.touch,change=l::changeInterfaceHaptics)
@@ -226,6 +228,41 @@ private fun AppearanceSettings(l:Library) {
             SettingsToggle("固定导航栏",Icons.Outlined.ViewDay,!look.compactDock,"关闭后随滑动收起"){look.selectCompact(!it)}
             SettingsDivider()
             SettingsToggle("减弱动态效果",Icons.Outlined.SlowMotionVideo,l.reduceMotionPreference,"同时尊重系统无障碍设置",change=l::changeReduceMotion)
+        }
+    }
+}
+
+@Composable
+private fun LauncherIconChoice(l:Library){
+    val manager=l.host.launcherIcon
+    var choosing by remember{mutableStateOf(false)}
+    SettingsRow("应用图标",Icons.Outlined.Apps,manager.current.title){choosing=true}
+    if(choosing&&!LocalNavigationPreview.current)Panel("应用图标",{choosing=false}){
+        Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(12.dp)){
+            MistLauncherIcon.entries.chunked(2).forEach{row->
+                Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(10.dp)){
+                    row.forEach{item->
+                        val selected=manager.current==item
+                        val icon=remember(item){runCatching{l.host.getDrawable(item.resource)?.toBitmap(144,144)?.asImageBitmap()}.getOrNull()}
+                        Glass(Modifier.weight(1f),radius=20.dp,panel=true){
+                            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp))
+                                .clickable{
+                                    if(manager.select(item)){choosing=false;l.notify("已切换为${item.title}，桌面更新可能稍有延迟")}
+                                    else l.notify("图标切换未完成，请重试")
+                                }.padding(12.dp),horizontalAlignment=Alignment.CenterHorizontally,
+                                verticalArrangement=Arrangement.spacedBy(7.dp)){
+                                if(icon!=null)Image(icon,item.title,Modifier.size(76.dp))
+                                else Icon(Icons.Outlined.AutoStories,null,modifier=Modifier.size(76.dp))
+                                Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(4.dp)){
+                                    Text(item.title,fontSize=15.sp,fontWeight=FontWeight.Medium)
+                                    if(selected)Icon(Icons.Rounded.Check,"当前图标",tint=accent,modifier=Modifier.size(17.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            SettingsNote("桌面图标由系统刷新，部分桌面可能稍有延迟。")
         }
     }
 }
@@ -307,7 +344,8 @@ private fun StorageSettings(l:Library){
 @Composable
 private fun AboutBrand(l:Library){
     val version=remember{runCatching{l.host.packageManager.getPackageInfo(l.host.packageName,0).versionName}.getOrNull().orEmpty()}
-    val icon=remember{runCatching{l.host.packageManager.getApplicationIcon(l.host.applicationInfo).toBitmap(144,144).asImageBitmap()}.getOrNull()}
+    val selectedIcon=l.host.launcherIcon.current
+    val icon=remember(selectedIcon){runCatching{l.host.getDrawable(selectedIcon.resource)?.toBitmap(144,144)?.asImageBitmap()}.getOrNull()}
     Column(Modifier.fillMaxWidth().padding(top=20.dp,bottom=12.dp),horizontalAlignment=Alignment.CenterHorizontally,
         verticalArrangement=Arrangement.spacedBy(6.dp)){
         if(icon!=null)Image(icon,"雾漫图标",Modifier.size(76.dp))
@@ -440,7 +478,9 @@ fun Settings(l:Library,onSectionChange:(Boolean)->Unit={}){
                         SettingsDivider()
                         SettingsRow("恢复本机自动备份",Icons.Outlined.History,enabled=!opening&&!l.importing&&!l.sourcesSaving){inspectBackup(null)}
                     }
-                    SettingsNote(if(l.lastBackupAt>0L)"最近备份："+java.text.DateFormat.getDateTimeInstance().format(java.util.Date(l.lastBackupAt)) else "尚未创建备份")
+                    SettingsNote(if(l.lastBackupAt>0L)"本机最近成功："+java.text.DateFormat.getDateTimeInstance().format(java.util.Date(l.lastBackupAt)) else "尚未记录本机成功备份")
+                    SettingsNote(if(l.lastExternalBackupAt>0L)"外部最近成功："+java.text.DateFormat.getDateTimeInstance().format(java.util.Date(l.lastExternalBackupAt)) else "尚未记录外部成功备份")
+                    if(l.backupFailure.isNotBlank())SettingsNote(l.backupFailure)
                     SettingsNote("备份不含账号凭据、请求头、临时变量、漫画文件或下载内容。请妥善保存文件。")
                 }
                 else->LaunchedEffect(section){section=""}

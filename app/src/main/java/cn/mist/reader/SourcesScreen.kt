@@ -14,6 +14,7 @@ import kotlin.math.roundToInt
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -442,6 +443,7 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
         }
     }
     l.previewImportReport?.takeUnless{l.importing||l.sourcesSaving}?.let{report->
+        val plan=remember(report,providers){report.mergePlan(providers)}
         Panel("导入预览",l::cancelSourceImport,footer={
             Button(onClick=l::confirmSourceImport,enabled=l.previewSources.isNotEmpty()&&!l.importing&&!l.sourcesSaving,
                 modifier=Modifier.fillMaxWidth()){Text("保存")}
@@ -449,7 +451,9 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
         }){
             Column(verticalArrangement=Arrangement.spacedBy(6.dp)){
                 Hint("读取 ${report.total} 条 · 可导入 ${report.accepted.size} 条 · 不支持 ${report.rejected.size} 条")
-                Text("可保存 ${report.accepted.size} 项 · 重复 ${report.duplicateCount} 项",fontSize=13.sp)
+                Text("新增 ${plan.additions.size} 项 · 库内重复 ${plan.existingDuplicates} 项 · 文件内重复 ${plan.fileDuplicates} 项",fontSize=13.sp)
+                if(plan.variants.isNotEmpty())Text("同站同名但规则不同 ${plan.variants.size} 项，将独立保留",fontSize=12.sp,color=mute)
+                if(plan.suspected.isNotEmpty())Text("疑似同站版本 ${plan.suspected.size} 项（附加字段或说明不同），不自动合并",fontSize=12.sp,color=mute)
                 if(report.rejected.isNotEmpty()){
                     var showReasons by remember(report){mutableStateOf(false)}
                     var reasonPage by remember(report){mutableIntStateOf(0)}
@@ -794,7 +798,7 @@ private fun sourceStatusLabel(condition:SourceCondition,reason:String?,health:So
 }
 
 @Composable
-private fun SourceListRow(
+internal fun SourceListRow(
     p:Provider,reason:String?,health:SourceHealth?,compatible:Boolean,
     selecting:Boolean,checked:Boolean,onTap:()->Unit,onLongPress:()->Unit,interactive:Boolean=true,
     swipeOpen:Boolean=false,onSwipe:(Boolean)->Unit={},canManage:Boolean=false,pinned:Boolean=false,
@@ -818,25 +822,37 @@ private fun SourceListRow(
         val translated by animateFloatAsState(target,
             if(reduced||dragging||selecting)snap() else spring(.88f,560f),label="图源左滑")
         val latestOffset=rememberUpdatedState(translated)
+        val wasOpen=rememberUpdatedState(swipeOpen)
+        var beganOpen by remember(p.id){mutableStateOf(false)}
+        var gestureDelta by remember(p.id){mutableFloatStateOf(0f)}
+        val closeThreshold=with(LocalDensity.current){48.dp.toPx()}
         val gesture=if(interactive&&!selecting)Modifier.pointerInput(p.id,revealPx){
+            val velocity=VelocityTracker()
             detectHorizontalDragGestures(
                 onDragStart={
+                    velocity.resetTracking()
                     dragOffset=latestOffset.value.coerceIn(-revealPx,0f)
+                    beganOpen=wasOpen.value
+                    gestureDelta=0f
                     dragging=true
                     latestBegin.value()
                 },
                 onHorizontalDrag={change,amount->
                     change.consume()
+                    velocity.addPosition(change.uptimeMillis,change.position)
+                    gestureDelta+=amount
                     dragOffset=(dragOffset+amount).coerceIn(-revealPx,0f)
                 },
                 onDragEnd={
-                    val open=sourceSwipeShouldOpen(dragOffset,revealPx)
+                    val fastClose=beganOpen && gestureDelta>8.dp.toPx() && velocity.calculateVelocity().x>450.dp.toPx()
+                    val open=!fastClose && sourceSwipeSettlesOpen(beganOpen,gestureDelta,dragOffset,revealPx,closeThreshold)
                     latestSwipe.value(open)
                     dragging=false
                 },
                 onDragCancel={dragging=false}
             )
         }else Modifier
+        Box(Modifier.fillMaxWidth().then(gesture)) {
         if(!selecting&&(swipeOpen||dragging||translated<-.5f)){
             Row(Modifier.align(Alignment.CenterEnd).width(revealWidth)
                 // During a drag the buttons should not be separate focusable
@@ -855,7 +871,6 @@ private fun SourceListRow(
         Row(Modifier.fillMaxWidth().offset{IntOffset(translated.roundToInt(),0)}
             .clip(shape)
             .background(if(checked)accent.copy(.13f)else card)
-            .then(gesture)
             .combinedClickable(enabled=interactive,role=Role.Button,
                 onClickLabel=if(selecting)"切换选择" else "浏览图源",
                 onLongClickLabel="选择图源",onClick=onTap,onLongClick=onLongPress)
@@ -880,6 +895,7 @@ private fun SourceListRow(
             if(selecting)Icon(if(checked)Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
                 if(checked)"已选" else "未选",tint=if(checked)accent else mute,modifier=Modifier.size(22.dp))
         }
+    }
     }
 }
 
@@ -1042,7 +1058,7 @@ private fun SourceDetail(l:Library,p:Provider,close:()->Unit,onTest:()->Unit,onD
     val warnings by produceState<List<String>>(emptyList(),p.rules,diagnostics){
         value=if(diagnostics)withContext(Dispatchers.IO){runCatching{p.compatibilityWarnings}.getOrDefault(emptyList())}else emptyList()
     }
-    val draftProvider=p.copy(rules=p.rules+drafts)
+    val draftProvider=remember(p,drafts){editedSourceRules(p,drafts)}
     Panel("规则与诊断",close){
         Column(verticalArrangement=Arrangement.spacedBy(6.dp)){
             Text(sourceDisplayName(p),fontSize=16.sp,fontWeight=FontWeight.SemiBold)
@@ -1079,8 +1095,10 @@ private fun SourceDetail(l:Library,p:Provider,close:()->Unit,onTest:()->Unit,onD
                 val key=keys[ruleKey]
                 OutlinedTextField(drafts[key].orEmpty(),{drafts=drafts+(key to it)},modifier=Modifier.fillMaxWidth(),
                     label={Text(key)},minLines=3,maxLines=6,shape=rounded)
+                Text("已修改 ${keys.count{drafts[it].orEmpty()!=p[it]}} 项；清空字段会同时移除旧别名。",fontSize=12.sp,color=mute)
                 Button(onClick={
-                    if(l.providers.any{it.id!=p.id&&it.id==draftProvider.id})l.notify("已存在相同图源")
+                    if(draftProvider==p){edit=false;close()}
+                    else if(l.providers.any{it.id!=p.id&&it.remoteIdentity==draftProvider.remoteIdentity})l.notify("已存在相同图源")
                     else{l.persistSources(l.providers.map{if(it.id==p.id)draftProvider else it});edit=false;close()}
                 },enabled=!l.importing&&!l.sourcesSaving,modifier=Modifier.fillMaxWidth()){Text("保存规则")}
             }

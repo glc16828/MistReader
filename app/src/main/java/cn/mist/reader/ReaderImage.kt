@@ -178,6 +178,13 @@ internal fun readerPrefetchAllowed(l: Library, wifiOnly:Boolean):Boolean = runCa
 }.getOrDefault(false)
 
 /** A deliberate forward swipe at the boundary, not a diagonal, tap, or reverse swipe. */
+/** A completed dominant-axis single-finger gesture on the artwork, never a tap. */
+internal fun readerBodyDrag(dx:Float,dy:Float,paged:Boolean,mode:Int,threshold:Float):Boolean {
+    val main = if (!paged || mode==7) abs(dy) else abs(dx)
+    val cross = if (!paged || mode==7) abs(dx) else abs(dy)
+    return main >= threshold && main > cross
+}
+
 internal fun readerEndSwipe(dx:Float,dy:Float,paged:Boolean,rtl:Boolean,threshold:Float):Boolean {
     if (!dx.isFinite() || !dy.isFinite() || !threshold.isFinite() || threshold<=0f)return false
     return if(paged) abs(dx)>abs(dy)*1.35f && (if(rtl)dx else -dx)>=threshold
@@ -215,6 +222,7 @@ internal fun ReaderPage(
     modifier: Modifier = Modifier, foreground: Boolean = true, forceRefresh: Boolean = false,
     onTap: (Float, Float) -> Unit, onPalette: (Color) -> Unit = {}, onFresh: () -> Unit = {},
     onSwitchSource: (() -> Unit)? = null, onEndSwipe: (() -> Unit)? = null,
+    onBodyDrag: () -> Unit = {}, onDecode: (Boolean) -> Unit = {},
 ) {
     var ratio by remember(path, profile.crop, profile.wide) {
         mutableFloatStateOf(if (paged) .73f else readerImageRatio(l, path, profile.crop))
@@ -261,6 +269,7 @@ internal fun ReaderPage(
     val tap by rememberUpdatedState(onTap)
     val color by rememberUpdatedState(onPalette)
     val latestEndSwipe by rememberUpdatedState(onEndSwipe)
+    val latestBodyDrag by rememberUpdatedState(onBodyDrag)
     val density = LocalDensity.current
 
     BoxWithConstraints(
@@ -302,17 +311,22 @@ internal fun ReaderPage(
                 // Observe, never consume, a one-finger forward swipe at the final page.
                 // Let the actual pager/strip process motion and never turn a zoom/pan into a chapter change.
                 .pointerInput(path,paged,profile.mode,onEndSwipe!=null,w,h,vw,vh) {
-                    if(onEndSwipe==null)return@pointerInput
+                    
                     awaitEachGesture {
                         val down=awaitFirstDown(requireUnconsumed=false,pass=PointerEventPass.Initial)
                         var point=down.position
                         var multiple=false
+                        val zoomAtStart=zoom
                         do {
                             val event=awaitPointerEvent(PointerEventPass.Final)
                             if(event.changes.count{it.pressed || it.previousPressed}>1)multiple=true
                             event.changes.firstOrNull{it.id==down.id}?.let{point=it.position}
                         } while(event.changes.any{it.pressed})
                         val delta=point-down.position
+                        if(!multiple && zoomAtStart<=1.01f && zoom<=1.01f &&
+                            (!paged || if(profile.mode==7) h<=vh+1f else w<=vw+1f) &&
+                            readerBodyDrag(delta.x,delta.y,paged,profile.mode,viewConfiguration.touchSlop))
+                            latestBodyDrag()
                         val threshold=((if(paged)size.width else size.height)*.16f).coerceAtMost(88.dp.toPx())
                         if(!multiple && zoom<=1.01f && (!paged || w<=vw+1f) &&
                             readerEndSwipe(delta.x,delta.y,paged,readerRtl(profile.mode),threshold.coerceAtLeast(32.dp.toPx())))
@@ -381,11 +395,11 @@ internal fun ReaderPage(
                         },
                     contentScale = ContentScale.Fit,
                     colorFilter = effect,
-                    onLoading = { loading = true },
+                    onLoading = { loading = true; onDecode(false) },
                     onSuccess = {
                         loading = false
                         autoAttempt = 0
-                        if(l.screen==Screen.Reader && l.requestId==mountedRequest && l.current.id==mountedBook)l.noteActualReading()
+                        if(l.screen==Screen.Reader && l.requestId==mountedRequest && l.current.id==mountedBook)onDecode(true)
                         checkProof?.let { (sourceId,fingerprint)->
                             l.markSourcePageDecoded(sourceId,fingerprint,
                                 fromNetwork=it.result.dataSource==coil.decode.DataSource.NETWORK,
@@ -403,7 +417,7 @@ internal fun ReaderPage(
                         }
                         averageEdge(d)?.let(color)
                     },
-                    onError = { loading = false; terminalError=it.result.throwable; failed = true }
+                    onError = { onDecode(false); loading = false; terminalError=it.result.throwable; failed = true }
                 )
                 if (loading) CircularProgressIndicator(Modifier.size(28.dp),color=if(profile.background==1)Color.Black else Color.White)
             }
