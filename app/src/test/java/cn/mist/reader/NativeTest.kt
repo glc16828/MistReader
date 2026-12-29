@@ -227,7 +227,10 @@ class NativeTest {
         ui.onNodeWithContentDescription(book.title).performTouchInput { longClick() }
         ui.onNodeWithText("已选 1 部漫画").assertExists()
         ui.onNodeWithContentDescription("已选择").assertExists()
+        ui.onNodeWithText("更多",substring=false).performClick()
         ui.onNodeWithText("更换封面").assertExists()
+        ui.onNodeWithText("作品详情").assertExists()
+        ui.onNodeWithContentDescription("关闭").performClick()
         ui.onNodeWithText("移出收藏",substring=false).performClick()
         ui.onNodeWithText("移出 1 部收藏？").assertExists()
         ui.onNodeWithText("确认移出").performClick()
