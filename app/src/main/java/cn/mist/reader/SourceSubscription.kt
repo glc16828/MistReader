@@ -61,7 +61,7 @@ internal fun planSubscriptionUpdate(
     now: Long = System.currentTimeMillis(),
 ): SubscriptionPlan {
     require(safeSubscriptionAddress(url) == url) { "订阅地址无效" }
-    val fresh = incoming.distinctBy { it.remoteIdentity }
+    val fresh = incoming.filterNot(::isRetiredPlugin).distinctBy { it.remoteIdentity }
     require(fresh.isNotEmpty() && fresh.size <= MAX_SUBSCRIPTION_MEMBERS &&
         fresh.all { it.remoteIdentity.length in 1..16384 }) { "订阅图源数量无效" }
     val before = previous?.members.orEmpty()
@@ -78,12 +78,16 @@ internal fun planSubscriptionUpdate(
     for (source in fresh) {
         val identity = source.remoteIdentity
         val site = source.name to source.host
-        val oldMember = (previousByRemote[identity] ?: previousBySite[site]?.singleOrNull()
+        val exactMember=previousByRemote[identity] ?: previousBySite[site]?.singleOrNull()?.takeIf{
+            byLocal[it.localId]?.remoteIdentity==identity
+        }
+        val oldMember = (exactMember ?: previousBySite[site]?.singleOrNull()
             ?.takeIf { incomingBySite[site]?.size == 1 && it.remoteId !in matched &&
                 MistPluginManifest.ofProvider(source)==null &&
-                !it.remoteId.startsWith("${it.sourceName}|${it.website}|mistplugin:") })
+                !it.remoteId.startsWith("${it.sourceName}|${it.website}|mistplugin:") &&
+                (!allowRestoreDeleted || byLocal[it.localId]==null) })
         val previousLocal = oldMember?.let { byLocal[it.localId] }
-        val exact = byLocal[identity] ?: oldByRemote[identity]?.singleOrNull()
+        val exact = byLocal[identity]?.takeIf{it.remoteIdentity==identity} ?: oldByRemote[identity]?.firstOrNull()
         // If another local source already uses the new exact rules, do not overwrite two identities.
         val old = exact ?: previousLocal
         if (oldMember != null) matched.add(oldMember.remoteId)
@@ -93,10 +97,10 @@ internal fun planSubscriptionUpdate(
             current += oldMember.copy(remoteId = identity, present = true)
             continue
         }
-        val localId = old?.id ?: oldMember?.localId?.takeIf { source.validStableSourceId(it) } ?: identity
+        val localId = old?.id ?: oldMember?.localId?.takeIf { source.validStableSourceId(it) && byLocal[it]==null } ?: allocateSourceLocalId(source,byLocal)
         val next = source.copy(
             active = old?.active ?: true,
-            stableId = localId.takeIf { it != identity && source.validStableSourceId(it) },
+            stableId = localId.takeIf { source.validStableSourceId(it) },
         )
         // A changed rule cannot silently overwrite an unrelated extant source with a different identity.
         if (old == null) added++ else if (old.rules != next.rules) updated++

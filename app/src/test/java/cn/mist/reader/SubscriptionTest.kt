@@ -42,7 +42,7 @@ class SubscriptionTest {
         assertFalse(newA.active)
         assertEquals("/new/search?keyword=searchKey",newA["ruleSearchUrl"])
         assertTrue(refresh.providers.any{it.id==b.id && it.active})
-        assertTrue(refresh.providers.any{it.id==c.id && it.active})
+        assertTrue(refresh.providers.any{it.id==c.remoteIdentity && it.active})
         assertEquals(1,refresh.subscription.added)
         assertEquals(1,refresh.subscription.updated)
         assertEquals(1,refresh.subscription.disappeared)
@@ -68,7 +68,7 @@ class SubscriptionTest {
         assertTrue(refresh.providers.isEmpty())
         assertEquals(1,refresh.subscription.skippedDeleted)
         val explicit=planSubscriptionUpdate(emptyList(),listOf(changedA),address,refresh.subscription,true)
-        assertEquals(a.id,explicit.providers.single().id)
+        assertEquals(a.remoteIdentity,explicit.providers.single().id)
         assertTrue(explicit.providers.single().active)
     }
 
@@ -78,7 +78,7 @@ class SubscriptionTest {
         val first=planSubscriptionUpdate(listOf(a,b),listOf(a,b),address,null)
         val c=source("甲","/c?q=searchKey")
         val refresh=planSubscriptionUpdate(first.providers,listOf(c),address,first.subscription)
-        assertEquals(setOf(a.id,b.id,c.id),refresh.providers.map{it.id}.toSet())
+        assertEquals(setOf(a.remoteIdentity,b.remoteIdentity,c.remoteIdentity),refresh.providers.map{it.id}.toSet())
         assertEquals(1,refresh.subscription.added)
         assertEquals(2,refresh.subscription.disappeared)
     }

@@ -73,7 +73,9 @@ fun Layered(l: Library, capture:Boolean=true, body: @Composable () -> Unit, over
                 drawContent()
             }
         }){
-            CompositionLocalProvider(Backdrop provides null,Crystal provides false,Quality provides quality){body()}
+            // Body controls have no live backdrop. Keep their material locals
+            // constant while capture toggles; only overlay glass is resampled.
+            CompositionLocalProvider(Backdrop provides null,Crystal provides false,Quality provides 2){body()}
         }
         CompositionLocalProvider(
             Backdrop provides if(quality==2)null else layer,

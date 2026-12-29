@@ -68,11 +68,14 @@ data class SourceHealth(
 /** New, compatible user-imported sources are enabled; preserve existing user choices. */
 fun mergeImportedSources(old:List<Provider>,incoming:List<Provider>):List<Provider> {
     val byId=old.associateBy { it.id }.toMutableMap()
-    val byRemote=old.associateBy { it.remoteIdentity }
-    incoming.forEach { p ->
-        val previous=byId[p.id] ?: byRemote[p.remoteIdentity]
+    val byRemote=old.groupBy { it.remoteIdentity }
+    incoming.distinctBy { it.remoteIdentity }.forEach { p ->
+        if(isRetiredPlugin(p)) return@forEach
+        val previous=byRemote[p.remoteIdentity]?.firstOrNull()
+        // A new variant gets its full fingerprint; old records and their history stay untouched.
+        val targetId=previous?.id ?: allocateSourceLocalId(p,byId)
         val retained=p.copy(active=previous?.active ?: true,
-            stableId=previous?.id?.takeIf { it!=p.remoteIdentity && p.validStableSourceId(it) })
+            stableId=targetId.takeIf { p.validStableSourceId(it) })
         byId[retained.id]=retained
     }
     return byId.values.toList()
@@ -149,11 +152,11 @@ fun validatedProviderRecords(root: JsonArray): List<Provider> = root.map { node 
         require(v.isJsonPrimitive && v.asJsonPrimitive.isString) { "图源规则格式有误" }
         k to v.asString
     }
-    val plain=MistPluginManifest.upgradeKnownPublicIndexDemo(Provider(rules))
+    val plain=Provider(rules)
     val stored=item.get("stableId")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString
-    val p=plain.copy(stableId=stored?.takeIf { plain.validStableSourceId(it) && it!=plain.remoteIdentity })
+    val p=plain.copy(stableId=stored?.takeIf { plain.validStableSourceId(it) })
     require(p.name.isNotBlank()) { "发现空名称图源" }
-    p.copy(active=item.get("active")?.asBoolean==true && runCatching { p.canEnable }.getOrDefault(false))
+    p.copy(active=!isRetiredPlugin(p) && item.get("active")?.asBoolean==true && runCatching { p.canEnable }.getOrDefault(false))
 }.distinctBy { it.id }
 
 inline fun <reified T> decodeValue(text: String?, fallback: T): T =

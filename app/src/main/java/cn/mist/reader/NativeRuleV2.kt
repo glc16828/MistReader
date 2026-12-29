@@ -1,7 +1,6 @@
 package cn.mist.reader
 
 import com.google.gson.JsonObject
-import com.google.gson.JsonParser
 
 /**
  * Native rule v2 is a versioned, closed set of data transformations.
@@ -15,16 +14,17 @@ internal data class NativeValueRule(
 ) {
     fun apply(input: List<String>): List<String> {
         val result=ArrayList<String>()
-        val pattern=if(op in setOf("capture","exclude")) safeRegex(first) else null
+        val pattern=if(op in setOf("capture","captureFirst","exclude")) safeRegex(first) else null
         for(value in input) {
             if(result.size>=4000)break
             when(op) {
-                "capture" -> {
+                "capture","captureFirst" -> {
                     // Linear-time RE2/J, bounded input and result. Captures data, never code.
                     if(value.length>2_000_000)continue
                     val matcher=pattern!!.matcher(value)
                     while(result.size<4000 && matcher.find()) {
                         matcher.group(group)?.trim()?.takeIf{it.isNotBlank()&&it.length<=65536}?.let(result::add)
+                        if(op=="captureFirst")break
                     }
                 }
                 "exclude" -> if(value.length<=65536 && !pattern!!.matcher(value).find())result.add(value)
@@ -36,6 +36,7 @@ internal data class NativeValueRule(
                 }
                 "trim" -> result.add(value.trim())
                 "splitLines" -> value.lineSequence().take(4000-result.size).map(String::trim).filter(String::isNotBlank).forEach(result::add)
+                "splitLiteral" -> if(value.length<=65536) value.splitToSequence(first).take(4000-result.size).map(String::trim).filter(String::isNotBlank).forEach(result::add)
             }
         }
         return result.filter{it.isNotBlank()&&it.length<=65536}
@@ -44,7 +45,7 @@ internal data class NativeValueRule(
 
 internal fun parseNativeValueRule(rule:String):NativeValueRule {
     require(rule.startsWith(NATIVE_VALUE_PREFIX,true) && rule.length<=4096) { "原生转换规则无效" }
-    val data=JsonParser.parseString(rule.substring(NATIVE_VALUE_PREFIX.length))
+    val data=boundedStrictJson(rule.substring(NATIVE_VALUE_PREFIX.length)) ?: error("原生转换必须是严格 JSON")
     require(data.isJsonObject) { "原生转换必须是 JSON 对象" }
     val o=data.asJsonObject
     fun str(key:String,required:Boolean=true):String {
@@ -59,7 +60,7 @@ internal fun parseNativeValueRule(rule:String):NativeValueRule {
     }
     val select=str("select")
     val op=str("op")
-    require(select.isNotBlank() && !select.startsWith(NATIVE_VALUE_PREFIX,true) &&
+    require(select.isNotBlank() && !select.contains(NATIVE_VALUE_PREFIX,true) &&
         !select.contains("@header:",true) && !select.contains("@charset:",true) && !select.contains("@put:",true)) {
         "原生转换仅支持单层数据选择器"
     }
@@ -88,7 +89,7 @@ internal fun parseNativeValueRule(rule:String):NativeValueRule {
             safeRegex(pattern)
             NativeValueRule(select,op,pattern)
         }
-        "capture" -> {
+        "capture","captureFirst" -> {
             keys("pattern","group")
             val p=str("pattern")
             val value=o.get("group")
@@ -97,6 +98,11 @@ internal fun parseNativeValueRule(rule:String):NativeValueRule {
             val group=value.asInt
             require(group in 1..8 && group<=safeRegex(p).matcher("").groupCount()) { "捕获组不存在" }
             NativeValueRule(select,op,p,group=group)
+        }
+        "splitLiteral" -> {
+            keys("delimiter");val delimiter=str("delimiter")
+            require(select!="@raw" && delimiter.length in 1..4 && delimiter.none { it.isLetterOrDigit() || it.isWhitespace() }) { "只允许固定标点分隔符" }
+            NativeValueRule(select,op,delimiter)
         }
         "trim","splitLines" -> {
             keys()
@@ -142,6 +148,8 @@ private val trimAlias=Regex("""(?is)^(.{1,2048}?)\s*@js:\s*result\.trim\(\s*\)\s
 private val imageMapAlias=Regex("""(?is)^(.{1,2048}?)\s*@js:\s*(?:list\s*=\s*)?result\.split\(\s*(['"])\\n\2\s*\)\s*(?:;\s*list\s*)?\.map\(\s*x\s*=>\s*'<img src=\\?"'\s*\+\s*x\s*\+\s*'\\?">'\s*\)\.join\(\s*(['"])\\n\3\s*\)\s*;?$""")
 private val imageLoopAlias=Regex("""(?is)^(.{1,2048}?)\s*@js:\s*list\s*=\s*result\.split\(\s*(['"])\\n\2\s*\)\s*;\s*html\s*=\s*''\s*;\s*for\s*\(\s*i\s+in\s+list\s*\)\s*\{\s*html\s*\+=\s*'<img src="'\s*\+\s*list\[i\]\s*\+\s*'">\\n'\s*;?\s*\}\s*html\s*;?$""")
 private val captureLoopAlias=Regex("""(?is)^@js:\s*var\s+s\s*=\s*String\(result\)\s*;\s*var\s+re\s*=\s*/([^\r\n]{1,160})/g\s*;\s*var\s+m\s*;\s*var\s+out\s*=\s*\[\]\s*;\s*while\s*\(\s*\(m\s*=\s*re\.exec\(s\)\)\s*!==\s*null\s*\)\s*\{\s*out\.push\(m\[([1-8])\]\)\s*;?\s*\}\s*out\s*;?$""")
+private val captureFirstAlias=Regex("""(?s)^(.{1,1024}?)\s*@js:\s*(?:result|String\(result\))\.match\(/([^/\r\n]{1,160})/\)\[([1-8])\]\s*;?$""",RegexOption.IGNORE_CASE)
+private val splitLiteralAlias=Regex("""(?s)^(.{1,1024}?)\s*@js:\s*result\.split\(\s*(['"])([^'"\\\r\n]{1,4})\2\s*\)\s*;?$""",RegexOption.IGNORE_CASE)
 private val nativeMetadataMarker=Regex("(?i)@(header|charset|put):")
 
 /** Move only a complete leading object header to the standard trailing position.
@@ -192,6 +200,8 @@ internal fun compileNativeAlias(input:String):String {
             val imageMap=imageMapAlias.matchEntire(expression)
             val imageLoop=imageLoopAlias.matchEntire(expression)
             val capture=captureLoopAlias.matchEntire(expression)
+            val firstCapture=captureFirstAlias.matchEntire(expression)
+            val split=splitLiteralAlias.matchEntire(expression)
             when {
                 // JSON.parse of an already selected JSON string is inert parsing, not code.
                 parsed!=null -> checkedSelector(parsed.groupValues[1])?.takeIf { it.startsWith('$') }
@@ -215,6 +225,8 @@ internal fun compileNativeAlias(input:String):String {
                 }
                 imageMap!=null -> checkedSelector(imageMap.groupValues[1])?.let{nativeRule(it,"splitLines")}
                 imageLoop!=null -> checkedSelector(imageLoop.groupValues[1])?.let{nativeRule(it,"splitLines")}
+                firstCapture!=null -> checkedSelector(firstCapture.groupValues[1])?.let { nativeRule(it,"captureFirst","pattern" to firstCapture.groupValues[2],"group" to firstCapture.groupValues[3]) }
+                split!=null -> checkedSelector(split.groupValues[1])?.let { nativeRule(it,"splitLiteral","delimiter" to split.groupValues[3]) }
                 capture!=null -> nativeRule("@raw","capture","pattern" to capture.groupValues[1],"group" to capture.groupValues[2])
                 else -> null
             }

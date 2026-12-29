@@ -105,42 +105,68 @@ internal fun sourceDeclaredPreview(p:Provider):Boolean {
 /** User-visible import audit stores bounded summaries only, never source rule payloads or addresses. */
 data class SourceImportAuditEntry(val index:Int,val name:String,val format:String,val result:String,val detail:String)
 data class SourceImportAudit(val time:Long,val phase:String,val summary:String,val total:Int,
-    val entries:List<SourceImportAuditEntry>)
+    val entries:List<SourceImportAuditEntry>,val reasonCounts:Map<String,Int> = emptyMap())
 
 internal fun auditText(raw:String,limit:Int):String =
     Regex("(?i)https?://[^\\s；，]+|Bearer[ \\t]+[^\\s；，]+|(?:cookie|authorization|access[_-]?token|token|password|passwd|secret|api[_-]?key)\\s*[:=]\\s*[^\\s；，]+")
         .replace(raw.filterNot(Char::isISOControl),"[已隐藏]").take(limit)
+
+private const val IMPORT_AUDIT_LATEST_LIMIT=12_000
+private const val IMPORT_AUDIT_HISTORICAL_LIMIT=500
+
+/** Categorize reasons without storing original scripts, addresses or credentials. */
+internal fun sourceImportReasonCategory(reason:String):String {
+    val text=reason.lowercase(Locale.ROOT)
+    return when {
+        listOf("登录","授权","凭据","访问限制","权限").any{it in text}->"授权或访问限制"
+        listOf("专用解码","解码器","加密","专用编码").any{it in text}->"专用编码或解码"
+        listOf("脚本","专用桥接","js:","javascript").any{it in text}->"专用脚本"
+        listOf("网络","超时","域名","证书","无法连接").any{it in text}->"网络或站点"
+        listOf("缺少","未提供","未找到","无可用").any{it in text}->"缺少必要规则"
+        listOf("格式","不是","版本","类型","结构").any{it in text}->"格式或版本"
+        else->"其他规则不兼容"
+    }
+}
+
+internal fun compactImportAudit(records:List<SourceImportAudit>):List<SourceImportAudit> =
+    records.take(5).mapIndexed{index,audit->audit.copy(entries=audit.entries.take(
+        if(index==0)IMPORT_AUDIT_LATEST_LIMIT else IMPORT_AUDIT_HISTORICAL_LIMIT))}
 
 internal fun importAudit(report:SourceImportBatch,existing:List<Provider>,time:Long,phase:String):SourceImportAudit {
     val accepted=report.accepted.map { p ->
         val format=p["sourceImportFormat"].ifBlank{if(p["mistPluginId"].isNotBlank())"雾漫插件" else "原生规则"}
         SourceImportAuditEntry(report.itemIndices[p.id] ?: 0,auditText(p.name,100),auditText(format,50),
             if(p.usable)"可导入" else "仅资料",
-            "搜索 ${if(p.searchUsable)"支持" else "无"} · 发现 ${if(p.discoveryUsable)"支持" else "无"} · 目录 ${if(p.catalogUsable)"支持" else "无"} · 画页 ${if(p.readUsable)"支持" else "无"}")
+            ("搜索 ${if(p.searchUsable)"支持" else "无"} · 发现 ${if(p.discoveryUsable)"支持" else "无"} · 目录 ${if(p.catalogUsable)"支持" else "无"} · 画页 ${if(p.readUsable)"支持" else "无"}"+p["sourceImportNote"].takeIf{it.isNotBlank()}?.let{" · "+auditText(it,140)}.orEmpty()).take(220))
     }
     val rejected=report.rejected.map { i -> SourceImportAuditEntry(i.index,auditText(i.name,100),auditText(i.format,50),
         "待适配",auditText(i.reason,220)) }
     return SourceImportAudit(time,phase,auditText(report.summary(existing),300),report.total,
-        (accepted+rejected).sortedBy{it.index}.take(1000))
+        (accepted+rejected).sortedBy{it.index}.take(IMPORT_AUDIT_LATEST_LIMIT),
+        report.rejected.groupingBy{sourceImportReasonCategory(it.reason)}.eachCount())
 }
 
 internal fun validatedImportAudit(raw:String?):List<SourceImportAudit> = runCatching {
     val root=com.google.gson.JsonParser.parseString(raw ?: "[]")
     if(!root.isJsonArray)return@runCatching emptyList()
-    root.asJsonArray.take(5).mapNotNull { node ->
+    root.asJsonArray.take(5).mapIndexedNotNull { index,node ->
         runCatching {
             val o=node.asJsonObject
             val phase=o.get("phase").asString
-            if(phase !in setOf("预览","已保存","已取消","失败","订阅刷新"))return@mapNotNull null
-            val entries=o.getAsJsonArray("entries").take(1000).mapNotNull { item -> runCatching {
+            if(phase !in setOf("预览","已保存","已取消","失败","订阅刷新"))return@mapIndexedNotNull null
+            val entries=o.getAsJsonArray("entries").take(if(index==0)IMPORT_AUDIT_LATEST_LIMIT else IMPORT_AUDIT_HISTORICAL_LIMIT).mapNotNull { item -> runCatching {
                 val a=item.asJsonObject
                 val result=a.get("result").asString
                 if(result !in setOf("可导入","仅资料","待适配"))null
                 else SourceImportAuditEntry(a.get("index").asInt.coerceIn(0,12000),auditText(a.get("name").asString,100),
                     auditText(a.get("format").asString,50),result,auditText(a.get("detail").asString,220))
             }.getOrNull() }
+            val known=setOf("授权或访问限制","专用编码或解码","专用脚本","网络或站点","缺少必要规则","格式或版本","其他规则不兼容")
+            val reasonCounts=o.get("reasonCounts")?.takeIf{it.isJsonObject}?.asJsonObject?.entrySet()
+                ?.filter{it.key in known}?.mapNotNull{entry->runCatching{entry.key to entry.value.asInt.coerceIn(0,IMPORT_AUDIT_LATEST_LIMIT)}.getOrNull()}?.toMap()
+                ?: entries.filter{it.result=="待适配"}.groupingBy{sourceImportReasonCategory(it.detail)}.eachCount()
             SourceImportAudit(o.get("time").asLong.coerceAtLeast(0),phase,auditText(o.get("summary").asString,300),
-                o.get("total").asInt.coerceIn(0,12000),entries)
+                o.get("total").asInt.coerceIn(0,12000),entries,reasonCounts)
         }.getOrNull()
     }
 }.getOrDefault(emptyList())

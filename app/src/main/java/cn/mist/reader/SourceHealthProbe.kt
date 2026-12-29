@@ -40,10 +40,39 @@ internal fun mergeSourceHealth(previous:SourceHealth?,incoming:SourceHealth,now:
     val verified=maxOf(old?.lastVerifiedAt ?: 0,if(old?.status=="正常")old.checkedAt else 0,
         if(incoming.status=="正常") now else 0)
     val attempt=SourceHealthAttempt(now,incoming.status,incoming.detail.take(300),incoming.ms,incoming.stages.takeLast(24))
+    // A successful reading update may not re-check recommendations. Carry their latest
+    // independent verdict forward, rather than losing it after five reader updates.
     val older=old!=null && old.checkedAt>startedAt
-    return (if(older)old!! else incoming.copy(checkedAt=now)).copy(
+    val attempts=((old?.attempts ?: emptyList())+attempt).takeLast(5)
+    val priorDiscovery=old?.stages.orEmpty().filter{it.label=="发现"}.ifEmpty {
+        old?.attempts.orEmpty().asReversed().firstOrNull{a->a.stages.any{it.label=="发现"}}?.stages.orEmpty().filter{it.label=="发现"}
+    }
+    val discovery=if(incoming.stages.none{it.label=="发现"})priorDiscovery.takeLast(4) else emptyList()
+    val repeated=attempts.asReversed().takeWhile(::deterministicContentAttempt).size
+    val adjusted=when {
+        incoming.status=="失败" && verified>0 -> incoming.copy(status="待检查",detail=("此前验证可读；"+incoming.detail).take(300))
+        incoming.status=="待检查" && repeated>=3 && verified==0L -> incoming.copy(status="失败",detail=("连续 $repeated 次确认解析失败；"+incoming.detail).take(300))
+        else -> incoming
+    }
+    return (if(older)old!! else adjusted.copy(checkedAt=now,stages=discovery+adjusted.stages.takeLast(24-discovery.size))).copy(
         lastVerifiedAt=verified,lastCachedAt=maxOf(old?.lastCachedAt ?: 0,incoming.lastCachedAt),
-        attempts=((old?.attempts ?: emptyList())+attempt).takeLast(5))
+        attempts=attempts)
+}
+
+/** Only explicit failures of content extraction/decoding count, not network errors,
+ * unavailable authorization, empty search, or a successfully decoded sample. */
+internal fun deterministicContentAttempt(a:SourceHealthAttempt):Boolean {
+    if(a.status !in setOf("失败","待检查"))return false
+    val content=a.stages.filter{it.label in setOf("目录","画页","图片","阅读","校验")}
+    return content.any{it.outcome=="失败"} && content.none{it.outcome in setOf("未确认","暂不可达","需要授权","预览","部分")} &&
+        content.none{it.label in setOf("图片","阅读")&&it.outcome=="通过"}
+}
+
+internal fun sourceHasVerifiedRecommendation(health:SourceHealth):Boolean {
+    val current=health.stages.filter{it.label=="发现"}
+    if(current.isNotEmpty())return current.any{it.outcome=="通过"}
+    return health.attempts.asReversed().firstOrNull{a->a.stages.any{it.label=="发现"}}
+        ?.stages?.any{it.label=="发现"&&it.outcome=="通过"}==true
 }
 
 internal fun mergeCachedSourceHealth(previous:SourceHealth?,fingerprint:String,now:Long):SourceHealth {
@@ -147,7 +176,7 @@ internal suspend fun probeSourceHealth(source:Provider, word:String, backend:Sou
     val began=System.currentTimeMillis()
     val stages=mutableListOf<SourceHealthStage>()
     fun stage(label:String,outcome:String,detail:String) {
-        if(stages.size>=24)stages.removeAt(0)
+        if(stages.size>=24){ val i=stages.indexOfFirst{it.label!="发现"};stages.removeAt(if(i<0)0 else i) }
         stages+=SourceHealthStage(label,outcome,auditText(detail,150))
     }
     fun health(status:String, detail:String)=SourceHealth(status,auditText(detail,300),System.currentTimeMillis()-began,stages=stages.toList())
@@ -199,6 +228,7 @@ internal suspend fun probeSourceHealth(source:Provider, word:String, backend:Sou
         for(term in terms) {
             try {
                 val rows=retry("搜索"){backend.search(p,term)}.mapNotNull(::normalizedComicBook)
+                    .filter{it.sid==p.id && it.url.isNotBlank()}
                 collect(rows)
                 stage("搜索",if(rows.isNotEmpty())"通过" else "未确认","找到 ${rows.size} 部")
                 if(rows.isNotEmpty())break
@@ -211,10 +241,12 @@ internal suspend fun probeSourceHealth(source:Provider, word:String, backend:Sou
         for(feed in discoveryFeeds(p).take(2)) {
             try {
                 val rows=retry("发现"){backend.discover(p,feed)}.mapNotNull(::normalizedComicBook)
+                    .filter{it.sid==p.id && it.url.isNotBlank()}
                 collect(rows)
-                stage("发现",if(rows.isNotEmpty())"通过" else "未确认","获取 ${rows.size} 部")
+                val valid=rows.filter{it.sid==p.id && homeSafeBook(it)}
+                stage("发现",if(valid.isNotEmpty())"通过" else "未确认","获取 ${valid.size} 部有效漫画 · 有封面 ${valid.count{it.cover.isNotBlank()}} 部")
                 // The same books as search are still independent proof of discovery.
-                if(rows.isNotEmpty())break
+                if(valid.isNotEmpty())break
             }catch(e:CancellationException){throw e}
             catch(e:Exception){uncertain=true;failure("发现",e)}
         }

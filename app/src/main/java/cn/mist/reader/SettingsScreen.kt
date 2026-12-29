@@ -188,21 +188,25 @@ private fun CustomAccentPanel(look:Appearance,close:()->Unit){
 @Composable
 internal fun ReadingSettings43(l:Library) {
     SettingsGroup {
-        SettingsToggle("启动时继续阅读",Icons.Rounded.PlayArrow,l.resumeOnStartup,"冷启动时打开最近可续读章节；无痕模式暂停",
-            change={l.changeReadingPreference("resumeOnStartup",it)})
-        SettingsDivider()
         SettingsToggle("退出阅读时提醒收藏",Icons.Rounded.BookmarkAdd,l.remindFavorite,"未收藏的作品仅提醒一次",
             change={l.changeReadingPreference("remindFavorite",it)})
-        SettingsDivider()
-        SettingsToggle("阅读时保持屏幕常亮",Icons.Rounded.LightMode,l.readerAlwaysOn,"关闭时跟随系统休眠",
-            change={l.changeReadingPreference("readerAlwaysOn",it)})
-        SettingsDivider()
-        SettingsToggle("无痕阅读",Icons.Rounded.VisibilityOff,l.incognito,"不保存本次阅读历史及临时章节缓存",change=l::changeIncognito)
         SettingsDivider()
         SettingsToggle("显示状态栏",Icons.Rounded.ViewDay,l.readerShowStatusBar,change={l.changeReadingPreference("readerShowStatusBar",it)})
         SettingsDivider()
         SettingsToggle("自动裁边",Icons.Rounded.Crop,l.readerAutoCrop,"自动去除纯色页边，保留漫画内容",
             change={l.changeReadingPreference("readerAutoCrop",it)})
+        SettingsDivider()
+        SettingsToggle("智能换源",Icons.Rounded.SwapHoriz,l.readerSmartSwitch,
+            "整话加载失败时尝试已确认的同作品同章节；无痕和离线阅读时不自动查找",
+            change={l.changeReadingPreference("readerSmartSwitch",it)})
+        SettingsDivider()
+        SettingsToggle("启动时继续阅读",Icons.Rounded.PlayArrow,l.resumeOnStartup,"冷启动时打开最近可续读章节；无痕模式暂停",
+            change={l.changeReadingPreference("resumeOnStartup",it)})
+        SettingsDivider()
+        SettingsToggle("阅读时保持屏幕常亮",Icons.Rounded.LightMode,l.readerAlwaysOn,"关闭时跟随系统休眠",
+            change={l.changeReadingPreference("readerAlwaysOn",it)})
+        SettingsDivider()
+        SettingsToggle("无痕阅读",Icons.Rounded.VisibilityOff,l.incognito,"不保存本次阅读历史及临时章节缓存",change=l::changeIncognito)
         SettingsDivider()
         SettingsToggle("音量键翻页",Icons.Rounded.VolumeUp,l.readerVolumePaging,change={l.changeReadingPreference("readerVolumePaging",it)})
     }
@@ -319,6 +323,7 @@ fun Settings(l:Library){
     val export=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")){it?.let(l::exportBackup)}
     val restore=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){it?.let(::inspectBackup)}
     val backupTree=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()){it?.let(l::changeBackupFolder)}
+    var sourceRecordsOpen by remember{mutableStateOf(false)}
     var diagnosticBusy by remember{mutableStateOf(false)}
     val diagnostic=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")){uri->
         if(uri!=null){
@@ -368,13 +373,13 @@ fun Settings(l:Library){
                         }
                     }
                     SettingsGroup("界面"){
-                        SettingsToggle("合并导航栏",Icons.Rounded.Search,look.mergedSearch,"将搜索并入底部导航",change=look::selectMergedSearch)
-                        SettingsDivider()
-                        SettingsToggle("固定导航栏",Icons.Rounded.ViewDay,!look.compactDock,"关闭后随滑动收起"){look.selectCompact(!it)}
-                        SettingsDivider()
                         SettingsToggle("触感反馈",Icons.Rounded.Vibration,l.touch,change=l::changeInterfaceHaptics)
                         SettingsDivider()
                         SettingsToggle("玻璃效果",Icons.Rounded.BlurOn,look.quality!=2){look.selectQuality(if(it)0 else 2);l.lens=it;l.toggle("lens",it)}
+                        SettingsDivider()
+                        SettingsToggle("合并导航栏",Icons.Rounded.Search,look.mergedSearch,"将搜索并入底部导航",change=look::selectMergedSearch)
+                        SettingsDivider()
+                        SettingsToggle("固定导航栏",Icons.Rounded.ViewDay,!look.compactDock,"关闭后随滑动收起"){look.selectCompact(!it)}
                         SettingsDivider()
                         SettingsToggle("减弱动态效果",Icons.Rounded.SlowMotionVideo,l.reduceMotionPreference,"同时尊重系统无障碍设置",change=l::changeReduceMotion)
                     }
@@ -385,6 +390,9 @@ fun Settings(l:Library){
                     }
                     SettingsGroup {
                         SettingsRow("备份与恢复",Icons.Rounded.Shield,sub="管理备份位置和记录"){section="backup"}
+                    }
+                    SettingsGroup {
+                        SettingsRow("图源与诊断",Icons.Rounded.FactCheck,sub="导入与校验记录"){sourceRecordsOpen=true}
                     }
                     AboutBrand(l)
                     SettingsGroup("关于雾漫"){
@@ -429,6 +437,7 @@ fun Settings(l:Library){
             }
         }
     }
+    if(sourceRecordsOpen&&!LocalNavigationPreview.current) SourceRecordsPanel(l){sourceRecordsOpen=false}
     if(customColorOpen&&!LocalNavigationPreview.current)CustomAccentPanel(look){customColorOpen=false}
     val report=preview
     if(report!=null)AlertDialog(onDismissRequest={preview=null},title={Text("备份恢复预览")},

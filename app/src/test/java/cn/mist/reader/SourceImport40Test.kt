@@ -80,19 +80,20 @@ class SourceImport40Test {
         assertTrue(report.accepted.isEmpty())
         assertEquals(listOf(old),mergeImportedSources(listOf(old),report.accepted))
     }
-    @Test fun pluginImportRequiresVersionAndKeepsSubscriptionIdentity() {
-        fun manifest(id:String,version:Int=1)=Gson().toJson(mapOf(
-            "format" to "mistplugin","id" to id,"version" to "1.0.0",
-            "apiVersion" to version, "capabilities" to listOf("search","catalog","pages"),
+    @Test fun retiredPluginImportsAreRejectedWithoutRemovingNativeRecords() {
+        fun manifest(version:Int)=Gson().toJson(mapOf(
+            "format" to "mistplugin","id" to "fixture.one","version" to "1.0.0",
+            "apiVersion" to version,"capabilities" to listOf("search","catalog","pages"),
             "rules" to native))
-        val old=importSourceBatch(manifest("fixture.one")).accepted.single()
-        val replacement=importSourceBatch(manifest("fixture.two")).accepted.single()
-        assertNotEquals(old.id,replacement.id)
-        assertTrue(importSourceBatch(manifest("fixture.one",2)).accepted.isEmpty())
-        assertEquals(old.id,importSourceBatch(Gson().toJson(old.rules)).accepted.single().id)
-        val first=planSubscriptionUpdate(emptyList(),listOf(old),"https://fixture.invalid/source.json",null)
-        val newer=planSubscriptionUpdate(first.providers,listOf(replacement),"https://fixture.invalid/source.json",first.subscription)
-        assertEquals(setOf(old.id,replacement.id),newer.providers.map { it.id }.toSet())
-        assertEquals(1,newer.subscription.disappeared)
+        val old=Provider(native,true)
+        for(version in listOf(1,2)) {
+            val report=importSourceBatch(manifest(version))
+            assertTrue(report.accepted.isEmpty())
+            assertTrue(report.rejected.single().reason.contains("插件"))
+            assertEquals(listOf(old),mergeImportedSources(listOf(old),report.accepted))
+        }
+        val flat=native+mapOf("mistPluginApiVersion" to "1","mistPluginId" to "fixture.one",
+            "mistPluginVersion" to "1.0.0","mistPluginCapabilities" to "search,catalog,pages")
+        assertTrue(importSourceBatch(Gson().toJson(flat)).accepted.isEmpty())
     }
 }

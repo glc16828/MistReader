@@ -27,7 +27,7 @@ internal fun alternativeQuery(title:String):String =
  * An unrelated search result is manually selectable but cannot import old progress. */
 internal fun alternativeMatch(original: Book, candidate: Book): AlternativeMatch {
     if (original.sid.isBlank() || candidate.sid.isBlank() || original.sid == candidate.sid ||
-        original.id == candidate.id || sourceIdentity(original.title).isBlank() ||
+        sourceIdentity(original.title).isBlank() ||
         sourceIdentity(candidate.title).isBlank()) return AlternativeMatch.Different
     val title = sourceIdentity(original.title)
     val other = sourceIdentity(candidate.title)
@@ -89,3 +89,48 @@ internal const val AlternativeParallelism = 3
  * Health may affect initial ordering but never permanently excludes a source. */
 internal fun nextAlternativeBatch(ids: List<String>, attempted: Set<String>): List<String> =
     ids.distinct().filterNot { it in attempted }.take(AlternativeBatchSize)
+
+/** One attempt per exact work/chapter for the current opened reader session. The
+ * cap also prevents an arbitrarily large session from growing memory or flooding
+ * sources. Manual retries and refreshes deliberately do not clear the budget. */
+internal class SmartSwitchBudget(private val limit:Int=16) {
+    private val attempted=mutableSetOf<Triple<String,String,String>>()
+    fun take(book:Book,chapter:Chapter):Boolean {
+        val title=sourceIdentity(book.title)
+        val part=chapterIdentity(chapter.name)
+        if(title.isBlank() || part.isBlank() || attempted.size>=limit)return false
+        return attempted.add(Triple(title,sourceIdentity(book.author),part))
+    }
+    fun clear(){attempted.clear()}
+}
+
+/** A locked/preview/access-limited page is not a technical failure to work
+ * around. SourceRouter may emit an explicit access exception or a transport
+ * rejection; avoid retrying or searching for another copy when so indicated. */
+internal fun smartSwitchFailureAllowed(error:Throwable):Boolean {
+    var e:Throwable?=error
+    repeat(5){
+        val value=e ?: return true
+        val message=value.message.orEmpty().lowercase(Locale.ROOT)
+        if(value.javaClass.simpleName=="SourceAccessException" ||
+            listOf("http 401","http 403","http 429","unauthorized","forbidden","access denied","captcha","cloudflare",
+                "certificate","sslhandshake","授权","登录","付费","会员","预览","拒绝访问","访问受限","访问验证","限流","验证码","证书")
+                .any{it in message})return false
+        val next=value.cause
+        if(next===value)return true
+        e=next
+    }
+    return true
+}
+
+/** A single bad picture in a multi-page chapter cannot authorize source migration.
+ * Duplicate references count once, and a mixed local/remote list is never inferred
+ * to be wholly unavailable from remote failures. */
+internal fun wholeChapterImagesFailed(pages:List<String>,failed:Set<String>,hasDecoded:Boolean):Boolean =
+    !hasDecoded && pages.isNotEmpty() && pages.all{it.startsWith("/img?") && it in failed}
+
+/** Same-source duplicate search hits at different URLs are ambiguous even when
+ * title and known author match. Deduplicate identical hits, never pick one at random. */
+internal fun uniqueConfirmedAlternative(original:Book, hits:List<Book>,sourceId:String):Book? =
+    hits.filter{it.sid==sourceId && it.url.isNotBlank() && alternativeMatch(original,it)==AlternativeMatch.Confirmed}
+        .distinctBy{it.url}.singleOrNull()

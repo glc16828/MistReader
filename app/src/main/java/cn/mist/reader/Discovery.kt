@@ -127,8 +127,9 @@ internal fun homeSafeSectionLabel(title:String):Boolean=
         !adultLabel.containsMatchIn(normalizedMetadata(title))
 internal fun homeSafeSource(p:Provider):Boolean = !adultLabel.containsMatchIn(normalizedMetadata(
     listOf(p.name,p["bookSourceGroup"],p["bookSourceType"],p["sourceRemark"]).joinToString(" ")))
-internal fun homeSafeBook(book:Book):Boolean =
-    normalizedComicBook(book)!=null && book.url.isNotBlank() && book.sid.isNotBlank() && book.id !in setOf("s0","s1","s2") &&
+internal fun homeSafeBook(book:Book):Boolean = normalizedComicBook(book)?.let(::homeSafeNormalizedBook)==true
+internal fun homeSafeNormalizedBook(book:Book):Boolean =
+    book.url.isNotBlank() && book.sid.isNotBlank() && book.id !in setOf("s0","s1","s2") &&
         !adultLabel.containsMatchIn(normalizedMetadata(listOf(book.title,book.source,book.intro).joinToString(" ")))
 
 internal data class HomeFeedBook(val key:String, val book:Book, val alternatives:List<Book>, val kind:DiscoveryKind, val searchFallback:Boolean=false, val localCatalog:Boolean=false)
@@ -189,7 +190,7 @@ internal fun aggregateHomeBooks(sections:List<DiscoverySection>):List<HomeFeedBo
         if(section.loading || section.error!=null || (section.searchFallback && !section.title.startsWith("搜索发现 · ")) || adultLabel.containsMatchIn(normalizedMetadata(section.title)))continue
         for(raw in section.books) {
             val book=normalizedComicBook(raw) ?: continue
-            if(book.sid!=section.providerId || !homeSafeBook(book))continue
+            if(book.sid!=section.providerId || !homeSafeNormalizedBook(book))continue
             val urlKey=book.sid to book.url
             val workKey=exactWorkKey(book)
             val existing=byUrl[urlKey] ?: workKey?.let{byWork[it]}
@@ -216,6 +217,50 @@ internal fun aggregateHomeBooks(sections:List<DiscoverySection>):List<HomeFeedBo
     }
 }
 
+/** Prepared from an immutable, selected-source snapshot by the controller on
+ * Dispatchers.Default. Composables only consume these stable rows while scrolling. */
+internal data class HomePresentationRow(
+    val section:DiscoverySection,
+    val entries:List<HomeFeedBook>,
+    val grid:List<List<HomeFeedBook>>,
+)
+internal data class HomePresentation(
+    val sourceId:String="",
+    val rows:List<HomePresentationRow> = emptyList(),
+    val featured:List<HomeFeedBook> = emptyList(),
+    val hero:Book?=null,
+)
+internal fun buildHomePresentation(sourceId:String,sections:List<DiscoverySection>,previousHero:Book?,
+    previousRows:List<HomePresentationRow> = emptyList()):HomePresentation {
+    val selected=sections.filter{it.providerId==sourceId&&!it.loading&&it.error==null&&!it.searchFallback}
+    val previous=previousRows.associateBy{it.section.id}
+    val rows=selected.mapNotNull{section->
+        // Append-page or category refresh only rebuilds changed rows.
+        previous[section.id]?.takeIf{it.section==section}?.let{return@mapNotNull it}
+        val books=section.books.asSequence().mapNotNull(::normalizedComicBook)
+            .filter{it.sid==sourceId&&homeSafeNormalizedBook(it)}.distinctBy{it.url}.toList()
+        if(books.isEmpty())null else {
+            val entries=books.map{b->HomeFeedBook(section.id+"|"+b.url,b,emptyList(),section.kind)}
+            HomePresentationRow(section.copy(books=books),entries,entries.chunked(3))
+        }
+    }
+    // Only five covers are displayed. Bound candidate clustering even when a
+    // long-running session has loaded thousands of books in many other rails.
+    val featureInput=rows.sortedBy{kindPriority(it.section.kind)}.mapNotNull{row->
+        val books=row.section.books.asSequence().filter{it.cover.isNotBlank()}.take(20).toList()
+        row.section.copy(books=books).takeIf{books.isNotEmpty()}
+    }.take(8)
+    val featureCandidates=aggregateHomeBooks(featureInput).filter{it.book.cover.isNotBlank()}.sortedBy{kindPriority(it.kind)}
+    val hero=previousHero?.takeIf{old->rows.any{row->row.section.books.any{it.id==old.id&&it.cover==old.cover&&it.sid==sourceId}}}
+        ?:featureCandidates.firstOrNull()?.book
+    return HomePresentation(sourceId,rows,featureCandidates.take(5),hero)
+}
+
+/** No first-layout or short-rail fetch. A real scroll gesture must advance the
+ * list before reaching the threshold; one request per gesture is handled in UI. */
+internal fun homePageNearEnd(active:Boolean,first:Int,offset:Int,last:Int,count:Int):Boolean =
+    active&&count>0&&last>=0&&last>=count-2&&(first>0||offset>0)
+
 internal data class RecommendationCacheEntry(
     val fingerprint: String,
     val section: DiscoverySection,
@@ -232,24 +277,33 @@ internal fun decodeRecommendationCache(raw: String,bookLimit:Int=HOME_BOOK_LIMIT
                 row.section.books.size <= bookLimit && row.section.providerId.isNotBlank() &&
                 (!row.section.searchFallback || row.section.title.startsWith("搜索发现 · ")) && homeSafeSectionLabel(row.section.title) && row.section.kind in DiscoveryKind.entries }.getOrDefault(false)
         }.mapNotNull { row ->
-            val books=row.section.books.mapNotNull(::normalizedComicBook).filter(::homeSafeBook)
+            val books=row.section.books.mapNotNull(::normalizedComicBook).filter(::homeSafeNormalizedBook)
                 .distinctBy { it.sid to it.url }
-            if(books.isEmpty())null else row.copy(section=row.section.copy(books=books,title=cleanSectionTitle(row.section.title)))
+            val own=books.filter{it.sid==row.section.providerId}
+            if(own.isEmpty())null else row.copy(section=row.section.copy(books=own,title=cleanSectionTitle(row.section.title)))
         }.take(entryLimit)
     }.getOrDefault(emptyList())
 }
 
 internal fun encodeRecommendationCache(entries: List<RecommendationCacheEntry>,bookLimit:Int=HOME_BOOK_LIMIT,entryLimit:Int=HOME_CACHE_ENTRIES): String {
-    val accepted=entries.filter{!it.section.searchFallback || it.section.title.startsWith("搜索发现 · ")}.take(entryLimit).map { row ->
-        row.copy(section=row.section.copy(books=row.section.books.mapNotNull(::normalizedComicBook).filter(::homeSafeBook).distinctBy{it.sid to it.url}.take(bookLimit),title=cleanSectionTitle(row.section.title),loading=false,error=null))
-    }.filter{it.section.books.isNotEmpty()}.toMutableList()
+    // Encode each row at most once. Previous implementation repeatedly encoded
+    // the entire list while removing the last entry until the size limit fit.
+    // Preserve prefix order and the same bound, without quadratic serialization.
     val gson=com.google.gson.Gson()
-    while(accepted.isNotEmpty()){
-        val text=gson.toJson(accepted)
-        if(text.length<=800_000)return text
-        accepted.removeAt(accepted.lastIndex)
+    val out=StringBuilder("[")
+    var count=0
+    for(row in entries.asSequence().filter{!it.section.searchFallback || it.section.title.startsWith("搜索发现 · ")}.take(entryLimit)){
+        val books=row.section.books.asSequence().mapNotNull(::normalizedComicBook)
+            .filter{homeSafeNormalizedBook(it)&&it.sid==row.section.providerId}
+            .distinctBy{it.sid to it.url}.take(bookLimit).toList()
+        if(books.isEmpty())continue
+        val json=gson.toJson(row.copy(section=row.section.copy(books=books,title=cleanSectionTitle(row.section.title),loading=false,error=null)))
+        if(out.length+json.length+(if(count>0)1 else 0)+1>800_000)break
+        if(count>0)out.append(',')
+        out.append(json)
+        count++
     }
-    return "[]"
+    return out.append(']').toString()
 }
 
 internal data class HomeRecommendationPlan(val explicit: List<DiscoveryTask>, val fallback: List<DiscoveryTask>, val search:List<DiscoveryTask> = emptyList())

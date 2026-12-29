@@ -65,7 +65,7 @@ class PublicIndexDiagnosticsTest {
         SourceNetworkTrace.http(404,null,false)
         assertEquals(4,events.size) // no diagnostics outside explicit debug context
     }
-    @Test fun exactUneditedDemoMigrationKeepsIdentityAndDisabledChoice() {
+    @Test fun retiredLegacyProviderPreservesIdentityAndDisablesNetwork() {
         val demo=Provider(mapOf(
             "bookSourceName" to "本地虚构旧插件", "bookSourceUrl" to "https://fixture.invalid/",
             "ruleFindUrl" to "发现::/catalog", "ruleFindList" to "@css:article",
@@ -73,19 +73,13 @@ class PublicIndexDiagnosticsTest {
             "ruleChapterList" to "@css:a.first","ruleContentUrl" to "href","ruleBookContent" to "@css:img@src",
             "mistPluginApiVersion" to "1","mistPluginId" to "cn.fixture.demo","mistPluginVersion" to "0.1.0",
             "mistPluginCapabilities" to "discover,catalog,pages",
-        ),false)
-        val fingerprint=stableRulesFingerprint(demo.rules)
-        val updated=MistPluginManifest.upgradeExactPublicIndexDemo(demo,fingerprint)
-        assertEquals(demo.id,updated.id)
-        assertFalse(updated.active)
-        assertEquals("0.2.0",MistPluginManifest.ofProvider(updated)?.version)
-        assertEquals("publicIndex",updated["ruleSearchQueryMode"])
-        assertEquals("https://fixture.invalid/catalog",updated["ruleSearchUrl"])
-        assertTrue(updated.searchUsable && updated.readUsable)
-        assertEquals(demo["ruleBookContent"],updated["ruleBookContent"])
-        assertEquals(demo,MistPluginManifest.upgradeKnownPublicIndexDemo(demo))
-        val edited=demo.copy(rules=demo.rules+("ruleFindName" to "@css:h4@text"))
-        assertEquals(edited,MistPluginManifest.upgradeExactPublicIndexDemo(edited,fingerprint))
-        assertEquals(updated,MistPluginManifest.upgradeExactPublicIndexDemo(updated,fingerprint))
+        ),true)
+        val restored=validatedProviderRecords(com.google.gson.JsonParser.parseString(
+            com.google.gson.Gson().toJson(listOf(demo))).asJsonArray).single()
+        assertEquals(demo.id,restored.id)
+        assertFalse(restored.active)
+        assertFalse(restored.canEnable)
+        assertFalse(restored.readUsable)
+        assertEquals(demo.rules,restored.rules)
     }
 }

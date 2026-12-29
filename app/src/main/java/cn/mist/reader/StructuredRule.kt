@@ -54,8 +54,8 @@ internal fun parseStructuredSelection(raw:String):StructuredSelection {
         return path
     }
     val select=str("select",true)
-    require(select.isNotBlank() && !structuredRulePrefix(select) &&
-        !select.startsWith(NATIVE_VALUE_PREFIX,true) && !select.startsWith("http",true)) {
+    require(select.isNotBlank() && !select.contains(DATA_RULE_PREFIX,true) && !select.contains(NODES_RULE_PREFIX,true) &&
+        !select.contains(NATIVE_VALUE_PREFIX,true) && !select.startsWith("http",true)) {
         "结构化规则仅允许一层静态选择器"
     }
     val attr=str("attribute")
@@ -76,7 +76,7 @@ internal fun parseStructuredSelection(raw:String):StructuredSelection {
     } else validateSelection(select)
     val unique=str("distinctBy")
     if(unique.isNotEmpty()) {
-        require(!structuredRulePrefix(unique) && !unique.startsWith(NATIVE_VALUE_PREFIX,true) &&
+        require(!unique.contains(DATA_RULE_PREFIX,true) && !unique.contains(NODES_RULE_PREFIX,true) && !unique.contains(NATIVE_VALUE_PREFIX,true) &&
             !unique.startsWith("http",true) && !unique.equals("@pageUrl",true)) { "去重键必须是节点内的字段" }
         if(data) { require(unique.startsWith('$'));Rules.validateDataPath(unique) }
         else validateSelection(unique)

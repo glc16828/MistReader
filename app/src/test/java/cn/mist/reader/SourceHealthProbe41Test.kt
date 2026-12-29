@@ -94,14 +94,15 @@ class SourceHealthProbe41Test {
         assertTrue(validatedSourceHealth(raw,listOf(changed)).isEmpty())
         assertTrue(matchingSourceHealth(mapOf(full.id to health),listOf(changed)).isEmpty())
     }
-    @Test fun mixedImportChoosesCompleteNativeDuplicateAndKeepsDiagnostics() {
+    @Test fun mixedImportKeepsDistinctRuleVariantsAndNativeFilterDoesNotLoseDiagnostics() {
         val partial=full.rules+("ruleBookContentDecoder" to "专用")
         val report=importSourceBatch(Gson().toJson(listOf(partial,full.rules,
             full.rules+("bookSourceUrl" to "http://127.0.0.1"))))
-        assertEquals(1,report.accepted.size)
-        assertEquals(1,report.duplicateCount)
+        assertEquals(2,report.accepted.size)
+        assertEquals(0,report.duplicateCount)
         assertEquals(1,report.fullNative)
         assertEquals(1,report.rejected.size)
+        assertEquals(1,report.nativeOnly().accepted.size)
         val diagnostic=report.diagnostics(emptyList())
         assertEquals(diagnostic,validatedImportDiagnostics(Gson().toJson(diagnostic)))
     }

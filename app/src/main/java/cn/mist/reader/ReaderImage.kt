@@ -205,6 +205,7 @@ internal fun ReaderPage(
     var retry by remember(path, profile.crop, profile.wide, half) { mutableIntStateOf(0) }
     var autoAttempt by remember(path, profile.crop, profile.wide, half) { mutableIntStateOf(0) }
     var failed by remember(path, profile.crop, profile.wide, half) { mutableStateOf(false) }
+    var terminalError by remember(path, profile.crop, profile.wide, half) { mutableStateOf<Throwable?>(null) }
     var loading by remember(path, profile.crop, profile.wide, half, retry) { mutableStateOf(true) }
     val effect = remember(profile.filter) { pageFilter(profile.filter) }
     // A successful forced mount writes fresh cache data. Keep that mount's policy stable and let
@@ -218,9 +219,9 @@ internal fun ReaderPage(
     }
     val scope = rememberCoroutineScope()
     val onlinePage = path.startsWith("/img?") && !l.offlineOnly
-    val pendingRetry = failed && onlinePage && readerRetryDelay(autoAttempt) != null
-    LaunchedEffect(failed, autoAttempt, onlinePage, foreground, path, half) {
-        if (failed && onlinePage && foreground) {
+    val pendingRetry = failed && onlinePage && terminalError?.let(::smartSwitchFailureAllowed)!=false && readerRetryDelay(autoAttempt) != null
+    LaunchedEffect(failed, autoAttempt, onlinePage, foreground, path, half,terminalError) {
+        if (pendingRetry && foreground) {
             val pause = readerRetryDelay(autoAttempt) ?: return@LaunchedEffect
             delay(pause)
             // A cached local file that failed decoding must never be served again on a retry.
@@ -228,6 +229,11 @@ internal fun ReaderPage(
             autoAttempt++
             retry++
             failed = false
+        }
+    }
+    LaunchedEffect(failed,pendingRetry,foreground,terminalError,mountedRequest,mountedBook,path) {
+        if(failed && !pendingRetry && foreground && onlinePage) {
+            terminalError?.let { l.readerPageTerminalFailure(mountedRequest,mountedBook,path,it) }
         }
     }
     val zoomMotion = remember(path) { arrayOfNulls<Job>(1) }
@@ -376,7 +382,7 @@ internal fun ReaderPage(
                         }
                         averageEdge(d)?.let(color)
                     },
-                    onError = { loading = false; failed = true }
+                    onError = { loading = false; terminalError=it.result.throwable; failed = true }
                 )
                 if (loading) CircularProgressIndicator(Modifier.size(28.dp))
             }

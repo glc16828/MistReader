@@ -78,9 +78,14 @@ class Appearance(context:Context) {
     private val sampled=linkedMapOf<String,String>()
     // Compose observes only the tone of the active book, not a separate image request.
     private val tones=mutableStateMapOf<String,CoverTone>()
+    // Only the theme's active target may mutate observable tones; scrolling
+    // through unrelated cover thumbnails must not recompose the root palette.
+    private var coverTarget:String?=null
+    fun setCoverTarget(bookId:String?){coverTarget=bookId}
+    fun shouldSampleCover(bookId:String)=palette==PaletteCover&&bookId==coverTarget
     fun hasCoverSample(bookId:String,model:String):Boolean = sampled[bookId]==model
     fun recordCover(bookId:String,model:String,drawable:Drawable) {
-        if(palette!=PaletteCover || model.isBlank() || sampled[bookId]==model)return
+        if(!shouldSampleCover(bookId) || model.isBlank() || sampled[bookId]==model)return
         val bitmap=(drawable as? BitmapDrawable)?.bitmap ?: return
         if(bitmap.width<2 || bitmap.height<2 || bitmap.config==Bitmap.Config.HARDWARE)return
         // 16x16 samples from a decoded drawable; no duplicate request, downscale,
@@ -170,34 +175,38 @@ class Main : ComponentActivity() {
             val d=when(appearance.theme){1->isSystemInDarkTheme();2->true;else->lib.dark}
             val pure=appearance.theme==2
             val reduced=systemReducedMotion||lib.reduceMotionPreference
-            val activeBook=if(lib.screen==Screen.Detail||lib.screen==Screen.Reader)lib.current.takeIf{lib.nativeResultAvailable(it)} else null
-            val rows=lib.discoverySections
-            val recentBook=lib.dockSpot?.book?.takeIf{!lib.incognito&&it.cover.isNotBlank()}
-            val heroBook=remember(rows,lib.discoverySelectedId,lib.providers,lib.saved){
-                aggregateHomeBooks(rows).asSequence()
-                    .filter{it.book.sid==lib.discoverySelectedId&&lib.nativeResultAvailable(it.book)&&it.book.cover.isNotBlank()}
-                    .sortedBy{if(it.localCatalog)3 else if(it.searchFallback)2 else if(it.kind==DiscoveryKind.Recommendation)0 else 1}
-                    .firstOrNull()?.book
-            }
-            val tintBook=activeBook?.takeIf{it.cover.isNotBlank()||customCoverFile(lib,it.id)!=null}?:recentBook?:heroBook
+            // The default/custom palette must not subscribe to recommendations,
+            // history, or every loaded cover. Cover mode reuses the prepared hero
+            // (stable for a selected source while that book remains available).
+            val tintBook=if(appearance.palette==PaletteCover){
+                val active=if(lib.screen==Screen.Detail||lib.screen==Screen.Reader)
+                    lib.current.takeIf{lib.nativeResultAvailable(it)} else null
+                val recent=lib.dockSpot?.book?.takeIf{!lib.incognito&&it.cover.isNotBlank()}
+                active?.takeIf{it.cover.isNotBlank()||customCoverFile(lib,it.id)!=null}
+                    ?:recent?:lib.discoveryPresentation.hero
+            }else null
             // Decode a single selected cover, only if it is not already sampled.
             // No remote request in incognito, and never fetch artwork for a removed source.
-            val tintPath=tintBook?.cover.orEmpty()
-            val tintCustom=tintBook?.let{customCoverFile(lib,it.id)}
-            LaunchedEffect(appearance.palette,tintBook?.id,tintPath,tintCustom,lib.ready,lib.incognito) {
-                val b=tintBook ?: return@LaunchedEffect
-                val model=tintCustom?.name?:tintPath
-                if(appearance.palette!=PaletteCover || !lib.ready||lib.incognito||appearance.hasCoverSample(b.id,model))return@LaunchedEffect
-                if(tintCustom==null&&!tintPath.startsWith("/img?")&&!tintPath.startsWith("/local/"))return@LaunchedEffect
-                if(tintCustom==null&&tintPath.startsWith("/img?")&&b.sid.isNotBlank()&&lib.providers.none{it.id==b.sid&&it.active})return@LaunchedEffect
-                val req=if(tintCustom!=null)ImageRequest.Builder(this@Main).data(tintCustom).allowHardware(false).build() else request(lib,tintPath)
-                val result=images.execute(req) as? SuccessResult
-                if(result!=null)appearance.recordCover(b.id,model,result.drawable)
+            if(appearance.palette==PaletteCover){
+                val tintPath=tintBook?.cover.orEmpty()
+                val tintCustom=tintBook?.let{customCoverFile(lib,it.id)}
+                LaunchedEffect(appearance.palette,tintBook?.id,tintPath,tintCustom,lib.ready,lib.incognito) {
+                    val b=tintBook ?: return@LaunchedEffect
+                    val model=tintCustom?.name?:tintPath
+                    if(appearance.palette!=PaletteCover || !lib.ready||lib.incognito||appearance.hasCoverSample(b.id,model))return@LaunchedEffect
+                    if(tintCustom==null&&!tintPath.startsWith("/img?")&&!tintPath.startsWith("/local/"))return@LaunchedEffect
+                    if(tintCustom==null&&tintPath.startsWith("/img?")&&b.sid.isNotBlank()&&lib.providers.none{it.id==b.sid&&it.active})return@LaunchedEffect
+                    val req=if(tintCustom!=null)ImageRequest.Builder(this@Main).data(tintCustom).allowHardware(false).size(96,96).build()
+                        else request(lib,tintPath,allowRollingCache=false).newBuilder().size(96,96).build()
+                    val result=images.execute(req) as? SuccessResult
+                    if(result!=null)appearance.recordCover(b.id,model,result.drawable)
+                }
             }
-            val primary by animateColorAsState(appearance.primary(d,tintBook?.id),if(reduced)snap()else tween(240),label="主题色")
+            val targetPrimary=appearance.primary(d,tintBook?.id)
+            val primary by animateColorAsState(targetPrimary,if(reduced)snap()else tween(240),label="主题色")
             val softWhite = Color(0xfff8f8f8)
             val darkBase = if(pure) Color.Black else Color(0xff141414)
-            val colors =
+            val colors = remember(d,pure,primary){
                 if (d)
                     darkColorScheme(
                         primary = primary, onPrimary = Color(0xff1b1b1b),
@@ -235,8 +244,10 @@ class Main : ComponentActivity() {
                         onSurfaceVariant = Color(0xff646464),
                         outline=Color(0xff929292), outlineVariant=Color(0xffdddddd),
                     )
+            }
             val composeView=LocalView.current
             SideEffect {
+                appearance.setCoverTarget(tintBook?.id)
                 composeView.isHapticFeedbackEnabled=lib.touch
                 if(lib.reduce!=reduced) lib.reduce=reduced
                 window.decorView.isHapticFeedbackEnabled=lib.touch

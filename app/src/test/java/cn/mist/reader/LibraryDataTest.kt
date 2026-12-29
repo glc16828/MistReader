@@ -62,7 +62,7 @@ class LibraryDataTest {
         val other=fixture.copy(rules=fixture.rules+("bookSourceName" to "新图源"))
         val merged=mergeImportedSources(listOf(disabled),listOf(fixture,other))
         assertFalse(merged.first { it.id==disabled.id }.active)
-        assertTrue(merged.first { it.id==other.id }.active)
+        assertTrue(merged.first { it.id==other.remoteIdentity }.active)
         assertEquals("失败",sourceFailureStatus("响应不是图片"))
         assertEquals("失败",sourceFailureStatus("未解析到章节，请检查图源"))
         assertEquals("待检查",sourceFailureStatus("HTTP 429"))

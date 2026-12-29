@@ -24,7 +24,7 @@ class SelectedDiscoveryTest {
         val a=source("alpha","排行::/rank?p={{page}}\n最新更新::/new")
         val b=source("beta","连载::/serial")
         val seen=mutableListOf<String>();var choice="";var disk="[]"
-        val c=SelectedDiscoveryController(this,fetch={task->seen+=task.provider.id;rows(task)},debounceMs=0,
+        val c=SelectedDiscoveryController(this,fetch={task->seen+=task.provider.id;rows(task)},debounceMs=0,recommendationEligible={true},
             readChoice={choice},writeChoice={choice=it},readCache={disk},writeCache={disk=it})
         c.setHomeVisible(false);c.sourcesChanged(listOf(a,b));assertTrue(seen.isEmpty())
         c.setHomeVisible(true);finish(c)
@@ -33,7 +33,7 @@ class SelectedDiscoveryTest {
         assertEquals(18,c.sections.first().books.size)
         c.choose(b.id);finish(c)
         assertEquals(b.id,choice);assertTrue(c.sections.all{it.providerId==b.id})
-        val restored=SelectedDiscoveryController(this,fetch={throw IOException("timeout")},debounceMs=0,
+        val restored=SelectedDiscoveryController(this,fetch={throw IOException("timeout")},debounceMs=0,recommendationEligible={true},
             readChoice={choice},readCache={disk})
         restored.sourcesChanged(listOf(a,b));finish(restored)
         assertEquals(b.id,restored.selectedId);assertTrue(restored.sections.all{it.providerId==b.id&&it.cached})
@@ -46,7 +46,7 @@ class SelectedDiscoveryTest {
         val rule=discoveryFeeds(a).first()
         assertEquals("https://alpha.invalid/rank?p=2",discoveryPageAddress(a,rule,2))
         assertNull(discoveryPageAddress(a,discoveryFeeds(a).last(),2))
-        val c=SelectedDiscoveryController(this,fetch={task->rows(if(task.page>2)task.copy(page=2) else task)},debounceMs=0)
+        val c=SelectedDiscoveryController(this,fetch={task->rows(if(task.page>2)task.copy(page=2) else task)},debounceMs=0,recommendationEligible={true})
         c.sourcesChanged(listOf(a));finish(c)
         val rank=c.sections.first();assertTrue(rank.canLoadMore);assertEquals(18,rank.books.size)
         c.loadMore(rank.id);finish(c)
@@ -60,7 +60,7 @@ class SelectedDiscoveryTest {
         val c=SelectedDiscoveryController(this,fetch={task->
             if(task.provider.id==a.id)delay(120)
             rows(task)
-        },debounceMs=0)
+        },debounceMs=0,recommendationEligible={true})
         c.sourcesChanged(listOf(a,b));delay(10);c.choose(b.id);finish(c)
         assertEquals(6,c.sections.size);assertTrue(c.hasMore)
         assertTrue(c.sections.all{it.providerId==b.id})

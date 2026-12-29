@@ -32,17 +32,28 @@ class Recommendation43Test {
         assertEquals("恋爱",decoded.single().section.title)
     }
 
-    @Test fun failedDefaultIsExcludedButManualChoicePersists()=runBlocking{
+    @Test fun verifiedChoicesOnlyAndHealthLossCannotBeOverriddenManually()=runBlocking{
         val a=source("alpha");val b=source("beta")
+        val searchOnly=source("searchonly","")
         var saved="";var manual=false
-        val c=SelectedDiscoveryController(this,fetch={rows(it)},debounceMs=0,
+        var verified=setOf(b.id)
+        val seen=mutableListOf<String>()
+        val c=SelectedDiscoveryController(this,fetch={seen+=it.provider.id;rows(it)},debounceMs=0,
             readChoice={saved},writeChoice={saved=it},readManualChoice={manual},writeManualChoice={manual=it},
-            healthPriority={if(it==a.id)-10 else 10})
-        c.sourcesChanged(listOf(a,b));idle(c)
+            healthPriority={if(it==a.id)-10 else 10},
+            recommendationEligible={it.id in verified})
+        assertTrue(searchOnly.searchUsable&&searchOnly.readUsable)
+        c.sourcesChanged(listOf(a,b,searchOnly));idle(c)
+        assertEquals(listOf(b.id),c.choices.map{it.id})
         assertEquals(b.id,c.selectedId);assertFalse(manual)
+        assertEquals(setOf(b.id),seen.toSet())
+        c.choose(a.id);idle(c);assertFalse(manual);assertEquals(b.id,c.selectedId)
+        verified=setOf(a.id,b.id,searchOnly.id);c.healthChanged();idle(c)
+        assertEquals(b.id,c.selectedId);assertEquals(1,seen.size)
         c.choose(a.id);idle(c);assertTrue(manual)
-        c.healthChanged();idle(c);assertEquals(a.id,c.selectedId)
-        assertTrue(c.sections.all{it.providerId==a.id})
+        verified=setOf(b.id,searchOnly.id);c.healthChanged();idle(c)
+        assertEquals(b.id,c.selectedId)
+        assertTrue(c.sections.all{it.providerId==b.id})
     }
 
     @Test fun pageTransportFailureIsNotAnEndAndNoAutomaticRetryLoop()=runBlocking{
@@ -51,7 +62,7 @@ class Recommendation43Test {
         val c=SelectedDiscoveryController(this,fetch={task->
             if(task.page>1&&++attempts==1)throw IOException("timeout")
             rows(task)
-        },debounceMs=0)
+        },debounceMs=0,recommendationEligible={true})
         c.sourcesChanged(listOf(p));idle(c)
         val section=c.sections.single()
         c.loadMore(section.id);idle(c)

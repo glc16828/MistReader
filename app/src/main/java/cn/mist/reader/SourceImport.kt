@@ -15,8 +15,8 @@ data class SourceImportBatch(
     val total get() = accepted.size + rejected.size + duplicateCount
     val fullNative get() = accepted.size - catalogOnly - searchOnly
     fun summary(existing: List<Provider>): String {
-        val ids = existing.map { it.id }.toSet()
-        val existingDuplicates = accepted.count { it.id in ids }
+        val identities = existing.map { it.remoteIdentity }.toSet()
+        val existingDuplicates = accepted.count { it.remoteIdentity in identities }
         return "读取 $total 条 · 新增 ${accepted.size-existingDuplicates} · 重复 ${existingDuplicates+duplicateCount} · 完整 $fullNative · 仅目录 $catalogOnly · 仅搜索 $searchOnly · 跳过 ${rejected.size}"
     }
 }
@@ -43,11 +43,10 @@ internal fun SourceImportBatch.nativeOnly(allowedMetadataIds:Set<String> = empty
 data class SourceImportDiagnostics(val summary:String,val rejectedCount:Int,val issues:List<SourceImportIssue>)
 
 private fun redactedImportText(text:String,max:Int):String =
-    Regex("(?i)https?://[^\\s；，]+|Bearer[ \\t]+[^\\s；，]+")
-        .replace(text.filterNot(Char::isISOControl),"[已隐藏]").take(max)
+    auditText(text,max)
 
 internal fun SourceImportBatch.diagnostics(existing:List<Provider>)=SourceImportDiagnostics(
-    summary(existing),rejected.size,rejected.take(500).map {
+    summary(existing),rejected.size,rejected.take(12_000).map {
         it.copy(name=redactedImportText(it.name,100),reason=redactedImportText(it.reason,220))
     })
 
@@ -56,7 +55,7 @@ internal fun validatedImportDiagnostics(raw:String?):SourceImportDiagnostics? = 
     val obj=JsonParser.parseString(raw).asJsonObject
     val summary=obj.get("summary").asString.take(300)
     val rejected=obj.get("rejectedCount").asInt.coerceIn(0,12_000)
-    val issues=obj.getAsJsonArray("issues").take(500).map { n->
+    val issues=obj.getAsJsonArray("issues").take(12_000).map { n->
         val o=n.asJsonObject
         SourceImportIssue(o.get("index").asInt.coerceIn(1,12_000),o.get("name").asString.take(100),
             o.get("format").asString.take(50),o.get("reason").asString.take(220))
@@ -227,7 +226,8 @@ private fun format(o: JsonObject): String = when {
 }
 
 internal fun importSourceBatch(text: String): SourceImportBatch {
-    val root=runCatching { JsonParser.parseString(text) }.getOrElse {
+    val root=runCatching { boundedSourceJson(text) }.getOrElse {
+        if(it is java.util.concurrent.CancellationException)throw it
         return SourceImportBatch(emptyList(), listOf(SourceImportIssue(1,"","未知格式","非 JSON 明文；不支持专用编码或脚本文件")),0,0,0)
     }
     val nodes=if(root.isJsonArray)root.asJsonArray.toList()
@@ -243,6 +243,7 @@ internal fun importSourceBatch(text: String): SourceImportBatch {
     val issues=mutableListOf<SourceImportIssue>()
     var duplicates=0
     nodes.forEachIndexed { i, node ->
+        if(Thread.currentThread().isInterrupted) throw java.util.concurrent.CancellationException("已取消转换")
         if(!node.isJsonObject) {
             issues+=SourceImportIssue(i+1,"","未知格式","条目必须是 JSON 对象")
             return@forEachIndexed
@@ -253,7 +254,8 @@ internal fun importSourceBatch(text: String): SourceImportBatch {
             obj.obj("rules")?.text("bookSourceName") ?: obj.obj("rules")?.text("sourceName") ?: "")
             .filterNot(Char::isISOControl).take(100)
         try {
-            val p= MistPluginManifest.parse(obj) ?: when(fmt) {
+            require(fmt!="雾漫插件" && obj.keySet().none{it.startsWith("mistPlugin",true)}) { "插件格式已停用；请使用普通声明式原生图源" }
+            val rawProvider= when(fmt) {
                 "雾漫原生 v2" -> convertNativeV2(obj)
                 "阅读 JSON" -> convertLegado(obj)
                 "益达 JSON" -> convertYida(obj)
@@ -271,6 +273,9 @@ internal fun importSourceBatch(text: String): SourceImportBatch {
                 }
                 else -> error("未知格式或专用脚本，需手动适配")
             }
+            val sanitized=sanitizeImportedProvider(rawProvider)
+            require(sanitized.name.length in 1..256 && !Provider.unsafe.containsMatchIn(sanitized.name) && sanitized.host.length in 1..4096 && sanitized.validStableSourceId(sanitized.remoteIdentity)) { "图源身份或长度无效" }
+            val p=sanitized.copy(stableId=sanitized.remoteIdentity)
             require(p.canEnable) {
                 val manifest=MistPluginManifest.ofProvider(p)
                 val searchReason=p.searchUnsupportedReason?.takeIf { manifest==null || SourceCapability.SEARCH in manifest.capabilities }
@@ -279,13 +284,14 @@ internal fun importSourceBatch(text: String): SourceImportBatch {
                 val readReason=p.readUnsupportedReason
                 listOfNotNull(searchReason,discoverReason,readReason?.takeUnless { it==searchReason }).distinct().joinToString("；").ifBlank { "未提供可用的目录或搜索规则" }
             }
-            val old=accepted[p.id]
+            val old=accepted[p.remoteIdentity]
             if(old!=null) {
                 duplicates++
                 // Prefer the fully usable, more capable declaration over an incomplete
                 // duplicate; among equivalent capabilities prefer native/flat rules.
                 if(importRank(p)>importRank(old)){ accepted[p.id]=p;itemIndices[p.id]=i+1 }
             } else { accepted[p.id]=p;itemIndices[p.id]=i+1 }
+        }catch(e:java.util.concurrent.CancellationException) { throw e
         }catch(e:Exception) {
             issues+=SourceImportIssue(i+1,displayName,fmt,e.message?.filterNot(Char::isISOControl)?.take(220) ?: "无法转换该图源")
         }

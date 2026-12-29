@@ -1,9 +1,8 @@
 package cn.mist.reader
 
 import com.google.gson.JsonObject
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
-/** Declarative, versioned plugin format. This is not an executable app or JavaScript bundle. */
+/** Legacy declarative plugin metadata: retained for old IDs and migration only. */
 internal enum class SourceCapability(val wireName: String) {
     SEARCH("search"), DISCOVER("discover"), CATALOG("catalog"), PAGES("pages"), ACCOUNT("account");
 
@@ -30,7 +29,7 @@ internal data class MistPluginManifest(
         private val validId = Regex("[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*")
         private val validVersion = Regex("[0-9]+\\.[0-9]+\\.[0-9]+(?:-[a-zA-Z0-9.-]+)?")
 
-        private fun metadataPresent(p: Provider) = p.rules.keys.any { it.startsWith("mistPlugin", true) }
+        internal fun metadataPresent(p: Provider) = p.rules.keys.any { it.startsWith("mistPlugin", true) } || p["format"].equals("mistplugin",true)
 
         private fun parseMetadata(p: Provider): MistPluginManifest {
             require(p.rules.keys.filter { it.startsWith("mistPlugin", true) }.toSet() == reserved) {
@@ -63,7 +62,7 @@ internal data class MistPluginManifest(
             if (metadataPresent(p)) runCatching { parseMetadata(p) }.getOrNull() else null
 
         fun permits(p: Provider, capability: SourceCapability): Boolean =
-            if (!metadataPresent(p)) true else ofProvider(p)?.capabilities?.contains(capability) == true
+            !metadataPresent(p)
 
         /**
          * Converts a plugin v1 manifest into the same persisted Provider format as legacy
@@ -109,43 +108,14 @@ internal data class MistPluginManifest(
             if (!metadataPresent(p)) return p
             val manifest = parseMetadata(p)
             require(p.name.isNotBlank() && publicSourceWebsite(p) != null) { "插件须提供名称和不含凭据的公网网站" }
-            return upgradeKnownPublicIndexDemo(p.copy(rules = p.rules + (CAPABILITIES to SourceCapability.entries
-                .filter { it in manifest.capabilities }.joinToString(",") { it.wireName })))
+            return p.copy(active = false, rules = p.rules + (CAPABILITIES to SourceCapability.entries
+                .filter { it in manifest.capabilities }.joinToString(",") { it.wireName }))
         }
 
-        // Compatibility fix for the exact previously distributed 0.1.0 sample only.
-        // There is no source bundled here: even its endpoint is copied from the user's existing rules.
-        private const val OLD_DEMO_FINGERPRINT = "26531c80643a6f098c232fc83bba6dab294c824cbd8a746a21dc35de7f15140c"
-        private const val DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
-
+        /** Keep legacy identity/metadata unchanged; no retired plugin upgrade is performed. */
         fun upgradeKnownPublicIndexDemo(p: Provider): Provider =
-            if(ofProvider(p)?.id=="cn.mistreader.demo.kuaikan.publicfirst")
-                upgradeExactPublicIndexDemo(p,OLD_DEMO_FINGERPRINT)
-            else p
+            if (metadataPresent(p)) p.copy(active = false) else p
 
-        /** Fingerprint match is mandatory; any user edits leave all rules untouched.
-         * Test seam supplies a fingerprint for a fictional local fixture. */
-        internal fun upgradeExactPublicIndexDemo(p:Provider,expectedFingerprint:String):Provider {
-            val manifest=ofProvider(p) ?: return p
-            if(manifest.version!="0.1.0" ||
-                manifest.capabilities!=setOf(SourceCapability.DISCOVER,SourceCapability.CATALOG,SourceCapability.PAGES) ||
-                stableRulesFingerprint(p.rules)!=expectedFingerprint)return p
-            val feed=discoveryFeeds(p.copy(active=true)).singleOrNull() ?: return p
-            // The original sample had one fixed, same-origin public page, not a search API.
-            val origin=p.host.toHttpUrlOrNull() ?: return p
-            val address=feed.address.toHttpUrlOrNull() ?: return p
-            if(origin.scheme!=address.scheme || origin.host!=address.host || origin.port!=address.port)return p
-            val next=p.copy(rules=p.rules+mapOf(
-                VERSION to "0.2.0", CAPABILITIES to "search,discover,catalog,pages",
-                "httpUserAgent" to DESKTOP_UA,
-                "sourceRemark" to "非官方公开首话验证；搜索仅筛选已有公开样本，不是全站搜索；不支持登录、会员或付费内容。",
-                "ruleSearchUrl" to feed.address, "ruleSearchQueryMode" to "publicIndex",
-                "ruleSearchList" to feed.list, "ruleSearchName" to feed.titleRule,
-                "ruleSearchNoteUrl" to feed.detail, "ruleSearchCoverUrl" to feed.cover,
-                "ruleSearchAuthor" to feed.author,
-            ))
-            return if(next.id==p.id && next.searchUsable && next.discoveryUsable && next.readUsable)next else p
-        }
     }
 }
 
@@ -195,7 +165,7 @@ private object LegacyNetworkBackend : NativeSourceBackend {
 internal class SourceDispatcher(private val backend: NativeSourceBackend) {
     private fun gate(p: Provider, cap: SourceCapability, allowDisabled: Boolean): Provider {
         require(p.active || allowDisabled) { "请先启用对应图源" }
-        require(MistPluginManifest.permits(p, cap)) { "插件未声明 ${cap.wireName} 能力，或清单版本不支持" }
+        require(MistPluginManifest.permits(p, cap)) { "旧插件已停用；历史记录和离线数据保留" }
         return if (allowDisabled && !p.active) p.copy(active = true) else p
     }
 
@@ -224,8 +194,7 @@ internal class SourceDispatcher(private val backend: NativeSourceBackend) {
     }
 
     fun accountStatus(p: Provider): SourceAccountStatus =
-        if (!p.active || MistPluginManifest.ofProvider(p)?.capabilities?.contains(SourceCapability.ACCOUNT) != true)
-            SourceAccountStatus.Unsupported else backend.accountStatus(p)
+        SourceAccountStatus.Unsupported
 
     fun read(p: Provider, b: Book, c: Chapter, allowDisabled: Boolean = false): SourcePageResult {
         val source = gate(p, SourceCapability.PAGES, allowDisabled)

@@ -10,7 +10,7 @@ internal val portablePreferenceKeys = setOf(
     "appearance_palette","appearance_compact","appearance_search_merged","reader.profile","reader.bookProfiles",
     "reader.scrolls","reader.ratios","cacheLimitMb","searchConcurrency","shelfSort",
     "appearance_customColor","interfaceHaptics","reduceMotionPreference",
-    "resumeOnStartup","remindFavorite","readerAlwaysOn","readerShowStatusBar","readerAutoCrop","readerVolumePaging"
+    "resumeOnStartup","remindFavorite","readerAlwaysOn","readerShowStatusBar","readerAutoCrop","readerVolumePaging","readerSmartSwitch"
 )
 
 private val credentialAssignment = Regex(

@@ -1088,31 +1088,26 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
                                     Modifier.fillMaxWidth().padding(4.dp),
                                     horizontalArrangement = Arrangement.SpaceEvenly,
                                 ) {
-                                    val options=listOf(
-                                        Icons.Rounded.List to "章节",
-                                        Icons.Rounded.Contrast to "背景",
-                                        (if(single)Icons.Rounded.SwapHoriz else Icons.Rounded.SwapVert) to "方式",
-                                        Icons.Rounded.Settings to "设置",
-                                    )
-                                    options.forEachIndexed { i, (icon, label) ->
+                                    val options=listOf("章节","方式","背景","设置")
+                                    options.forEachIndexed { i, label ->
                                         Column(
                                             Modifier.weight(1f).heightIn(min = 48.dp)
                                                 .clip(RoundedCornerShape(18.dp))
                                                 .background(if (i == 0) Color.White.copy(.08f) else Color.Transparent)
                                                 .combinedClickable(
                                                     role=Role.Button,
-                                                    onLongClick=if(i==2) {{
+                                                    onLongClick=if(i==1) {{
                                                         readerFeedback(l)
                                                         captureVisiblePosition()
                                                         l.sheet="reader-mode"
                                                     }} else null,
-                                                    onLongClickLabel=if(i==2)"选择横向翻页方向" else null,
+                                                    onLongClickLabel=if(i==1)"选择横向翻页方向" else null,
                                                     onClick={
                                                         readerFeedback(l)
                                                         when (i) {
                                                             0 -> { captureVisiblePosition(); l.sheet = "chapters" }
-                                                            1 -> changeReaderProfile(l){it.cycleReaderBackground()}
-                                                            2 -> {
+                                                            2 -> changeReaderProfile(l){it.cycleReaderBackground()}
+                                                            1 -> {
                                                                 val (page,offset)=captureVisiblePosition()
                                                                 if(!single)readerState(l).stripAnchor=ReaderStripAnchor(readRequest,page,offset)
                                                                 changeReaderProfile(l){it.toggledReadingMode()}
@@ -1122,10 +1117,10 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
                                                     }
                                                 )
                                                 .semantics {
-                                                    contentDescription=when(i){1->"阅读背景";2->"阅读方式";3->"阅读设置";else->label}
+                                                    contentDescription=when(i){1->"阅读方式";2->"阅读背景";3->"阅读设置";else->label}
                                                     stateDescription=when(i){
-                                                        1->when(profile.background){0->"纯黑";1->"纯白";else->"自动"}
-                                                        2->if(single)"左右翻页" else "上下滚动"
+                                                        2->when(profile.background){0->"纯黑";1->"纯白";else->"自动"}
+                                                        1->if(single)"左右翻页" else "上下滚动"
                                                         else->label
                                                     }
                                                 }
@@ -1134,8 +1129,12 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
                                             verticalArrangement = Arrangement.Center,
                                         ) {
                                             val tint = if (i == 0) l.host.appearance.readerAccent(l.current.id) else Color.White
-                                            if(i==1)ReaderBackgroundSymbol(profile.background,tint)
-                                            else Icon(icon, null, Modifier.size(22.dp), tint = tint)
+                                            when(i){
+                                                0->Icon(Icons.Rounded.List,null,Modifier.size(22.dp),tint=tint)
+                                                1->ReaderModeSymbol(single,tint)
+                                                2->ReaderBackgroundSymbol(profile.background,tint)
+                                                else->ReaderSettingsSymbol(tint)
+                                            }
                                             Text(label, color = tint, fontSize = 11.sp, lineHeight = 15.sp, maxLines=1, overflow=TextOverflow.Ellipsis)
                                         }
                                     }
@@ -1176,13 +1175,50 @@ internal fun readerStatusHysteresis(luminance:Float,previous:Boolean):Boolean = 
 }
 
 @Composable
+private fun ReaderModeSymbol(horizontal:Boolean,tint:Color){
+    Canvas(Modifier.size(22.dp)){
+        val u=size.minDimension/24f
+        val pen=1.65f*u
+        val stroke=Stroke(pen,cap=StrokeCap.Round,join=StrokeJoin.Round)
+        if(horizontal){
+            drawRoundRect(tint,Offset(2*u,5*u),Size(9*u,14*u),CornerRadius(2*u),style=stroke)
+            drawRoundRect(tint,Offset(13*u,5*u),Size(9*u,14*u),CornerRadius(2*u),style=stroke)
+            drawLine(tint,Offset(5*u,9*u),Offset(8*u,9*u),pen,StrokeCap.Round)
+            drawLine(tint,Offset(16*u,9*u),Offset(19*u,9*u),pen,StrokeCap.Round)
+        }else{
+            drawRoundRect(tint,Offset(5*u,2*u),Size(14*u,9*u),CornerRadius(2*u),style=stroke)
+            drawRoundRect(tint,Offset(5*u,13*u),Size(14*u,9*u),CornerRadius(2*u),style=stroke)
+            drawLine(tint,Offset(9*u,5.9f*u),Offset(15*u,5.9f*u),pen,StrokeCap.Round)
+            drawLine(tint,Offset(9*u,16.9f*u),Offset(15*u,16.9f*u),pen,StrokeCap.Round)
+        }
+    }
+}
+
+@Composable
 private fun ReaderBackgroundSymbol(background:Int,tint:Color){
     Canvas(Modifier.size(22.dp)){
-        val r=size.minDimension*.42f
+        val u=size.minDimension/24f
+        val pen=1.65f*u
+        drawRoundRect(tint,Offset(3*u,3*u),Size(18*u,18*u),CornerRadius(5*u),
+            style=Stroke(pen,cap=StrokeCap.Round,join=StrokeJoin.Round))
+        val r=5.2f*u
         val origin=Offset(center.x-r,center.y-r)
         if(background==1)drawCircle(tint,r)
         else if(background!=0)drawArc(tint,90f,180f,true,topLeft=origin,size=Size(r*2,r*2))
-        drawCircle(tint,r,style=Stroke(1.65.dp.toPx()))
+        drawCircle(tint,r,style=Stroke(pen))
+    }
+}
+
+@Composable
+private fun ReaderSettingsSymbol(tint:Color){
+    Canvas(Modifier.size(22.dp)){
+        val u=size.minDimension/24f
+        val pen=1.65f*u
+        listOf(7f to 9f,17f to 15f).forEach{(y,knob)->
+            drawLine(tint,Offset(3*u,y*u),Offset((knob-2.6f)*u,y*u),pen,StrokeCap.Round)
+            drawCircle(tint,2.6f*u,Offset(knob*u,y*u),style=Stroke(pen))
+            drawLine(tint,Offset((knob+2.6f)*u,y*u),Offset(21*u,y*u),pen,StrokeCap.Round)
+        }
     }
 }
 
@@ -1190,16 +1226,42 @@ private fun ReaderBackgroundSymbol(background:Int,tint:Color){
 private fun ReaderOrientationSymbol(orientation:Int,tint:Color){
     Canvas(Modifier.size(24.dp)){
         val u=size.minDimension/24f
-        val w=(if(orientation==2)16f else 9f)*u
-        val h=(if(orientation==2)9f else 16f)*u
         val pen=1.65f*u
-        drawRoundRect(tint,Offset(center.x-w/2,center.y-h/2),Size(w,h),CornerRadius(2.2f*u),style=Stroke(pen))
-        if(orientation==2)drawLine(tint,Offset(center.x-w/2+2*u,center.y-u),Offset(center.x-w/2+2*u,center.y+u),strokeWidth=pen,cap=StrokeCap.Round)
-        else drawLine(tint,Offset(center.x-u,center.y+h/2-2*u),Offset(center.x+u,center.y+h/2-2*u),strokeWidth=pen,cap=StrokeCap.Round)
+        val style=Stroke(pen,cap=StrokeCap.Round,join=StrokeJoin.Round)
+        val landscape=orientation==2
+        val w=(if(landscape)18f else 11f)*u
+        val h=(if(landscape)11f else 18f)*u
         if(orientation==0){
-            drawArc(tint,207f,73f,false,topLeft=Offset(u,u),size=Size(22*u,22*u),style=Stroke(pen,cap=StrokeCap.Round))
-            drawLine(tint,Offset(15*u,1.5f*u),Offset(12.5f*u,1.5f*u),pen,StrokeCap.Round)
-            drawLine(tint,Offset(15*u,1.5f*u),Offset(15*u,4*u),pen,StrokeCap.Round)
+            // A single centered device with an open rotation cue, not two competing glyphs.
+            drawArc(tint,205f,110f,false,topLeft=Offset(1.5f*u,1.5f*u),size=Size(21*u,21*u),style=style)
+            drawLine(tint,Offset(20.0f*u,5.1f*u),Offset(20.8f*u,9*u),pen,StrokeCap.Round)
+            drawLine(tint,Offset(20.8f*u,9*u),Offset(17f*u,7.7f*u),pen,StrokeCap.Round)
+            drawRoundRect(tint,Offset(8*u,7*u),Size(8*u,13*u),CornerRadius(2.2f*u),style=style)
+            drawLine(tint,Offset(11*u,17.5f*u),Offset(13*u,17.5f*u),pen,StrokeCap.Round)
+        }else{
+            drawRoundRect(tint,Offset(center.x-w/2,center.y-h/2),Size(w,h),CornerRadius(2.9f*u),style=style)
+            if(landscape)drawLine(tint,Offset(center.x-w/2+2.6f*u,center.y-u),Offset(center.x-w/2+2.6f*u,center.y+u),pen,StrokeCap.Round)
+            else drawLine(tint,Offset(center.x-u,center.y+h/2-2.6f*u),Offset(center.x+u,center.y+h/2-2.6f*u),pen,StrokeCap.Round)
+        }
+    }
+}
+
+@Composable
+private fun ReaderBrightnessSymbol(auto:Boolean,tint:Color){
+    Canvas(Modifier.size(24.dp)){
+        val u=size.minDimension/24f
+        val pen=1.65f*u
+        drawCircle(tint,5.6f*u,style=Stroke(pen))
+        for(i in 0..7){
+            val rad=i*Math.PI/4.0
+            val direction=Offset(kotlin.math.cos(rad).toFloat(),kotlin.math.sin(rad).toFloat())
+            drawLine(tint,center+direction*(8.2f*u),center+direction*(10.2f*u),pen,StrokeCap.Round)
+        }
+        if(auto){
+            // Small A indicates automatic brightness without a native filled icon.
+            drawLine(tint,Offset(9.9f*u,14.6f*u),Offset(12*u,9.6f*u),1.15f*u,StrokeCap.Round)
+            drawLine(tint,Offset(12*u,9.6f*u),Offset(14.1f*u,14.6f*u),1.15f*u,StrokeCap.Round)
+            drawLine(tint,Offset(10.8f*u,12.8f*u),Offset(13.2f*u,12.8f*u),1.15f*u,StrokeCap.Round)
         }
     }
 }
@@ -1219,11 +1281,12 @@ private fun ReaderBrightnessControl(l:Library,profile:ReaderProfile,onOrientatio
             preview={value=it;l.manual=it},
             commit={readerFeedback(l);value=it;changeReaderProfile(l){old->old.copy(manual=it)}},
             cancel={value=it;l.manual=it})
-        Tool(if(auto)Icons.Rounded.BrightnessAuto else Icons.Rounded.BrightnessHigh,
-            if(auto)"亮度跟随系统，点击手动调节" else "手动亮度，点击跟随系统",
-            color=if(auto)enabledTint else Color.White){
+        Box(Modifier.size(44.dp).clip(RoundedCornerShape(16.dp)).clickable(role=Role.Button){
             readerFeedback(l)
             changeReaderProfile(l){it.copy(light=if(auto)2 else 1,manual=value)}
+        }.semantics{contentDescription=if(auto)"亮度跟随系统，点击手动调节" else "手动亮度，点击跟随系统"},
+            contentAlignment=Alignment.Center){
+            ReaderBrightnessSymbol(auto,if(auto)enabledTint else Color.White)
         }
     }
 }

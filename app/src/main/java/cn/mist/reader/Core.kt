@@ -86,10 +86,11 @@ data class Provider(val rules: Map<String, String>, val active: Boolean = false,
 
     val name get() = this["bookSourceName"]
     val host get() = this["bookSourceUrl"]
-    val remoteIdentity get() = listOf(name, host, MistPluginManifest.ofProvider(this)?.let { "mistplugin:${it.id}" } ?: this["ruleSearchUrl"]).joinToString("|")
+    val legacyRemoteIdentity get() = listOf(name, host, MistPluginManifest.ofProvider(this)?.let { "mistplugin:${it.id}" } ?: this["ruleSearchUrl"]).joinToString("|")
+    val remoteIdentity get() = if(MistPluginManifest.metadataPresent(this)) legacyRemoteIdentity else "$name|$host|rules-v2:${sourceRuleIdentity(this)}"
     // Subscription updates may replace a search rule. Retain the local identity only
     // within the exact same named website; never accept arbitrary remote IDs.
-    val id get() = stableId?.takeIf { validStableSourceId(it) } ?: remoteIdentity
+    val id get() = stableId?.takeIf { validStableSourceId(it) } ?: legacyRemoteIdentity
     fun validStableSourceId(value: String): Boolean =
         if (MistPluginManifest.ofProvider(this)!=null) value==remoteIdentity else
         value.length in 1..16384 && value.startsWith("$name|$host|") && !value.removePrefix("$name|$host|").startsWith("mistplugin:")
@@ -100,6 +101,7 @@ data class Provider(val rules: Map<String, String>, val active: Boolean = false,
     }
 
     private fun identityIssue():String? = when {
+        MistPluginManifest.metadataPresent(this) -> "旧插件已停用；历史记录和离线数据保留"
         name.isBlank() -> "缺少图源名称"
         publicSourceWebsite(this)==null -> "仅支持不含凭据的公网 HTTP(S)"
         else -> null
@@ -109,6 +111,8 @@ data class Provider(val rules: Map<String, String>, val active: Boolean = false,
         for(key in selected) {
             val raw=if(key=="ruleContentUrl")contentUrlRule else this[key]
             if(raw.trim() in missingRuleMarkers) return "缺少必要规则：$key"
+            if(raw.startsWith("@js:unsupported-credential-"))return "$key：包含不支持的凭据或授权字段"
+            if(raw.startsWith("@js:unsupported-limit-"))return "$key：原规则长度超过限制"
             try {
                 val spec=parseRule(if(key=="ruleSearchUrl")legacySearchForm(raw)?.urlRule ?: raw else raw)
                 require(key=="ruleContentUrl" || !spec.expression.contains("@pageUrl",true)) { "当前页规则仅用于章节地址" }
@@ -133,7 +137,7 @@ data class Provider(val rules: Map<String, String>, val active: Boolean = false,
                         require(if(count==1)query("a",2)==urls.single() else urls.distinct().size==count) { "公开列表分页声明无效" }
                     }
                 } else {
-                    if(key in listOf("ruleSearchList","ruleChapterList")) require(!spec.expression.startsWith(NATIVE_VALUE_PREFIX,true)) { "原生值转换不支持结构化列表" }
+                    if(key in listOf("ruleSearchList","ruleChapterList")) require(!hasNativeValueBranch(spec.expression)) { "原生值转换不支持结构化列表" }
                     validateSelection(spec.expression)
                 }
             }catch(e:Exception) { return "$key：${e.message ?: "不支持的规则"}" }
@@ -188,7 +192,7 @@ data class Provider(val rules: Map<String, String>, val active: Boolean = false,
         return enabled
     }
     /** Independent entry capabilities: a source can be useful without native pages. */
-    val canEnable:Boolean get()=searchUsable || discoveryUsable
+    val canEnable:Boolean get()=!MistPluginManifest.metadataPresent(this) && (searchUsable || discoveryUsable)
     val enableUnsupportedReason:String? get()=if(canEnable)null else searchUnsupportedReason ?: "未提供可用搜索或推荐规则"
     /** Null means native reading and at least one entry capability are supported. */
     val unsupportedReason:String? get()=if(canEnable)readUnsupportedReason else enableUnsupportedReason
@@ -399,6 +403,14 @@ private val staticHeaderNames = mapOf(
 )
 private const val DEFAULT_UA = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/128.0 Mobile Safari/537.36"
 private const val MAX_NODES = 4000
+
+/** Extract only the explicitly safe leading fallback already recognized by the parser.
+ * No raw external expression is returned or executed. */
+internal fun compiledSafeImportFallback(raw:String):String? = runCatching {
+    val parsed=parseRule(raw)
+    parsed.expression.takeIf { parsed.warnings.any{it.contains("仅保留前置声明式备选")} &&
+        it.isNotBlank() && !Provider.unsafe.containsMatchIn(it) }
+}.getOrNull()
 
 private data class RuleSpec(
     val expression: String,
@@ -617,6 +629,7 @@ private fun searchTemplate(raw: String, word: String, page: Int, queryCharset:St
  * Arbitrary HTTP methods, operation names, credential fields, and redirects are rejected. */
 private class ApprovedSearchPost
 private class SameOriginPaging
+private class PublicStructureDocument(val origin:String)
 private val searchParameterNames = setOf("q","k","query","keyword","keywords","key","search","searchkey","searchword","word","text","name","title","comicname","page","p","pageno","pagenum","pageindex","pagesize","pagecount","limit","offset","start","count","size","type","searchtype","category","sort","order","lang","language")
 private fun postSearchAddress(url:String, source:String): Boolean {
     val u=url.toHttpUrlOrNull() ?: return false
@@ -835,9 +848,13 @@ private fun namedDiscoveryRules(raw: String): List<NamedDiscovery> {
     }.take(32)
 }
 
-private fun selectionForDiscovery(raw:String):Boolean = runCatching {
+private fun hasNativeValueBranch(raw:String):Boolean =
+    splitOuter(raw.removePrefix("-"),listOf("||","|","&&","&")).any { it.trim().startsWith(NATIVE_VALUE_PREFIX,true) }
+
+private fun selectionForDiscovery(raw:String,list:Boolean=false):Boolean = runCatching {
     val spec=parseRule(raw)
     require(spec.expression.isNotBlank())
+    require(!list || !hasNativeValueBranch(spec.expression))
     validateSelection(spec.expression)
 }.isSuccess
 
@@ -850,14 +867,14 @@ internal fun discoveryFeeds(s: Provider): List<DiscoveryFeedRule> {
         val keys=family.keys.filter { s[it].isNotBlank() }
         for(key in keys) {
             val prefixes=(listOf(key.removeSuffix("Url"))+family.prefixes).distinct()
-            fun field(suffixes:List<String>, fallback:String=""):String {
+            fun field(suffixes:List<String>, fallback:String="",list:Boolean=false):String {
                 val candidates=prefixes.flatMap { prefix->suffixes.map { s[prefix+it] } }.filter { it.isNotBlank() }
                 // An explicitly configured invalid selector is not silently substituted for a required rule.
-                if(candidates.isNotEmpty()) return candidates.first().takeIf(::selectionForDiscovery).orEmpty()
-                if(fallback.isNotBlank() && selectionForDiscovery(fallback)) return fallback
+                if(candidates.isNotEmpty()) return candidates.first().takeIf{selectionForDiscovery(it,list)}.orEmpty()
+                if(fallback.isNotBlank() && selectionForDiscovery(fallback,list)) return fallback
                 return ""
             }
-            val list=field(listOf("List","BookList"),s["ruleSearchList"])
+            val list=field(listOf("List","BookList"),s["ruleSearchList"],true)
             val titleRule=field(listOf("Name","BookName","BookTitle"),s["ruleSearchName"])
             val detail=field(listOf("NoteUrl","BookUrl","DetailUrl","InfoUrl","BookNoteUrl","BookDetailUrl"),s["ruleSearchNoteUrl"])
             if(list.isBlank() || titleRule.isBlank() || detail.isBlank()) continue
@@ -1022,17 +1039,17 @@ internal fun validateSelection(raw: String) {
     // Structured declarations may appear in explicit top-level alternatives.
     // Split only at the same outer expression boundaries as ordinary Rules.values.
     val structuredParts=splitOuter(raw.removePrefix("-"),listOf("||","|","&&","&"))
-    if(structuredParts.any { structuredRulePrefix(it.trim()) }) {
+    if(structuredParts.any { structuredRulePrefix(it.trim()) || it.trim().startsWith(NATIVE_VALUE_PREFIX,true) }) {
+        require(raw.length<=4096 && structuredParts.size<=32) { "声明式分支过长" }
         if(structuredParts.size>1) {
             structuredParts.forEach { validateSelection(it.trim()) }
         } else {
-            parseStructuredSelection(structuredParts.single().trim())
+            val part=structuredParts.single().trim()
+            if(part.startsWith(NATIVE_VALUE_PREFIX,true)) {
+                val rule=parseNativeValueRule(part)
+                if(rule.select!="@raw")validateSelection(rule.select)
+            }else parseStructuredSelection(part)
         }
-        return
-    }
-    if(raw.startsWith(NATIVE_VALUE_PREFIX,true)) {
-        val rule=parseNativeValueRule(raw)
-        if(rule.select!="@raw")validateSelection(rule.select)
         return
     }
     require(raw.length <= 4096 && !Provider.unsafe.containsMatchIn(raw)) { "不支持专用规则" }
@@ -1264,16 +1281,6 @@ object Rules {
     fun values(node: Any, rule: String, list: Boolean = false, variables: Map<String,String> = emptyMap(), pageUrl:String=""): List<Any> {
         val spec=try{parseRule(rule)}catch(_:Exception){return emptyList()}
         val r=spec.expression
-        if(r.startsWith(NATIVE_VALUE_PREFIX,true)) {
-            if(list)return emptyList()
-            return try {
-                val native=parseNativeValueRule(r)
-                val selected=if(native.select=="@raw") {
-                    listOf(if(node is Element)node.outerHtml() else node.toString())
-                } else values(node,native.select,false,variables,pageUrl).map{it.toString()}
-                native.apply(selected)
-            } catch(_:Exception){emptyList()}
-        }
         val reversed=r.startsWith("-")
         val expr=r.removePrefix("-")
         // Full URL templates contain literal & in their query string.
@@ -1286,9 +1293,16 @@ object Rules {
             for(piece in pieces) {
                 try {
                     validateSelection(piece.trim())
-                    val rep=if(list || structuredRulePrefix(piece.trim()))Replacement(piece.trim())else replacement(piece.trim())
-                    val path=withVariables(rep.selector,variables)
-                    val values=if(structuredRulePrefix(path))
+                    val nativePiece=piece.trim().startsWith(NATIVE_VALUE_PREFIX,true)
+                    if(list && nativePiece)continue
+                    val rep=if(list || nativePiece || structuredRulePrefix(piece.trim()))Replacement(piece.trim())else replacement(piece.trim())
+                    val path=if(nativePiece)rep.selector else withVariables(rep.selector,variables)
+                    val values=if(nativePiece) {
+                        val native=parseNativeValueRule(path)
+                        val selected=if(native.select=="@raw")listOf(if(node is Element)node.outerHtml() else node.toString())
+                            else values(node,native.select,false,variables,pageUrl).map{it.toString()}
+                        native.apply(selected)
+                    }else if(structuredRulePrefix(path))
                         applyStructuredSelection(node,parseStructuredSelection(path),list,variables,pageUrl)
                     else step(node,path,list,pageUrl)
                     if(list)result.addAll(values.take(MAX_NODES-result.size))
@@ -1522,6 +1536,8 @@ object Network {
                 val next=location?.let{req.url.resolve(it)}
                 if(next==null || redirectCount++>=5) return@addInterceptor response
                 if(req.tag(SameOriginPaging::class.java)!=null && (next.scheme!=req.url.scheme || next.host!=req.url.host || next.port!=req.url.port || hasStaticCredential(next.toString())))return@addInterceptor response
+                val structure=req.tag(PublicStructureDocument::class.java)
+                if(structure!=null && samePublicStructureUrl(structure.origin,next.toString())==null)return@addInterceptor response
                 response.close()
                 req=redirectRequest(req,next)
             }
@@ -1550,6 +1566,21 @@ object Network {
             require(it.isSuccessful) { "HTTP ${it.code}" }
             readLimit(it.body!!.byteStream(),limit)
         }
+
+    /** Explicitly requested public HTML structure analysis; same-origin redirects only. */
+    internal fun structureDocument(origin:String,url:String,limit:Int):NativeSiteFixtureResponse {
+        val safe=samePublicStructureUrl(origin,url) ?: throw IOException("结构样本地址不受支持")
+        return execute(request(safe).newBuilder().tag(SameOriginPaging::class.java,SameOriginPaging())
+            .tag(PublicStructureDocument::class.java,PublicStructureDocument(origin)).build()).use { response->
+            require(response.isSuccessful){"HTTP ${response.code}"}
+            val final=samePublicStructureUrl(origin,response.request.url.toString()) ?: throw IOException("拒绝跨站结构分析")
+            val body=requireNotNull(response.body)
+            val type=body.contentType()
+            require(type==null || type.subtype.lowercase() in setOf("html","xhtml+xml")){"非公开 HTML 样本"}
+            val data=readLimit(body.byteStream(),limit.coerceIn(1,512000))
+            NativeSiteFixtureResponse(final,String(data,type?.charset(Charsets.UTF_8) ?: Charsets.UTF_8))
+        }
+    }
 
     /** The same validated request is used by Coil, health checks, and downloads. */
     fun imageRequest(path: String): Request {

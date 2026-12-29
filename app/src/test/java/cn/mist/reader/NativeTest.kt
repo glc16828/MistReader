@@ -107,7 +107,8 @@ class NativeTest {
         ui.onNodeWithTag("source-search").assertDoesNotExist()
         ui.onNodeWithText("界面检测测试").performTouchInput { longClick() }
         ui.onNodeWithText("已选 1 个图源").assertExists()
-        ui.onNodeWithText("全选").performClick()
+        ui.onNodeWithText("选择",substring=false).performClick()
+        ui.onNodeWithText("全选所有图源",substring=true).performClick()
         ui.onNodeWithText("已选 2 个图源").assertExists()
         ui.onNodeWithText("停用",substring=false).performClick()
         ui.runOnIdle { assertFalse(ui.activity.lib.providers.first{it.id==valid.id}.active) }
@@ -171,59 +172,28 @@ class NativeTest {
     }
 
     @Test
-    fun importPreviewShowsFilteredSourcesAndExplicitPluginManagement() {
+    fun importPreviewRejectsRetiredPluginsWithoutPersisting() {
         ui.waitUntil(12000){ui.activity.lib.ready}
         val media=mapOf(
             "bookSourceName" to "插件界面测试",
             "bookSourceUrl" to "https://test.invalid",
             "ruleSearchUrl" to "/search?q={{searchKey}}",
-            "ruleSearchList" to "li","ruleSearchName" to "a@text","ruleSearchNoteUrl" to "a@href"
+            "ruleSearchList" to "li", "ruleSearchName" to "a@text", "ruleSearchNoteUrl" to "a@href"
         )
         val plugin=mapOf("format" to "mistplugin","apiVersion" to 1,"id" to "test.ui",
             "version" to "1.0.0","capabilities" to listOf("search"),"rules" to media)
-        val invalid=mapOf("bookSourceName" to "过滤样本","bookSourceUrl" to "https://test.invalid",
-            "ruleSearchName" to "@js:foo")
         ui.runOnIdle {
             val lib=ui.activity.lib
             lib.go(Screen.Sources)
-            val file=File(ui.activity.cacheDir,"ui-mistplugin-preview.json")
-            file.writeText(gson.toJson(listOf(plugin,invalid)))
+            val file=File(ui.activity.cacheDir,"retired-plugin-preview.json")
+            file.writeText(gson.toJson(listOf(plugin)))
             lib.prepareSourceImport(android.net.Uri.fromFile(file))
         }
         ui.waitUntil(12000){ui.activity.lib.previewImportReport!=null}
-        ui.onNodeWithText("已过滤 2 项").assertExists()
-        ui.onNodeWithText("保存",substring=false).assertIsNotEnabled()
-        ui.onNodeWithText("高级：保留 1 个仅资料图源").performClick()
-        ui.onNodeWithText("已过滤 1 项").assertExists()
-        ui.onNodeWithText("过滤样本",substring=true).assertDoesNotExist()
-        ui.onNodeWithText("查看过滤原因").performClick()
-        ui.onNodeWithText("过滤样本",substring=true).assertExists()
-        ui.onNodeWithText("保存",substring=false).assertIsEnabled().performClick()
-        ui.waitUntil(12000){!ui.activity.lib.sourcesSaving && ui.activity.lib.providers.any{it.name=="插件界面测试"}}
-        ui.onNodeWithText("插件界面测试").performClick()
-        ui.onNodeWithText("已安装插件 · v1.0.0").assertExists()
-        ui.onNodeWithText("支持：搜索").assertExists()
-        ui.onNodeWithText("不支持原生画页阅读",substring=true).assertExists()
-        ui.onNodeWithText("规则与诊断").performClick()
-        ui.onNodeWithText("停用",substring=false).performClick()
-        ui.runOnIdle {
-            assertFalse(ui.activity.lib.providers.first{it.name=="插件界面测试"}.active)
-            assertFalse(ui.activity.lib.testingSources)
+        ui.runOnIdle{
+            assertTrue(ui.activity.lib.previewImportReport!!.accepted.isEmpty())
+            assertTrue(ui.activity.lib.providers.none{it.name=="插件界面测试"})
         }
-        ui.waitUntil(12000){!ui.activity.lib.sourcesSaving}
-        ui.onNodeWithText("启用",substring=false).performClick()
-        ui.runOnIdle{assertTrue(ui.activity.lib.providers.first{it.name=="插件界面测试"}.active)}
-        ui.waitUntil(12000){!ui.activity.lib.sourcesSaving}
-        ui.onNodeWithText("卸载此插件").performClick()
-        ui.onNodeWithText("确认删除").performClick()
-        ui.waitUntil(12000){!ui.activity.lib.sourcesSaving && ui.activity.lib.providers.none{it.name=="插件界面测试"}}
-        ui.runOnIdle {
-            val file=File(ui.activity.cacheDir,"all-invalid-preview.json")
-            file.writeText(gson.toJson(listOf(invalid)))
-            ui.activity.lib.prepareSourceImport(android.net.Uri.fromFile(file))
-        }
-        ui.waitUntil(12000){ui.activity.lib.previewImportReport!=null}
-        ui.onNodeWithText("已过滤 1 项").assertExists()
         ui.onNodeWithText("保存",substring=false).assertIsNotEnabled()
         ui.onNodeWithText("取消",substring=false).performClick()
         ui.runOnIdle{assertNull(ui.activity.lib.previewImportReport)}
