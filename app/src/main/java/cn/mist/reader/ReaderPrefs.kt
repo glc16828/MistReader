@@ -75,7 +75,7 @@ private fun defaults(l: Library): ReaderProfile {
         mode = if(l.prefs.contains("mode")) old.mode else stored?.mode ?: old.mode,
         light = if(l.prefs.contains("light")) old.light else stored?.light ?: old.light,
         manual = if(l.prefs.contains("manual")) old.manual else stored?.manual ?: old.manual,
-        orientation = 0, // follow system in a new session
+        orientation = stored?.orientation ?: 0, // follow system by default; a user choice is global
     ).normalized().withGlobalReaderOptions(l.readerAutoCrop,l.readerVolumePaging,l.readerAlwaysOn)
 }
 
@@ -85,6 +85,14 @@ internal fun ReaderProfile.withGlobalReaderOptions(crop:Boolean,volume:Boolean,a
     copy(crop=crop,volume=volume,stayAwake=if(awake)1 else 0)
 
 internal data class ReaderStripAnchor(val request:Int,val page:Int,val offset:Int)
+
+/** Chrome state is independent from request identity; only page/layout state restarts. */
+internal data class ReaderLayoutIdentity(val request:Int,val mode:Int,val dual:Boolean,val coverSingle:Boolean)
+internal enum class ReaderQuickPanel {
+    None, Screen, Picture;
+    fun toggled(target:ReaderQuickPanel):ReaderQuickPanel =
+        if(target==this)None else target
+}
 
 class ReaderProfileState(initial: ReaderProfile) {
     internal var stripAnchor:ReaderStripAnchor?=null
@@ -113,15 +121,14 @@ private fun applyOrientation(l: Library, p: ReaderProfile) {
 
 fun applyReaderOverrides(l: Library, bookId: String) {
     val state = readerState(l)
-    // Keep a manual screen orientation only through the active reader session, including
-    // chapter changes and source switches. Leaving the reader clears it.
-    val orientation=if(state.bookId!=null && l.screen==Screen.Reader)state.profile.orientation else 0
+    // Mode, background and orientation share the same global profile. Apply
+    // orientation only in the reader; no per-work overrides are used.
     if (state.bookId != bookId) {
         state.stripAnchor=null
         state.panelBackground=androidx.compose.ui.graphics.Color(0xff17171c)
     }
     state.bookId = bookId
-    state.profile = defaults(l).copy(orientation=orientation)
+    state.profile = defaults(l)
     applyProfile(l, state.profile)
     applyOrientation(l, state.profile)
 }
@@ -141,10 +148,12 @@ fun restoreReaderDefaults(l: Library) {
 fun changeReaderProfile(l: Library, edit: (ReaderProfile) -> ReaderProfile) {
     val state = readerState(l)
     val result = edit(state.profile).normalized().withGlobalReaderOptions(l.readerAutoCrop,l.readerVolumePaging,l.readerAlwaysOn)
+    if(l.screen==Screen.Reader && state.profile.mode==0 && result.mode!=0 && l.pages.isNotEmpty())
+        state.stripAnchor=ReaderStripAnchor(l.requestId,l.pos,l.scrollOffset)
     state.profile = result
     applyProfile(l, result)
-    if(state.bookId!=null)applyOrientation(l,result)
-    l.prefs.edit().putString(GlobalProfileKey,gson.toJson(result.copy(orientation=0)))
+    if(state.bookId!=null && l.screen==Screen.Reader)applyOrientation(l,result)
+    l.prefs.edit().putString(GlobalProfileKey,gson.toJson(result))
         .putInt("mode",result.mode).putInt("light",result.light).putFloat("manual",result.manual)
         .putBoolean("showPage",result.showPage).putBoolean("gap",result.gap).putBoolean("flip",result.flip).apply()
     l.readerPrefsChanged()

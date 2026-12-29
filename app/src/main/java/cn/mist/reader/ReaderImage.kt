@@ -31,10 +31,12 @@ import androidx.compose.ui.unit.*
 import coil.compose.AsyncImage
 import coil.request.CachePolicy
 import coil.request.ImageRequest
+import coil.request.SuccessResult
 import coil.size.Size
 import coil.transform.Transformation
 import kotlin.math.abs
 import kotlin.math.min
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -102,6 +104,7 @@ internal class ReaderImageTransform(
 internal fun readerImageRequest(
     l: Library, path: String, profile: ReaderProfile, paged: Boolean,
     half: Int = 0, retry: Int = 0, prefetch: Boolean = false, forceRefresh: Boolean = false,
+    cacheOnlyWarm:Boolean=false,
 ): ImageRequest = request(l, path, allowRollingCache = (!forceRefresh && retry == 0) || l.offlineOnly).newBuilder().apply {
     // Look-ahead warms the disk cache without keeping large decoded manga pages in memory.
     // On-screen requests retain a higher-resolution but bounded decode.
@@ -126,8 +129,26 @@ internal fun readerImageRequest(
         memoryCachePolicy(CachePolicy.DISABLED)
         diskCachePolicy(CachePolicy.DISABLED)
     }
-    if (l.offlineOnly) networkCachePolicy(CachePolicy.DISABLED)
+    if (l.offlineOnly || cacheOnlyWarm) networkCachePolicy(CachePolicy.DISABLED)
 }.build()
+
+/** Decode one already-warmed lead image using the exact on-screen request size,
+ * transform and data key. Coil can reuse it at the chapter boundary; do not
+ * retain another bitmap or trigger a network request on an eviction race.
+ * This is speculative only: never updates reading history or source health. */
+internal suspend fun warmDecodedReaderLead(l:Library,path:String,profile:ReaderProfile,paged:Boolean){
+    if(l.incognito || rollingChapterCache(l).imageFile(path)==null)return
+    try {
+        val result=l.host.images.execute(readerImageRequest(l,path,profile,paged,cacheOnlyWarm=true))
+        if(result is SuccessResult && !paged && !l.incognito){
+            val drawable=result.drawable
+            if(drawable.intrinsicWidth>0 && drawable.intrinsicHeight>0)
+                storeReaderImageRatio(l,path,profile.crop,
+                    drawable.intrinsicWidth.toFloat()/drawable.intrinsicHeight)
+        }
+    } catch(e:CancellationException){throw e}
+      catch(_:Exception){ /* Cache misses or failed speculative decodes stay non-blocking. */ }
+}
 
 /** Two bounded automatic attempts; after that the reader exposes an explicit manual retry. */
 internal fun readerRetryDelay(attempt: Int): Long? = when (attempt) {
@@ -327,7 +348,7 @@ internal fun ReaderPage(
             if (failed) {
                 if (pendingRetry) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        CircularProgressIndicator(Modifier.size(25.dp))
+                        CircularProgressIndicator(Modifier.size(25.dp),color=if(profile.background==1)Color.Black else Color.White)
                         Text(if (foreground) "画页加载失败，自动重试中…" else "返回阅读后继续重试",
                             color = MaterialTheme.colorScheme.onSurface, fontSize = 12.sp,
                             modifier = Modifier.padding(top = 8.dp))
@@ -384,7 +405,7 @@ internal fun ReaderPage(
                     },
                     onError = { loading = false; terminalError=it.result.throwable; failed = true }
                 )
-                if (loading) CircularProgressIndicator(Modifier.size(28.dp))
+                if (loading) CircularProgressIndicator(Modifier.size(28.dp),color=if(profile.background==1)Color.Black else Color.White)
             }
             if (oldWide && profile.wide == 2 && paged) {
                 Surface(

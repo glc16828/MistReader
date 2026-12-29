@@ -31,7 +31,7 @@ class PanelBoundary45Test {
             var shown by remember { mutableStateOf(true) }
             MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
                 CompositionLocalProvider(ReduceMotion provides true) {
-                    if (shown) Panel("切换推荐图源", { shown = false }) {
+                    if (shown) Panel("切换推荐图源", { shown = false }, scrollBody = false) {
                         LazyColumn(Modifier.fillMaxWidth().heightIn(max = 480.dp).testTag("switch-list")) {
                             items((0 until 40).toList(), key = { it }) {
                                 Text("测试图源 $it", Modifier.fillMaxWidth().height(56.dp))

@@ -10,7 +10,7 @@ internal val portablePreferenceKeys = setOf(
     "appearance_palette","appearance_compact","appearance_search_merged","reader.profile","reader.bookProfiles",
     "reader.scrolls","reader.ratios","cacheLimitMb","searchConcurrency","shelfSort",
     "interfaceHaptics","reduceMotionPreference",
-    "resumeOnStartup","remindFavorite","readerAlwaysOn","readerShowStatusBar","readerAutoCrop","readerVolumePaging","readerSmartSwitch"
+    "resumeOnStartup","remindFavorite","readerAlwaysOn","readerShowStatusBar","readerAutoCrop","readerVolumePaging","readerSmartSwitch","smartSourceValidation"
 )
 
 private val credentialAssignment = Regex(
@@ -38,10 +38,10 @@ private val ruleFields = setOf(
     "ruleSearchAuthor","ruleSearchBookAuthor","searchAuthor","ruleChapterUrl","ruleIntroduce","ruleChapterList",
     "ruleCatalogList","chapterList","ruleChapterName","ruleCatalogName","chapterName","ruleContentUrl","ruleChapterLink",
     "ruleChapterContentUrl","chapterLink","ruleBookContent","rulePageList","ruleImageList","bookContent",
-    "ruleChapterNextUrl","ruleContentNextUrl","ruleBookContentDecoder","ruleImageResolve","ruleSearchNextUrl","rulePageRender","bookSourceDisplayName","sourceDisplayGroup","sourceDisplayRemark","recommendUrl","rankUrl","categoryUrl","updateUrl",
+    "ruleChapterNextUrl","ruleContentNextUrl","ruleBookContentDecoder","ruleImageResolve","ruleSearchNextUrl","rulePageRender","ruleChapterPaging","ruleContentPaging","ruleSearchPaging","ruleSearchRequestSteps","ruleChapterRequestSteps","ruleContentRequestSteps","bookSourceDisplayName","sourceDisplayGroup","sourceDisplayRemark","sourceDisplayPinned","bookSourceComment","recommendUrl","rankUrl","categoryUrl","updateUrl",
     "exploreUrl","findUrl","discoverUrl","discoveryUrl"
 )
-private val publicFeedField = Regex("""rule(?:Recommend|Recommendation|Rank|Ranking|Category|Classification|Update|Latest|Find|Discover|Discovery|Explore)(?:Url|NextUrl|List|BookList|Name|BookName|BookTitle|NoteUrl|BookUrl|DetailUrl|InfoUrl|BookNoteUrl|BookDetailUrl|CoverUrl|Cover|BookCoverUrl|Author|BookAuthor)?""")
+private val publicFeedField = Regex("""rule(?:Recommend|Recommendation|Rank|Ranking|Category|Classification|Update|Latest|Find|Discover|Discovery|Explore)(?:Url|NextUrl|Paging|RequestSteps|List|BookList|Name|BookName|BookTitle|NoteUrl|BookUrl|DetailUrl|InfoUrl|BookNoteUrl|BookDetailUrl|CoverUrl|Cover|BookCoverUrl|Author|BookAuthor)?""")
 
 /** Unknown storage fields never cross the export boundary. An inline header or credential
  * in a retained rule excludes that provider rather than creating a subtly broken source. */

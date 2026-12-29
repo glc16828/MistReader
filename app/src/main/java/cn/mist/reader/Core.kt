@@ -162,6 +162,33 @@ data class Provider(val rules: Map<String, String>, val active: Boolean = false,
         return null
     }
 
+    private fun publicFlowIssue(prefix:String,nextKey:String):String? {
+        val stepKey=prefix+"RequestSteps"; val pageKey=prefix+"Paging"
+        val steps=this[stepKey]; val paging=this[pageKey]
+        if(steps.isBlank()&&paging.isBlank())return null
+        fun invalid(key:String,block:()->Unit):String?=try{block();null}catch(e:Exception){ "$key："+(e.message ?: "公开流程声明无效") }
+        if(steps.isNotBlank()){
+            invalid(stepKey){
+                require(guardedFlowAddress(host,host)!=null){"公开请求只支持 HTTPS"}
+                parsePublicReadSteps(steps)
+                if(prefix=="ruleChapter")require(this["ruleChapterUrl"].isBlank()){"与旧目录跳转规则不能同时使用"}
+            }?.let{return it}
+        }
+        if(paging.isNotBlank()){
+            invalid(pageKey){
+                require(guardedFlowAddress(host,host)!=null){"结构化分页只支持 HTTPS"}
+                require(this[nextKey].isBlank()){"结构化分页与下一页链接不能同时使用"}
+                parsePublicPaging(paging)
+            }?.let{return it}
+        }
+        if(prefix=="ruleSearch")return invalid(if(steps.isNotBlank())stepKey else pageKey){
+            require(legacySearchForm(this["ruleSearchUrl"])==null && this["ruleSearchMethod"].trim().uppercase() in setOf("","GET") &&
+                this["ruleSearchQueryMode"].isBlank()){"公开流程搜索必须为同源 HTTPS GET"}
+            require(guardedFlowAddress(host,query("test",1))!=null){"公开流程搜索必须为同源 HTTPS GET"}
+        }
+        return null
+    }
+
     /** Static rule checks are pure for the immutable provider rules. Cache the result on
      * this record, not on a name/host or global mutable list; copy(rules=...) starts fresh.
      * Transient fields never enter exported/backup JSON. This avoids reparsing hundreds
@@ -175,7 +202,7 @@ data class Provider(val rules: Map<String, String>, val active: Boolean = false,
 
     val searchUnsupportedReason:String? get() {
         searchCheck?.let { return it.issue }
-        val issue=try { identityIssue() ?: ruleIssue(searchKeys+listOf("ruleSearchNextUrl").filter{this[it].isNotBlank()}) }
+        val issue=try { identityIssue() ?: publicFlowIssue("ruleSearch","ruleSearchNextUrl") ?: ruleIssue(searchKeys+listOf("ruleSearchNextUrl").filter{this[it].isNotBlank()}) }
             catch(_:Exception) { "规则格式无效" }
         searchCheck=CapabilityCheck(issue)
         return issue
@@ -183,8 +210,7 @@ data class Provider(val rules: Map<String, String>, val active: Boolean = false,
     val readUnsupportedReason:String? get() {
         readCheck?.let { return it.issue }
         val issue=try {
-            identityIssue() ?: if(this["rulePageRender"].trim() !in missingRuleMarkers) "此版本未启用动态网页渲染；请使用公开声明式数据规则"
-            else if(this["ruleImageResolve"].isNotBlank() &&
+            identityIssue() ?: literalDomRuleIssue(this) ?: publicFlowIssue("ruleChapter","ruleChapterNextUrl") ?: publicFlowIssue("ruleContent","ruleContentNextUrl") ?: if(this["ruleImageResolve"].isNotBlank() &&
                 host.toHttpUrlOrNull()?.isHttps!=true) "中间画页需要 HTTPS 图源"
             else if(this["ruleBookContentDecoder"].trim() !in missingRuleMarkers)
                 "图片需要专用解码器" else ruleIssue(readKeys+listOf("ruleChapterUrl","ruleChapterNextUrl","ruleContentNextUrl","ruleImageResolve").filter{this[it].trim() !in missingRuleMarkers})
@@ -198,7 +224,7 @@ data class Provider(val rules: Map<String, String>, val active: Boolean = false,
         // Full read validation includes every required/optional catalog rule.
         readCheck?.let { if(it.issue==null) { catalogCheck=CapabilityCheck(null);return null } }
         val issue=try {
-            identityIssue() ?: ruleIssue(listOf("ruleChapterList","ruleContentUrl")+listOf("ruleChapterUrl","ruleChapterNextUrl").filter{this[it].trim() !in missingRuleMarkers})
+            identityIssue() ?: publicFlowIssue("ruleChapter","ruleChapterNextUrl") ?: ruleIssue(listOf("ruleChapterList","ruleContentUrl")+listOf("ruleChapterUrl","ruleChapterNextUrl").filter{this[it].trim() !in missingRuleMarkers})
         }catch(_:Exception){"目录规则格式无效"}
         catalogCheck=CapabilityCheck(issue)
         return issue
@@ -267,7 +293,7 @@ fun parseSources(text: String): List<Provider> {
                     .entrySet()
                     .filter {
                         it.key !in setOf("id", "active", "enable") && (it.value.isJsonPrimitive ||
-                            (it.key in discoveryUrlKeys && (it.value.isJsonArray || it.value.isJsonObject)))
+                            (it.key in discoveryUrlKeys && (it.value.isJsonArray || it.value.isJsonObject)) || isPublicFlowJsonField(it.key,it.value))
                     }
                     .associate { it.key to if (it.value.isJsonPrimitive) it.value.asString else it.value.toString().take(65536) }
             Provider(fields).takeIf { it.name.isNotBlank() }
@@ -674,7 +700,7 @@ private fun searchTemplate(raw: String, word: String, page: Int, queryCharset:St
  * Arbitrary HTTP methods, operation names, credential fields, and redirects are rejected. */
 private class ApprovedSearchPost
 private class SameOriginPaging
-private class PublicPipelineRequest(val origin:String)
+private class PublicPipelineRequest(val origin:String,val literalDom:Boolean=false)
 private val searchParameterNames = setOf("q","k","query","keyword","keywords","key","search","searchkey","searchword","word","text","name","title","comicname","page","p","pageno","pagenum","pageindex","pagesize","pagecount","limit","offset","start","count","size","type","searchtype","category","sort","order","lang","language")
 private fun postSearchAddress(url:String, source:String): Boolean {
     val u=url.toHttpUrlOrNull() ?: return false
@@ -866,6 +892,8 @@ internal data class DiscoveryFeedRule(
     val cover: String,
     val author: String,
     val nextRule: String = "",
+    val pagingRule: String = "",
+    val requestSteps: String = "",
 )
 
 private data class DiscoveryFamily(
@@ -986,6 +1014,17 @@ internal fun discoveryFeeds(s: Provider): List<DiscoveryFeedRule> {
             val cover=field(listOf("CoverUrl","Cover","BookCoverUrl"),s["ruleSearchCoverUrl"])
             val author=field(listOf("Author","BookAuthor"),s["ruleSearchAuthor"])
             val nextRule=field(listOf("NextUrl"))
+            fun rawField(suffix:String)=prefixes.firstNotNullOfOrNull{prefix->s[prefix+suffix].takeIf{it.isNotBlank()}}.orEmpty()
+            val pagingRule=rawField("Paging")
+            val requestSteps=rawField("RequestSteps")
+            if(pagingRule.isNotBlank()||requestSteps.isNotBlank()){
+                val valid=runCatching {
+                    require(guardedFlowAddress(s.host,s.host)!=null)
+                    if(pagingRule.isNotBlank()){require(rawField("NextUrl").isBlank());parsePublicPaging(pagingRule)}
+                    if(requestSteps.isNotBlank())parsePublicReadSteps(requestSteps)
+                }.isSuccess
+                if(!valid)continue
+            }
             for(entry in namedDiscoveryRules(s[key])) {
                 if(result.size>=32) return result
                 val address=runCatching {
@@ -995,11 +1034,12 @@ internal fun discoveryFeeds(s: Provider): List<DiscoveryFeedRule> {
                     require(!hasStaticCredential(resolved))
                     absolute(s.host,resolved).also { require(it.isNotBlank()) }
                 }.getOrNull() ?: continue
+                if((pagingRule.isNotBlank()||requestSteps.isNotBlank())&&guardedFlowAddress(s.host,address)==null)continue
                 val title=entry.title.ifBlank { family.title }
                 val kind=discoveryKind(title,family,entry.kind)
                 val identity=stableRulesFingerprint(mapOf("provider" to s.id,"key" to key,"title" to title,"address" to address))
                 if(result.none { it.address==address && it.title==title })
-                    result+=DiscoveryFeedRule(identity,title,kind,address,entry.rule,list,titleRule,detail,cover,author,nextRule.takeIf{samePublicPipelineUrl(s.host,address)!=null}.orEmpty())
+                    result+=DiscoveryFeedRule(identity,title,kind,address,entry.rule,list,titleRule,detail,cover,author,nextRule.takeIf{samePublicPipelineUrl(s.host,address)!=null}.orEmpty(),pagingRule,requestSteps)
             }
         }
     }
@@ -1023,7 +1063,7 @@ internal fun discoveryPageAddress(s:Provider,feed:DiscoveryFeedRule,page:Int):St
 }.getOrNull()
 
 internal fun discoveryCanRequestPage(s:Provider,feed:DiscoveryFeedRule,page:Int):Boolean =
-    page in 1..10 && (discoveryPageAddress(s,feed,page)!=null || feed.nextRule.isNotBlank())
+    page in 1..10 && (discoveryPageAddress(s,feed,page)!=null || feed.nextRule.isNotBlank() || feed.pagingRule.isNotBlank())
 
 /** Canonical and length-framed to prevent collisions when values contain separators. */
 internal fun stableRulesFingerprint(rules: Map<String,String>):String {
@@ -1680,7 +1720,7 @@ object Network {
                 if(next==null || redirectCount++>=5) return@addInterceptor response
                 if(req.tag(SameOriginPaging::class.java)!=null && (next.scheme!=req.url.scheme || next.host!=req.url.host || next.port!=req.url.port || hasStaticCredential(next.toString())))return@addInterceptor response
                 req.tag(PublicPipelineRequest::class.java)?.let { policy->
-                    if(samePublicPipelineUrl(policy.origin,next.toString())==null)return@addInterceptor response
+                    if(guardedFlowAddress(policy.origin,next.toString())==null || policy.literalDom && runCatching{checkLiteralDomAddress(policy.origin,next.toString())}.isFailure)return@addInterceptor response
                 }
                 response.close()
                 req=redirectRequest(req,next)
@@ -1756,24 +1796,33 @@ object Network {
     }
 
     private fun fetch(url:String,ref:String,s:Provider,rule:String,stored:Map<String,String>?=null,search:Pair<String,Int>?=null,paging:Boolean=false,
-        pipelineOrigin:String?=null):Pair<Any,String> {
-        if(pipelineOrigin!=null)require(samePublicPipelineUrl(pipelineOrigin,url)!=null){"公开后续请求地址不安全"}
+        pipelineOrigin:String?=null,literalDomResponse:Boolean=false):Pair<Any,String> {
+        if(pipelineOrigin!=null)require(guardedFlowAddress(pipelineOrigin,url)!=null){"公开后续请求地址不安全"}
         val spec=parseRule(rule)
         val headers=sourceHeaders(s,rule,ref)+stored.orEmpty()
         val baseRequest=if(search==null)request(url,ref,headers)else searchRequest(s,search.first,search.second,headers)
         val outgoing=baseRequest.newBuilder().apply {
             if(paging)tag(SameOriginPaging::class.java,SameOriginPaging())
-            pipelineOrigin?.let { tag(PublicPipelineRequest::class.java,PublicPipelineRequest(it)) }
+            pipelineOrigin?.let { tag(PublicPipelineRequest::class.java,PublicPipelineRequest(it,literalDomResponse)) }
         }.build()
         return execute(outgoing).use {
             require(it.isSuccessful) { "HTTP ${it.code}" }
             val cs=spec.charset?.let{charset(it)} ?: it.body?.contentType()?.charset()
                 ?: if(it.header("Content-Type").orEmpty().contains("gb",true))charset("GB18030")
                 else spec.queryCharset?.let{charset(it)} ?: Charsets.UTF_8
-            val bytes=readLimit(it.body!!.byteStream(),12000000)
+            if(literalDomResponse)checkLiteralDomResponse(it.header("Content-Type"),listOf("Content-Security-Policy","Content-Security-Policy-Report-Only","X-WebKit-CSP","X-Content-Security-Policy").any{key->it.header(key)!=null},
+                it.header("WWW-Authenticate")!=null,it.header("Content-Disposition"))
+            val bytes=readLimit(it.body!!.byteStream(),if(literalDomResponse)LITERAL_DOM_INPUT_LIMIT else 12000000)
             val node=Rules.root(bytes.toString(cs).removePrefix("\uFEFF"))
             SourceNetworkTrace.body(bytes.size, node is JsonElement)
             node to it.request.url.toString()
+        }
+    }
+
+    private fun flowResponse(first:Pair<Any,String>,s:Provider,raw:String,inherited:Map<String,String> = emptyMap()):PublicReadResponse {
+        if(raw.isBlank())return PublicReadResponse(first.first,first.second,inherited)
+        return runPublicReadSteps(first,s.host,parsePublicReadSteps(raw),inherited){next,ref->
+            fetch(next,ref,s,"",paging=true,pipelineOrigin=s.host)
         }
     }
 
@@ -1787,6 +1836,22 @@ object Network {
 
     fun search(s:Provider,q:String,page:Int):List<Book> {
         require(s.searchUsable){s.searchUnsupportedReason?:"原生搜索规则不支持"}
+        val steps=s["ruleSearchRequestSteps"]; val structured=s["ruleSearchPaging"]
+        if(steps.isNotBlank()||structured.isNotBlank()){
+            if(page !in 1..10)return emptyList()
+            val nextRule=s["ruleSearchNextUrl"]
+            val startPage=if(structured.isNotBlank()||nextRule.isNotBlank())1 else page
+            val initial=guardedFlowAddress(s.host,s.query(q,startPage)) ?: error("公开搜索地址无效")
+            val first=fetch(initial,s.host,s,s["ruleSearchUrl"],search=q to startPage,paging=true,pipelineOrigin=s.host)
+            val flow=flowResponse(first,s,steps)
+            val start=flow.node to flow.address
+            val result=when {
+                structured.isNotBlank()->publicStructuredResponse(start,s.host,parsePublicPaging(structured),page,flow.variables){next,ref->fetch(next,ref,s,"",paging=true,pipelineOrigin=s.host)}
+                nextRule.isNotBlank()->cursorResponse(start,nextRule,page,flow.variables){next,ref->fetch(next,ref,s,nextRule,paging=true,pipelineOrigin=s.host)}
+                else->start
+            } ?: return emptyList()
+            return searchBooks(s,result.first,result.second,q,flow.variables)
+        }
         if(s["ruleSearchNextUrl"].isNotBlank()) {
             if(page !in 1..10)return emptyList()
             val initial=samePublicPipelineUrl(s.host,s.query(q,1)) ?: error("游标搜索地址无效")
@@ -1817,10 +1882,10 @@ object Network {
     }
 
     /** The publicIndex mode filters only the fixed, publicly rendered index; no search endpoint is invented. */
-    internal fun searchBooks(s:Provider,root:Any,base:String,q:String):List<Book> {
-        val selected=Rules.values(root,s["ruleSearchList"],true)
+    internal fun searchBooks(s:Provider,root:Any,base:String,q:String,inherited:Map<String,String> = emptyMap()):List<Book> {
+        val selected=Rules.values(root,s["ruleSearchList"],true,inherited,base)
         val parsed=selected.take(80).mapNotNull{n->
-            val vars=Rules.variables(n,listOf(s["ruleSearchName"],s["ruleSearchNoteUrl"],s["ruleSearchCoverUrl"],s["ruleSearchAuthor"]))
+            val vars=Rules.variables(n,listOf(s["ruleSearchName"],s["ruleSearchNoteUrl"],s["ruleSearchCoverUrl"],s["ruleSearchAuthor"]),inherited)
                 .let { m -> if("comic_id" in m)m else m+("comic_id" to Rules.value(n,"$.comic_id")) }
             val title=Rules.value(n,s["ruleSearchName"],vars)
             val link=absolute(base,Rules.value(n,s["ruleSearchNoteUrl"],vars,base))
@@ -1843,11 +1908,11 @@ object Network {
     }
 
     /** Used by both network discovery and local fixture tests; preserve source order. */
-    internal fun discoveryBooks(s:Provider,feed:DiscoveryFeedRule,node:Any,base:String):List<Book> {
+    internal fun discoveryBooks(s:Provider,feed:DiscoveryFeedRule,node:Any,base:String,inherited:Map<String,String> = emptyMap()):List<Book> {
         val seen=mutableSetOf<String>()
-        val selected=Rules.values(node,feed.list,true)
+        val selected=Rules.values(node,feed.list,true,inherited,base)
         return selected.asSequence().mapNotNull { n->
-            val vars=Rules.variables(n,listOf(feed.titleRule,feed.detail,feed.cover,feed.author))
+            val vars=Rules.variables(n,listOf(feed.titleRule,feed.detail,feed.cover,feed.author),inherited)
                 .let { m->if("comic_id" in m)m else m+("comic_id" to Rules.value(n,"$.comic_id")) }
             val title=Rules.value(n,feed.titleRule,vars).take(200)
             val link=absolute(base,Rules.value(n,feed.detail,vars,base))
@@ -1863,6 +1928,20 @@ object Network {
 
     internal fun discover(s:Provider,feed:DiscoveryFeedRule,page:Int=1):List<Book> {
         require(s.active && s.discoveryUsable) { "请先启用支持推荐栏目的图源" }
+        if(feed.pagingRule.isNotBlank()||feed.requestSteps.isNotBlank()){
+            if(page !in 1..10)return emptyList()
+            val startPage=if(feed.pagingRule.isNotBlank()||feed.nextRule.isNotBlank())1 else page
+            val initial=guardedFlowAddress(s.host,discoveryPageAddress(s,feed,startPage) ?: "") ?: error("公开栏目地址无效")
+            val first=fetch(initial,s.host,s,feed.addressRule,paging=true,pipelineOrigin=s.host)
+            val flow=flowResponse(first,s,feed.requestSteps)
+            val start=flow.node to flow.address
+            val result=when {
+                feed.pagingRule.isNotBlank()->publicStructuredResponse(start,s.host,parsePublicPaging(feed.pagingRule),page,flow.variables){next,ref->fetch(next,ref,s,"",paging=true,pipelineOrigin=s.host)}
+                feed.nextRule.isNotBlank()->cursorResponse(start,feed.nextRule,page,flow.variables){next,ref->fetch(next,ref,s,feed.nextRule,paging=true,pipelineOrigin=s.host)}
+                else->start
+            } ?: return emptyList()
+            return discoveryBooks(s,feed,result.first,result.second,flow.variables)
+        }
         if(feed.nextRule.isNotBlank()) {
             val initial=samePublicPipelineUrl(s.host,feed.address) ?: error("游标栏目地址无效")
             val first=fetch(initial,s.host,s,feed.addressRule,paging=true,pipelineOrigin=s.host)
@@ -1878,19 +1957,37 @@ object Network {
 
     fun catalog(s:Provider,b:Book):Pair<Book,List<Chapter>> {
         require(s.catalogUsable){s.catalogUnsupportedReason?:"图源不支持"}
-        val (root,base)=fetch(b.url,s.host,s,s["ruleSearchNoteUrl"],b.requestHeaders)
-        val vars=Rules.variables(root,listOf(s["ruleChapterUrl"],s["ruleIntroduce"]), (if("comic_id" in b.variables.orEmpty())b.variables.orEmpty()else b.variables.orEmpty()+("comic_id" to b.comicId)))
-        val other=absolute(base,Rules.value(root,s["ruleChapterUrl"],vars,base))
-        val (node,address)=if(other.isNotEmpty())fetch(other,b.url,s,s["ruleChapterUrl"])else root to base
-        val chapters=boundedRulePages(node to address,s["ruleChapterNextUrl"],12,vars,
-            { next,ref -> fetch(next,ref,s,s["ruleChapterNextUrl"],paging=true) }) { pageNode,pageAddress ->
-            val selected=Rules.values(pageNode,s["ruleChapterList"],true,vars)
-            selected.mapIndexedNotNull{i,n->
-            val cv=Rules.variables(n,listOf(s["ruleChapterName"],s.contentUrlRule),vars)
-            val name=Rules.value(n,s["ruleChapterName"],cv).ifBlank{"第 ${i+1} 话"}
-            val url=absolute(pageAddress,Rules.value(n,s.contentUrlRule,cv,pageAddress))
-            if(url.isEmpty())null else Chapter(name,url,sourceHeaders(s,s.contentUrlRule,pageAddress),cv)
-        }.also{SourceNetworkTrace.selection(selected.size,it.size,it.size)}}.let{if(s["ruleChapterNextUrl"].isBlank())it else it.distinctBy{chapter->chapter.url to chapter.name}}
+        val steps=s["ruleChapterRequestSteps"]; val structured=s["ruleChapterPaging"]
+        val publicMode=steps.isNotBlank()||structured.isNotBlank()
+        val origin=s.host.takeIf{publicMode}
+        val (root,base)=fetch(b.url,s.host,s,s["ruleSearchNoteUrl"],b.requestHeaders,pipelineOrigin=origin)
+        val initialVars=Rules.variables(root,listOf(s["ruleChapterUrl"],s["ruleIntroduce"]), (if("comic_id" in b.variables.orEmpty())b.variables.orEmpty()else b.variables.orEmpty()+("comic_id" to b.comicId)))
+        val flow=if(steps.isNotBlank())flowResponse(root to base,s,steps,initialVars) else {
+            val other=absolute(base,Rules.value(root,s["ruleChapterUrl"],initialVars,base))
+            val response=if(other.isNotEmpty())fetch(other,b.url,s,s["ruleChapterUrl"],pipelineOrigin=origin)else root to base
+            PublicReadResponse(response.first,response.second,initialVars)
+        }
+        val vars=flow.variables
+        fun parse(pageNode:Any,pageAddress:String):List<Chapter> {
+            if(publicMode)detectSourcePageRestriction(pageNode)?.let{throw SourceAccessException(it)}
+            val selected=Rules.values(pageNode,s["ruleChapterList"],true,vars,pageAddress)
+            return selected.mapIndexedNotNull{i,n->
+                val cv=Rules.variables(n,listOf(s["ruleChapterName"],s.contentUrlRule),vars)
+                val name=Rules.value(n,s["ruleChapterName"],cv).ifBlank{"第 ${i+1} 话"}
+                val url=absolute(pageAddress,Rules.value(n,s.contentUrlRule,cv,pageAddress))
+                if(url.isEmpty())null else Chapter(name,url,sourceHeaders(s,s.contentUrlRule,pageAddress),cv)
+            }.also{chapters->
+                if(publicMode)require(chapters.size==selected.size){"公开目录存在无效章节地址"}
+                SourceNetworkTrace.selection(selected.size,chapters.size,chapters.size)
+            }
+        }
+        val first=flow.node to flow.address
+        val chapters=(if(structured.isNotBlank()){
+            publicStructuredPages(first,s.host,parsePublicPaging(structured),24,vars,
+                {next,ref->fetch(next,ref,s,"",paging=true,pipelineOrigin=s.host)},::parse)
+        }else boundedRulePages(first,s["ruleChapterNextUrl"],12,vars,
+            { next,ref -> fetch(next,ref,s,s["ruleChapterNextUrl"],paging=true,pipelineOrigin=origin) },::parse))
+            .let{if(s["ruleChapterNextUrl"].isBlank()&&structured.isBlank())it else it.distinctBy{chapter->chapter.url to chapter.name}}
         require(chapters.isNotEmpty()) { "未解析到章节，请检查图源" }
         return b.copy(intro=Rules.value(root,s["ruleIntroduce"],vars).take(350),variables=vars) to chapters
     }
@@ -1899,23 +1996,34 @@ object Network {
         require(s.readUsable){s.readUnsupportedReason?:"图源不支持"}
         val inherited=b.variables.orEmpty()+c.variables.orEmpty()
         val resolve=s["ruleImageResolve"].takeIf{it.trim() !in missingRuleMarkers}
-        val publicMode=resolve!=null
-        val (node,base)=fetch(c.url,b.url,s,s.contentUrlRule,c.requestHeaders,pipelineOrigin=s.host.takeIf{publicMode})
-        val references=boundedRulePages(node to base,s["ruleContentNextUrl"],24,inherited,
-            { next,ref -> fetch(next,ref,s,s["ruleContentNextUrl"],paging=true,pipelineOrigin=s.host.takeIf{publicMode}) }) { pageNode,pageAddress ->
+        val steps=s["ruleContentRequestSteps"];val structured=s["ruleContentPaging"]
+        val publicMode=resolve!=null||steps.isNotBlank()||structured.isNotBlank()||isLiteralDom(s)
+        val origin=s.host.takeIf{publicMode}
+        if(isLiteralDom(s))checkLiteralDomAddress(s.host,c.url)
+        val initial=fetch(c.url,b.url,s,s.contentUrlRule,c.requestHeaders,pipelineOrigin=origin,literalDomResponse=isLiteralDom(s))
+        val flow=flowResponse(initial,s,steps,inherited)
+        val first=flow.node to flow.address
+        fun parse(pageNode:Any,pageAddress:String):List<Pair<String,String>> {
             detectSourcePageRestriction(pageNode)?.let { throw SourceAccessException(it) }
-            val vars=Rules.variables(pageNode,listOf(s["ruleBookContent"]),inherited)
-            val selected=Rules.values(pageNode,s["ruleBookContent"],false,vars)
+            val vars=Rules.variables(pageNode,listOf(s["ruleBookContent"]),flow.variables)
+            val selected=if(isLiteralDom(s))selectLiteralDomPageValues(s,pageNode,pageAddress,vars)
+                else Rules.values(pageNode,s["ruleBookContent"],false,vars,pageAddress)
             val refs=selected.mapNotNull { value ->
                 val raw=value.toString()
                 absolute(pageAddress,raw).takeIf{it.isNotBlank()}?.let{raw to pageAddress}
             }
-            if(resolve!=null)require(refs.size==selected.size && refs.isNotEmpty()){"中间画页规则返回无效地址"}
-            refs.also{SourceNetworkTrace.selection(selected.size,it.size,it.size)}
+            if(publicMode)require(refs.size==selected.size && refs.isNotEmpty()){"公开画页规则返回无效地址或未取得图片"}
+            return refs.also{SourceNetworkTrace.selection(selected.size,it.size,it.size)}
         }
+        val references=if(structured.isNotBlank()){
+            publicStructuredPages(first,s.host,parsePublicPaging(structured),24,flow.variables,
+                {next,ref->fetch(next,ref,s,"",paging=true,pipelineOrigin=s.host)},::parse)
+        }else boundedRulePages(first,s["ruleContentNextUrl"],24,flow.variables,
+            { next,ref -> fetch(next,ref,s,s["ruleContentNextUrl"],paging=true,pipelineOrigin=origin) },::parse)
+        val base=flow.address
         val output=if(resolve!=null) {
             resolveIntermediatePages(references,base,{ intermediate,address ->
-                val vars=Rules.variables(intermediate,listOf(resolve),inherited)
+                val vars=Rules.variables(intermediate,listOf(resolve),flow.variables)
                 val headers=sourceHeaders(s,resolve,address)
                 Rules.values(intermediate,resolve,false,vars,address).map{picture(address,it.toString(),headers)}
                     .filter{it.isNotBlank()}
@@ -1923,7 +2031,7 @@ object Network {
         }else references.map{(raw,address)->
             picture(address,raw,sourceHeaders(s,s["ruleBookContent"],address))
         }.filter{it.isNotBlank()}
-        return (if(s["ruleContentNextUrl"].isBlank())output else output.distinct())
+        return (if(s["ruleContentNextUrl"].isBlank()&&structured.isBlank())output else output.distinct())
             .also{require(it.isNotEmpty()){"没有可读图片"}}
     }
 }

@@ -6,7 +6,7 @@ import com.google.gson.stream.JsonToken
 import java.io.StringReader
 import java.net.URLDecoder
 
-internal val localSourcePresentationKeys=setOf("bookSourceDisplayName","sourceDisplayGroup","sourceDisplayRemark")
+internal val localSourcePresentationKeys=setOf("bookSourceDisplayName","sourceDisplayGroup","sourceDisplayRemark","sourceDisplayPinned")
 internal fun sameEffectiveSourceRules(first:Map<String,String>?,second:Map<String,String>):Boolean =
     first==second || (first!=null && first.filterKeys{it !in localSourcePresentationKeys}==second.filterKeys{it !in localSourcePresentationKeys})
 internal fun effectiveSourceFingerprint(rules:Map<String,String>):String =
@@ -73,9 +73,9 @@ internal class SourceDeclarationSafetyMemo {
     }
 }
 private val portableRuleFields=setOf(
-    "bookSourceDisplayName","sourceDisplayGroup","sourceDisplayRemark","bookSourceName","bookSourceUrl","sourceName","sourceUrl","bookSourceType","sourceType","type",
+    "bookSourceDisplayName","sourceDisplayGroup","sourceDisplayRemark","sourceDisplayPinned","bookSourceName","bookSourceUrl","sourceName","sourceUrl","bookSourceType","sourceType","type",
     "sourceRemark","sourceGroup","bookSourceGroup","bookSourceComment","httpUserAgent",
-    "ruleImageResolve","ruleSearchNextUrl","rulePageRender","ruleSearchUrl","ruleSearchMethod","ruleSearchBody","ruleSearchContentType","ruleSearchQueryMode","ruleSearchIndexPages",
+    "ruleSearchRequestSteps","ruleChapterRequestSteps","ruleContentRequestSteps","ruleSearchPaging","ruleChapterPaging","ruleContentPaging","ruleImageResolve","ruleSearchNextUrl","rulePageRender","ruleSearchUrl","ruleSearchMethod","ruleSearchBody","ruleSearchContentType","ruleSearchQueryMode","ruleSearchIndexPages",
     "ruleSearchList","ruleSearchName","ruleSearchNoteUrl","ruleSearchCoverUrl","ruleSearchAuthor",
     "ruleChapterUrl","ruleIntroduce","ruleChapterList","ruleChapterName","ruleContentUrl","ruleBookContent",
     "ruleChapterNextUrl","ruleContentNextUrl","ruleBookContentDecoder","ruleChapterUrlNext","ruleContentUrlNext",
@@ -83,7 +83,7 @@ private val portableRuleFields=setOf(
     "ruleSearchBookList","ruleSearchBookName","ruleSearchBookUrl","ruleSearchDetailUrl","ruleSearchBookCoverUrl","ruleSearchBookAuthor",
     "ruleCatalogList","ruleCatalogName","ruleChapterLink","ruleChapterContentUrl","rulePageList","ruleImageList",
     "recommendUrl","rankUrl","categoryUrl","updateUrl","exploreUrl","findUrl","discoverUrl","discoveryUrl")
-private val portableDiscoveryRule=Regex("rule(?:Recommend|Recommendation|Rank|Ranking|Category|Classification|Update|Latest|Find|Discover|Discovery|Explore)(?:Url|NextUrl|List|BookList|Name|BookName|BookTitle|NoteUrl|BookUrl|DetailUrl|InfoUrl|BookNoteUrl|BookDetailUrl|CoverUrl|Cover|BookCoverUrl|Author|BookAuthor)")
+private val portableDiscoveryRule=Regex("rule(?:Recommend|Recommendation|Rank|Ranking|Category|Classification|Update|Latest|Find|Discover|Discovery|Explore)(?:Url|NextUrl|Paging|RequestSteps|List|BookList|Name|BookName|BookTitle|NoteUrl|BookUrl|DetailUrl|InfoUrl|BookNoteUrl|BookDetailUrl|CoverUrl|Cover|BookCoverUrl|Author|BookAuthor)")
 private val sensitiveKeyName=Regex("(?i)(?:login|password|passwd|token|cookie|authorization|credential|secret|signature|session|api[_-]?key|jslib|proxy)")
 private fun sensitiveKey(key:String)=sensitiveKeyName.containsMatchIn(key)
 private fun nativeWrapper(p:Provider):JsonObject? {
@@ -141,8 +141,11 @@ fun nativeSourceAiPrompt(siteUrl:String="",siteDescription:String="",originalRul
         appendLine("可选：ruleSearchCoverUrl, ruleSearchAuthor, ruleIntroduce, ruleChapterUrl, ruleChapterName, ruleChapterNextUrl, ruleContentNextUrl；推荐 ruleRecommendUrl, ruleRecommendList, ruleRecommendName, ruleRecommendNoteUrl。")
         appendLine("4.5 数据管线：@pipe:{\"select\":\"selector\",\"mode\":\"nodes\",\"steps\":[...]}; 最多12步、4000节点。select 可为固定 CSS/XPath/JSONPath、@root 或 @raw，mode=nodes/values。")
         appendLine("""示例（虚构数据）：@pipe:{"select":"@css:script#data","steps":[{"op":"scriptData"},{"op":"decodeJson","mode":"assignment","name":"window.__PUBLIC_DATA__"},{"op":"select","rule":"$.items[*]","mode":"nodes"}]}。仅解析公开严格字面量，不执行脚本。""")
-        appendLine("步骤：select(rule,mode)，scriptData，decodeJson(mode=json/assignment/jsonp,后两种需显式name)，base64Utf8，gzipBase64Utf8，object(fields:字段到选择器)，filter(rule,match=nonEmpty/equals/notEquals/contains,value)，distinct(rule)，sort(rule,type=text/number,descending)，reverse，take/drop(count)，join(delimiter)，urlEncode，transform(rule:原生op对象)。禁止动态代码及敏感字段。")
-        appendLine("分页：ruleSearchNextUrl、ruleFindNextUrl / ruleRecommendNextUrl 等显式公开同源下一页链接；ruleImageResolve 适用于中间公开页面后提取图片地址。仅提供已验证的真实链接和结构。动态渲染尚未启用；不要声明 rulePageRender。")
+        appendLine("步骤：select(rule,mode)，scriptData，decodeJson(mode=json/assignment/jsonp,后两种需显式name)，base64Utf8，gzipBase64Utf8，object(fields:字段到选择器或纯数据表达式)，filter(rule,match=nonEmpty/empty/equals/notEquals/contains,value)，distinct(rule)，sort(rule,type=text/number,descending)，reverse，take/drop(count)，join(delimiter)，urlEncode，transform(rule:原生op对象)。禁止动态代码及敏感字段。")
+        appendLine("4.6 扩展：object.fields 可用 {rule,capture,group} 抽取公开明文字段，{literal} 固定常量，{variable} 获取已绑定变量，{when:{rule,match,value},then,else} 纯数据条件；sequence(countRule,start或startRule) 从明确数量生成最多1000个带index的对象，template(pattern,fields) 使用 {name} 或 {index:pad3} 固定替换；只适配实际公开数据数量和已知地址模板，严禁猜测、签名或授权绕过。")
+        appendLine("4.6 多阶段公开HTTPS GET：ruleSearchRequestSteps、ruleChapterRequestSteps、ruleContentRequestSteps、ruleFindRequestSteps/对应栏目系列，值为最多3步JSON数组（可直接写数组，或作为JSON字符串），每步 {select,bind?}；bind是同响应中公开选择器到少量变量，select必须返回唯一同源公开链接或已确认的公开模板。不可注入账号、Cookie、令牌、签名、脚本、非GET请求、任意端点。")
+        appendLine("4.6 结构化分页：ruleSearchPaging、ruleChapterPaging、ruleContentPaging、ruleFindPaging/对应栏目系列，值为JSON对象（可直接写对象，或作为JSON字符串）。页码示例 {mode:page,parameter:page,currentRule:$.pageInfo.page,totalRule:$.pageInfo.totalPages}（实际为严格JSON字符串）；游标示例 {mode:cursor,parameter:cursor,nextRule:$.nextCursor,hasMoreRule:$.hasMore}。仅在真实同源HTTPS初始URL及明确响应字段基础上替换已声明参数；与NextUrl互斥。")
+        appendLine("分页：ruleSearchNextUrl、ruleFindNextUrl / ruleRecommendNextUrl 等显式公开同源下一页链接；ruleImageResolve 适用于中间公开页面后提取图片地址。仅提供已验证的真实链接和结构。通用动态网页渲染 dom 仍不支持。仅对已核实的同源无参数 HTTPS 普通章节、全部图片字面量由精确可识别的 createElement('img')、固定 src 等属性及 appendChild 语句生成且无外部、样式、事件、表单及权限依赖，才可声明 rulePageRender=literalDom；不执行脚本，不组合中间画页或后续画页请求，输出必须覆盖全部生成图且顺序一致。")
         appendLine("使用实际已确认的 CSS、XPath 或 JSONPath，搜索变量 {{key}}、{{page}}；不得猜测接口、嵌入脚本或执行任意代码，不得绕过登录、付费或访问限制。")
         append("仅提供公开结构示例，不要附带账户、Cookie、令牌、签名、作品内容。用 bookSourceComment 说明是否需要登录、授权或付费、哪些能力已验证、哪些未验证；无法确认的字段请单列说明，不要宣称验证成功。")
     }

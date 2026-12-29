@@ -92,6 +92,16 @@ class ReaderProfileTest {
         assertFalse(readerStatusUsesDarkIcons(0f))
         assertFalse(readerStatusUsesDarkIcons(Float.NaN))
     }
+    @Test fun quickPanelsAreMutuallyExclusiveAndLayoutIdentityDoesNotOwnChrome(){
+        val closed=ReaderQuickPanel.None
+        val screen=closed.toggled(ReaderQuickPanel.Screen)
+        assertEquals(ReaderQuickPanel.Screen,screen)
+        val picture=screen.toggled(ReaderQuickPanel.Picture)
+        assertEquals(ReaderQuickPanel.Picture,picture)
+        assertEquals(closed,picture.toggled(ReaderQuickPanel.Picture))
+        assertEquals(closed,picture.toggled(ReaderQuickPanel.None))
+        assertNotEquals(ReaderLayoutIdentity(3,0,false,true),ReaderLayoutIdentity(4,0,false,true))
+    }
     @Test fun globalOptionsOverrideRemovedIndependentSettings(){
         val p=ReaderProfile(crop=false,volume=true,stayAwake=1).withGlobalReaderOptions(true,false,false)
         assertTrue(p.crop);assertFalse(p.volume);assertEquals(0,p.stayAwake)
@@ -219,6 +229,33 @@ class RollingChapterCacheTest {
             assertTrue(upcomingChapters(4,3).isEmpty())
             cache.clear()
             assertNull(cache.imageFile(path(chapters[1])))
+        } finally { root.deleteRecursively() }
+    }
+
+    @Test fun nextLeadPublishedBeforeSecondCatalogAndBothLeadsBeforeRemainder() = runBlocking {
+        val root=Files.createTempDirectory("mist-cache-lead").toFile()
+        try {
+            val events=mutableListOf<String>()
+            val first=chapters[1]
+            val second=chapters[2]
+            val cache=RollingChapterCache(root,fetchImage={p,file,_->
+                events+="image:$p"
+                file.writeBytes(ByteArray(128))
+                true
+            })
+            cache.prefetchWithLead(book,listOf(first,second),"rules",emptyList(),2,
+                allowNetwork={true},onLeadReady={c,p->
+                    assertNotNull(cache.imageFile(p))
+                    events+="lead:${c.name}"
+                }) { chapter->
+                    events+="catalog:${chapter.name}"
+                    listOf(path(chapter),path(chapter)+"-later")
+                }
+            assertEquals(listOf(
+                "catalog:${first.name}","image:${path(first)}","lead:${first.name}",
+                "catalog:${second.name}","image:${path(second)}","lead:${second.name}",
+                "image:${path(first)}-later","image:${path(second)}-later"),events)
+            assertEquals(listOf(path(first),path(first)+"-later"),cache.pages(book,first,"rules",false))
         } finally { root.deleteRecursively() }
     }
 

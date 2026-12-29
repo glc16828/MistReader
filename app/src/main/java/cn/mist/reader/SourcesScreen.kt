@@ -7,11 +7,12 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.EnterTransition
-import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
+import kotlin.math.roundToInt
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
@@ -151,6 +152,9 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
     var showSubscriptions by remember{mutableStateOf(false)}
     var showCategories by remember{mutableStateOf(false)}
     var showBatch by remember{mutableStateOf(false)}
+    var showProgress by remember{mutableStateOf(false)}
+    var manualCheckIds by remember{mutableStateOf<Set<String>?>(null)}
+    var manualFollowup by remember{mutableStateOf(false)}
     var showAi by remember{mutableStateOf(false)}
     var groupAction by remember{mutableStateOf<String?>(null)}
     var seenCompletion by remember{mutableIntStateOf(l.sourceTestCompletion)}
@@ -166,25 +170,27 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
     val confirmedFailures=remember(health,allIds,l.failedSourceIds){
         l.failedSourceIds.intersect(allIds).filter{health[it]?.tone==SourceHealthTone.Red}.toSet()
     }
-    LaunchedEffect(l.sourceTestCompletion) {
-        if(l.sourceTestCompletion!=seenCompletion){
-            seenCompletion=l.sourceTestCompletion
-            swipeId=null
-            if(confirmedFailures.isNotEmpty()){
-                filter="";groupFilter=null;statusFilter=SourceHealthTone.Red
-                selecting=true;selection=confirmedFailures;detailId=null
-            }else {selection=emptySet();selecting=false}
-        }
-    }
     LaunchedEffect(visibleIds){
         selection=sourceVisibleSelection(selection,visibleIds)
         if(swipeId?.let{it !in visibleIds}==true)swipeId=null
     }
-    val mutableSources=!l.importing&&l.ready&&!l.sourcesSaving&&!l.testingSources
+    val mutableSources=!l.importing&&l.ready&&!l.sourcesSaving
     val detail=providers.firstOrNull{it.id==detailId}
     val editing=providers.firstOrNull{it.id==editingId}
     val anyModal=detail!=null||editing!=null||deleteConfirm!=null||showImport||showSubscriptions||
-        showCategories||showBatch||showAi||groupAction!=null||l.previewImportReport!=null
+        showCategories||showBatch||showProgress||manualCheckIds!=null||showAi||groupAction!=null||l.previewImportReport!=null
+    LaunchedEffect(l.sourceTestCompletion) {
+        if(l.sourceTestCompletion!=seenCompletion) {
+            seenCompletion=l.sourceTestCompletion
+            // Only the visible screen which initiated an explicit manual check
+            // may prepare red selection. Never interrupt new work or navigate.
+            if(manualFollowup&&l.screen==Screen.Sources&&!anyModal&&!selecting&&confirmedFailures.isNotEmpty()){
+                filter="";groupFilter=null;statusFilter=SourceHealthTone.Red
+                selecting=true;selection=confirmedFailures;swipeId=null
+            }
+            manualFollowup=false
+        }
+    }
     val updateDock=rememberUpdatedState(onSelectionModeChanged)
     SideEffect{updateDock.value(selecting||anyModal)}
     DisposableEffect(Unit){onDispose{updateDock.value(false)}}
@@ -196,15 +202,14 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
     fun toggle(id:String){
         if(id !in visibleIds)return
         if(l.touch)haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-        selecting=true;swipeId=null
+        manualFollowup=false;selecting=true;swipeId=null
         selection=if(id in selected)selected-id else selected+id
     }
-    fun move(ids:Set<String>,top:Boolean){if(mutableSources&&ids.isNotEmpty())l.persistSources(sourceMove(providers,ids,top))}
-    fun detect(items:List<Provider>,word:String=""){
-        if(items.isNotEmpty()&&!l.testingSources&&l.ready)l.testSources(items,word)
-    }
+    fun move(ids:Set<String>,top:Boolean){if(mutableSources&&ids.isNotEmpty())l.persistSources(sourceBulkPosition(providers,ids,top))}
+    fun requestValidation(ids:Set<String>){if(ids.isNotEmpty()&&l.ready)manualCheckIds=ids}
+
     fun chooseCategory(tone:SourceHealthTone?,group:String?){
-        selection=emptySet();selecting=false;statusFilter=tone;groupFilter=group;swipeId=null;showCategories=false
+        manualFollowup=false;selection=emptySet();selecting=false;statusFilter=tone;groupFilter=group;swipeId=null;showCategories=false
     }
     val pick=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){uri->
         uri?.let{l.prepareSourceImport(it)}
@@ -229,35 +234,37 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
         Row(Modifier.fillMaxWidth().padding(start=16.dp,end=10.dp,top=8.dp,bottom=6.dp),
             verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(3.dp)){
             Column(Modifier.weight(1f)){
-                Text(if(selecting)"已选 ${selected.size} 个图源" else "图源",
+                Text(if(selecting)"已选 ${selected.size}/${visibleIds.size}" else "图源",
                     fontSize=if(selecting)19.sp else 26.sp,fontWeight=FontWeight.Bold,maxLines=1,overflow=TextOverflow.Ellipsis)
                 if(!selecting)Text(groupFilter?:statusFilter?.let(::toneTitle)?: "全部",color=mute,fontSize=12.sp,maxLines=1)
             }
             if(selecting){
                 Tool(Icons.Rounded.Close,"退出选择"){clearSelection()}
             }else{
-                TextButton(onClick={feedback();swipeId=null;showCategories=true},contentPadding=PaddingValues(horizontal=5.dp)){
+                TextButton(onClick={feedback();manualFollowup=false;swipeId=null;showCategories=true},contentPadding=PaddingValues(horizontal=5.dp)){
                     Icon(Icons.Rounded.FilterList,null,modifier=Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp));Text("分类",fontSize=13.sp)
                 }
                 Tool(Icons.Rounded.Search,if(searchExpanded)"收起搜索" else "搜索图源"){
-                    swipeId=null;searchExpanded=!searchExpanded
+                    manualFollowup=false;swipeId=null;searchExpanded=!searchExpanded
                     if(!searchExpanded)filter=""
                 }
-                Tool(Icons.Rounded.Add,"导入图源"){swipeId=null;showImport=true}
+                Tool(Icons.Rounded.Add,"导入图源"){manualFollowup=false;swipeId=null;showImport=true}
             }
         }
-        if(searchExpanded&&!selecting)SourceSearchField(filter,Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=5.dp),autofocus=true){filter=it}
+        if(searchExpanded&&!selecting)SourceSearchField(filter,Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=5.dp),autofocus=true){manualFollowup=false;filter=it}
         if(l.importing||l.sourcesSaving||l.testingSources){
             Column(Modifier.fillMaxWidth().padding(horizontal=17.dp,vertical=3.dp)){
                 if(l.testingSources){
                     LinearProgressIndicator(progress={(l.sourceTestDone.toFloat()/l.sourceTestTotal.coerceAtLeast(1)).coerceIn(0f,1f)},
                         modifier=Modifier.fillMaxWidth().height(2.dp))
                     Row(Modifier.heightIn(min=30.dp),verticalAlignment=Alignment.CenterVertically){
-                        Text("校验 ${l.sourceTestDone} / ${l.sourceTestTotal}",color=mute,fontSize=12.sp,modifier=Modifier.weight(1f))
-                        TextButton(onClick=l::cancelSourceTests,contentPadding=PaddingValues(horizontal=6.dp)){Text("停止",fontSize=12.sp)}
+                        Text("正在后台校验 ${l.sourceTestDone}/${l.sourceTestTotal}",color=mute,fontSize=12.sp,
+                            modifier=Modifier.weight(1f).clickable{feedback();showProgress=true})
+                        TextButton(onClick={feedback();l.cancelSourceTests()},contentPadding=PaddingValues(horizontal=6.dp)){Text("停止",fontSize=12.sp)}
                     }
-                } else {
+                }
+                if(l.importing||l.sourcesSaving) {
                     LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
                     Row(Modifier.heightIn(min=30.dp),verticalAlignment=Alignment.CenterVertically){
                         Text(if(l.importing)l.sourceImportPhase.ifBlank{"正在处理…"} else "正在保存…",color=mute,fontSize=12.sp,modifier=Modifier.weight(1f))
@@ -287,7 +294,7 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
             }
         } else{
             val listState=rememberLazyListState()
-            LaunchedEffect(listState.isScrollInProgress){if(listState.isScrollInProgress)swipeId=null}
+            LaunchedEffect(listState.isScrollInProgress){if(listState.isScrollInProgress){swipeId=null;manualFollowup=false}}
             LazyColumn(Modifier.weight(1f).fillMaxWidth(),state=listState,
                 contentPadding=PaddingValues(start=15.dp,end=15.dp,top=3.dp,bottom=if(selecting)5.dp else 108.dp),
                 verticalArrangement=Arrangement.spacedBy(5.dp)){
@@ -296,16 +303,17 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
                         onTap={when{
                             selecting->toggle(p.id)
                             swipeId!=null->swipeId=null
-                            else->{feedback();detailId=p.id;detailRules=false}
+                            else->{feedback();manualFollowup=false;detailId=p.id;detailRules=false}
                         }},
                         onLongPress={toggle(p.id)},
                         swipeOpen=swipeId==p.id,
                         onSwipe={open->if(!selecting){feedback();swipeId=if(open)p.id else null}},
                         canManage=mutableSources,
-                        atTop=providers.firstOrNull()?.id==p.id,
+                        pinned=sourceIsPinned(p),
+                        onBeginSwipe={manualFollowup=false;if(swipeId!=p.id)swipeId=null},
                         onEdit={swipeId=null;editingId=p.id},
                         onEnabled={swipeId=null;l.setSourceEnabled(setOf(p.id),!p.active)},
-                        onMove={swipeId=null;move(setOf(p.id),providers.firstOrNull()?.id!=p.id)},
+                        onMove={swipeId=null;if(mutableSources)l.persistSources(sourceSetPinned(providers,setOf(p.id),!sourceIsPinned(p)))},
                         onDelete={swipeId=null;deleteConfirm=setOf(p.id)})
                 }
             }
@@ -314,22 +322,22 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
             Glass(Modifier.fillMaxWidth().padding(horizontal=14.dp,vertical=7.dp),radius=22.dp,lifted=true){
                 Row(Modifier.fillMaxWidth().padding(horizontal=4.dp,vertical=4.dp),horizontalArrangement=Arrangement.spacedBy(0.dp),verticalAlignment=Alignment.CenterVertically){
                     val allSelected=visibleIds.isNotEmpty()&&selected.size==visibleIds.size
-                    SourceAction(if(allSelected)Icons.Rounded.CheckBox else Icons.Rounded.CheckBoxOutlineBlank,
-                        (if(allSelected)"取消全选" else "全选")+"（${selected.size}/${visibleIds.size}）",Modifier.weight(1.35f),
+                    SourceAction(if(allSelected)Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                        if(allSelected)"取消全选" else "全选",Modifier.weight(1f),
                         enabled=visibleIds.isNotEmpty()){selection=sourceSelectAll(selected,visibleIds)}
-                    SourceAction(Icons.Rounded.SwapHoriz,"反选",Modifier.weight(.85f),enabled=visibleIds.isNotEmpty()){
+                    SourceAction(Icons.Rounded.RadioButtonUnchecked,"反选",Modifier.weight(1f),enabled=visibleIds.isNotEmpty(),invertIcon=true){
                         selection=sourceInvertSelection(selected,visibleIds)
                     }
-                    SourceAction(Icons.Rounded.DeleteOutline,"删除",Modifier.weight(.85f),enabled=mutableSources&&selected.isNotEmpty(),
+                    SourceAction(Icons.Rounded.DeleteOutline,"删除",Modifier.weight(1f),enabled=mutableSources&&selected.isNotEmpty(),
                         tint=MaterialTheme.colorScheme.error){deleteConfirm=selected}
-                    SourceAction(Icons.Rounded.MoreHoriz,"更多",Modifier.weight(.85f),enabled=selected.isNotEmpty()){showBatch=true}
+                    SourceAction(Icons.Rounded.MoreHoriz,"更多",Modifier.weight(1f),enabled=selected.isNotEmpty()){showBatch=true}
                 }
             }
         }
     }
 
     if(showImport)Panel("导入图源",{showImport=false}){
-        Text("支持雾漫原生 JSON。确认保存后默认启用，不自动校验。",color=mute,fontSize=12.sp,modifier=Modifier.padding(bottom=7.dp))
+        Text("支持雾漫原生 JSON。保存后默认启用。"+if(l.smartSourceValidation)"新增图源会自动后台校验。" else "智能校验已关闭，可手动校验。",color=mute,fontSize=12.sp,modifier=Modifier.padding(bottom=7.dp))
         Field(l.sourceText,"粘贴图源链接"){l.sourceText=it}
         Row(Modifier.fillMaxWidth().padding(top=6.dp),horizontalArrangement=Arrangement.spacedBy(8.dp)){
             Button(onClick={showImport=false;l.prepareSourceImport()},modifier=Modifier.weight(1f),
@@ -342,9 +350,9 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
     }
     if(showAi)NativeSourceAiPanel(l){showAi=false}
     if(showSubscriptions)Panel("图源订阅",{showSubscriptions=false}){
-        Column(Modifier.verticalScroll(rememberScrollState())){SourceSubscriptionManagement(l)}
+        SourceSubscriptionManagement(l)
     }
-    if(showCategories)Panel("分类",{showCategories=false}){
+    if(showCategories)Panel("分类",{showCategories=false},scrollBody=false){
         LazyColumn(Modifier.fillMaxWidth().heightIn(max=500.dp),verticalArrangement=Arrangement.spacedBy(3.dp)){
             item(key="all"){CategoryMenuRow("全部",allIds.size,statusFilter==null&&groupFilter==null){chooseCategory(null,null)}}
             items(listOf(SourceHealthTone.Green,SourceHealthTone.Yellow,SourceHealthTone.Red,SourceHealthTone.Gray),key={it.name}){tone->
@@ -362,9 +370,9 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
         }
     }
     if(showBatch)Panel("所选图源 · ${selected.size}",{showBatch=false}){
-        Column(Modifier.heightIn(max=520.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(3.dp)){
-            ListMenuRow("校验所选",enabled=!l.testingSources&&l.ready&&selected.isNotEmpty()){
-                showBatch=false;detect(providers.filter{it.id in selected})
+        Column(verticalArrangement=Arrangement.spacedBy(3.dp)){
+            ListMenuRow("校验所选",enabled=l.ready&&selected.isNotEmpty()){
+                showBatch=false;requestValidation(selected)
             }
             ListMenuRow("启用所选",enabled=mutableSources&&providers.any{it.id in selected&&it.id in compatibleIds&&!it.active}){
                 showBatch=false;l.setSourceEnabled(selected,true)
@@ -390,6 +398,36 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
             }
         }
     }
+    manualCheckIds?.let{ids->
+        var keyword by remember(ids){mutableStateOf("")}
+        val items=providers.filter{it.id in ids}
+        // Avoid stacking dialogs over the source details sheet.
+        Panel("校验 ${items.size} 个图源",{manualCheckIds=null},footer={
+            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                OutlinedButton(onClick={manualCheckIds=null},modifier=Modifier.weight(1f)){Text("取消")}
+                Button(onClick={
+                    if(l.testSources(items,keyword)){
+                        manualFollowup=true;clearSelection();detailId=null
+                    }
+                    manualCheckIds=null
+                },modifier=Modifier.weight(1f),enabled=items.isNotEmpty()&&l.ready){Text("开始校验")}
+            }
+        }){
+            Text("可输入漫画名针对性复查，留空使用智能校验。后台校验期间可以继续浏览和阅读。",color=mute,fontSize=12.sp)
+            Field(keyword,"漫画名称（选填）"){keyword=it.take(100)}
+        }
+    }
+    if(showProgress)Panel("后台校验",{showProgress=false},footer={
+        if(l.testingSources)OutlinedButton(onClick={feedback();l.cancelSourceTests();showProgress=false},
+            modifier=Modifier.fillMaxWidth()){Text("停止校验")}
+        else Button(onClick={showProgress=false},modifier=Modifier.fillMaxWidth()){Text("完成")}
+    }){
+        Text("${if(l.testingSources)"正在校验" else "最近校验"} ${l.sourceTestDone}/${l.sourceTestTotal}",
+            fontWeight=FontWeight.Medium,fontSize=15.sp)
+        LinearProgressIndicator(progress={(l.sourceTestDone.toFloat()/l.sourceTestTotal.coerceAtLeast(1)).coerceIn(0f,1f)},
+            modifier=Modifier.fillMaxWidth().padding(vertical=8.dp))
+        Text("关闭面板或切换页面不会中断校验，完成后会保存检测结果。",color=mute,fontSize=12.sp)
+    }
     groupAction?.let{action->
         val members=providers.filter{it.id in selected}
         GroupSourcePanel(action=="add",if(action=="add")groups else sourceGroupNames(members),{groupAction=null}){group->
@@ -405,20 +443,26 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
     }}
     deleteConfirm?.let{ids->
         val removing=ids.intersect(allIds)
-        Panel("删除 ${removing.size} 个图源？",{deleteConfirm=null}){
-            Text("仅移除图源规则，已缓存或下载的章节及阅读记录将保留。",color=mute,fontSize=13.sp)
-            Row(Modifier.fillMaxWidth().padding(top=8.dp),horizontalArrangement=Arrangement.spacedBy(8.dp)){
+        Panel("删除 ${removing.size} 个图源？",{deleteConfirm=null},footer={
+            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
                 OutlinedButton(onClick={deleteConfirm=null},modifier=Modifier.weight(1f)){Text("取消")}
                 Button(onClick={
-                    l.deleteSources(removing);selection=selection-removing;deleteConfirm=null;detailId=null
+                    l.deleteSources(removing);deleteConfirm=null;detailId=null;filter="";searchExpanded=false
+                    manualFollowup=false;chooseCategory(null,null)
                 },modifier=Modifier.weight(1f),enabled=removing.isNotEmpty()&&mutableSources,
                     colors=ButtonDefaults.buttonColors(containerColor=MaterialTheme.colorScheme.error)){Text("确认删除")}
             }
+        }){
+            Text("仅移除图源规则，已缓存或下载的章节及阅读记录将保留。",color=mute,fontSize=13.sp)
         }
     }
     l.previewImportReport?.takeUnless{l.importing||l.sourcesSaving}?.let{report->
-        Panel("导入预览",l::cancelSourceImport){
-            Column(Modifier.heightIn(max=400.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(6.dp)){
+        Panel("导入预览",l::cancelSourceImport,footer={
+            Button(onClick=l::confirmSourceImport,enabled=l.previewSources.isNotEmpty()&&!l.importing&&!l.sourcesSaving,
+                modifier=Modifier.fillMaxWidth()){Text("保存")}
+            Link("取消"){l.cancelSourceImport()}
+        }){
+            Column(verticalArrangement=Arrangement.spacedBy(6.dp)){
                 Hint("读取 ${report.total} 条 · 可导入 ${report.accepted.size} 条 · 不支持 ${report.rejected.size} 条")
                 Text("可保存 ${report.accepted.size} 项 · 重复 ${report.duplicateCount} 项",fontSize=13.sp)
                 if(report.rejected.isNotEmpty()){
@@ -439,15 +483,12 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
                     }
                     ListMenuRow("使用 AI 制源"){l.cancelSourceImport();showAi=true}
                 }
-                Text("兼容性判断只检查格式。保存后可自行校验。",color=mute,fontSize=12.sp)
+                Text("兼容性判断只检查格式。"+if(l.smartSourceValidation)"保存后自动后台校验新增图源。" else "保存后可自行校验。",color=mute,fontSize=12.sp)
             }
-            Button(onClick=l::confirmSourceImport,enabled=l.previewSources.isNotEmpty()&&!l.importing&&!l.sourcesSaving,
-                modifier=Modifier.fillMaxWidth().padding(top=8.dp)){Text("保存")}
-            Link("取消"){l.cancelSourceImport()}
         }
     }
-    detail?.let{p->
-        if(detailRules)SourceDetail(l,p,{detailRules=false},onTest={detect(listOf(p))},onDelete={detailId=null;deleteConfirm=setOf(p.id)})
+    detail?.takeIf{manualCheckIds==null}?.let{p->
+        if(detailRules)SourceDetail(l,p,{detailRules=false},onTest={requestValidation(setOf(p.id))},onDelete={detailId=null;deleteConfirm=setOf(p.id)})
         else SourceBrowse(l,p,{detailId=null},{detailRules=true},{detailId=null;l.open(it)})
     }
 }
@@ -468,7 +509,7 @@ private fun CategoryMenuRow(label:String,count:Int,checked:Boolean,onClick:()->U
 @Composable
 private fun GroupSourcePanel(add:Boolean,groups:List<String>,close:()->Unit,submit:(String?)->Unit){
     var draft by rememberSaveable{mutableStateOf("")}
-    Panel(if(add)"加入分组" else "移除分组",close){
+    Panel(if(add)"加入分组" else "移除分组",close,scrollBody=false){
         LazyColumn(Modifier.fillMaxWidth().heightIn(max=490.dp),verticalArrangement=Arrangement.spacedBy(4.dp)){
             items(groups,key={"group:$it"}){group->ListMenuRow(group){submit(group)}}
             if(add){item(key="new-group"){
@@ -485,15 +526,16 @@ private fun SourcePresentationPanel(p:Provider,close:()->Unit,enabled:Boolean,sa
     var name by rememberSaveable(p.id){mutableStateOf(sourceDisplayName(p))}
     var groups by rememberSaveable(p.id){mutableStateOf(sourceGroups(p).joinToString("，"))}
     var remark by rememberSaveable(p.id){mutableStateOf(sourceDisplayRemark(p))}
-    Panel("编辑图源",close){
-        Column(Modifier.heightIn(max=420.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(7.dp)){
+    Panel("编辑图源",close,footer={
+        Button(onClick={save(name,groups.split('，',',').map(String::trim).filter(String::isNotEmpty),remark)},
+            enabled=enabled&&name.isNotBlank(),modifier=Modifier.fillMaxWidth()){Text("保存")}
+    }){
+        Column(verticalArrangement=Arrangement.spacedBy(7.dp)){
             Field(name,"显示名称"){name=it.take(100)}
             Field(groups,"分组（多个用逗号隔开）"){groups=it.take(1600)}
             OutlinedTextField(remark,{remark=it.take(1000)},modifier=Modifier.fillMaxWidth(),label={Text("备注")},minLines=2,maxLines=5,shape=rounded)
             Text("仅修改显示信息，不改变站点和原始解析规则。",fontSize=12.sp,color=mute)
         }
-        Button(onClick={save(name,groups.split('，',',').map(String::trim).filter(String::isNotEmpty),remark)},
-            enabled=enabled&&name.isNotBlank(),modifier=Modifier.fillMaxWidth().padding(top=6.dp)){Text("保存")}
     }
 }
 
@@ -512,7 +554,9 @@ private fun SourceRecordsBody(l:Library,close:()->Unit){
     val exportAudit=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")){uri->
         uri?.let{l.exportSourceAudit(it)}
     }
-    Panel("图源与诊断",close){
+    Panel("图源与诊断",close,scrollBody=false,footer={
+        TextButton(onClick={exportAudit.launch("雾漫画源诊断.json")},modifier=Modifier.fillMaxWidth()){Text("导出诊断报告")}
+    }){
         Column(Modifier.heightIn(max=560.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
             Filters(listOf("导入记录","校验记录"),recordTab){recordTab=it}
             LazyColumn(Modifier.fillMaxWidth().weight(1f,fill=false),verticalArrangement=Arrangement.spacedBy(6.dp)){
@@ -561,7 +605,6 @@ private fun SourceRecordsBody(l:Library,close:()->Unit){
                     }
                 }
             }
-            TextButton(onClick={exportAudit.launch("雾漫画源诊断.json")},modifier=Modifier.fillMaxWidth()){Text("导出诊断报告")}
         }
     }
 }
@@ -581,21 +624,22 @@ private fun NativeSourceAiPanel(l:Library,close:()->Unit){
     // Do not put a potentially large pasted rule in the saved-instance-state Bundle.
     var originalRules by remember{mutableStateOf("")}
     val ctx=LocalContext.current
-    Panel("AI 制源",close){
-        Column(Modifier.heightIn(max=500.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(7.dp)){
-            Text("填写有权访问和制作图源的网站，或粘贴不含账号、凭据的原规则。只生成本地提示词，由你自行复制给 AI；不自动联网。生成的原生 JSON 需重新导入校验。",color=mute,fontSize=12.sp)
-            Field(site,"网站地址（选填）"){site=it.take(500)}
-            Field(description,"补充说明（选填）"){description=it.take(500)}
-            OutlinedTextField(originalRules,{originalRules=it.take(65536)},modifier=Modifier.fillMaxWidth(),
-                label={Text("原图源规则（选填）")},minLines=3,maxLines=6,shape=rounded)
-        }
+    Panel("AI 制源",close,footer={
         Button(onClick={
             runCatching{
                 val prompt=nativeSourceAiPrompt(site.trim(),description,originalRules)
                 val clipboard=ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
                 clipboard.setPrimaryClip(android.content.ClipData.newPlainText("雾漫原生制源提示词",prompt))
             }.onSuccess{l.notify("制源提示词已复制")}.onFailure{l.notify("请检查网站地址与规则，移除账号、凭据等敏感字段后再试")}
-        },enabled=site.isNotBlank()||originalRules.isNotBlank(),modifier=Modifier.fillMaxWidth().padding(top=8.dp)){Text("复制 AI 制源提示词")}
+        },enabled=site.isNotBlank()||originalRules.isNotBlank(),modifier=Modifier.fillMaxWidth()){Text("复制 AI 制源提示词")}
+    }){
+        Column(verticalArrangement=Arrangement.spacedBy(7.dp)){
+            Text("填写有权访问和制作图源的网站，或粘贴不含账号、凭据的原规则。只生成本地提示词，由你自行复制给 AI；不自动联网。生成的原生 JSON 需重新导入校验。",color=mute,fontSize=12.sp)
+            Field(site,"网站地址（选填）"){site=it.take(500)}
+            Field(description,"补充说明（选填）"){description=it.take(500)}
+            OutlinedTextField(originalRules,{originalRules=it.take(65536)},modifier=Modifier.fillMaxWidth(),
+                label={Text("原图源规则（选填）")},minLines=3,maxLines=6,shape=rounded)
+        }
     }
 }
 
@@ -675,12 +719,17 @@ private fun HealthAuditDetails(health:SourceHealth){
 
 @Composable
 private fun SourceAction(icon:androidx.compose.ui.graphics.vector.ImageVector,label:String,modifier:Modifier,
-                         enabled:Boolean=true,tint:Color=LocalContentColor.current,action:()->Unit){
+                         enabled:Boolean=true,tint:Color=LocalContentColor.current,invertIcon:Boolean=false,action:()->Unit){
     val feedback=sourceHaptic()
+    val ink=if(enabled)tint else mute.copy(.6f)
     Column(modifier.clip(RoundedCornerShape(14.dp)).clickable(enabled=enabled,role=Role.Button,onClick={feedback();action()})
         .padding(vertical=9.dp),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(3.dp)){
-        Icon(icon,null,tint=if(enabled)tint else mute.copy(.6f),modifier=Modifier.size(21.dp))
-        Text(label,fontSize=if(label.length>12)10.sp else 11.sp,maxLines=1,overflow=TextOverflow.Ellipsis,color=if(enabled)tint else mute.copy(.6f))
+        if(invertIcon)Row(Modifier.height(21.dp),verticalAlignment=Alignment.CenterVertically,
+            horizontalArrangement=Arrangement.spacedBy(2.dp)){
+            Icon(Icons.Rounded.RadioButtonChecked,null,tint=ink,modifier=Modifier.size(13.dp))
+            Icon(Icons.Rounded.RadioButtonUnchecked,null,tint=ink,modifier=Modifier.size(13.dp))
+        }else Icon(icon,null,tint=ink,modifier=Modifier.size(21.dp))
+        Text(label,fontSize=11.sp,maxLines=1,overflow=TextOverflow.Ellipsis,color=ink)
     }
 }
 
@@ -738,33 +787,71 @@ private fun sourceStatusLabel(condition:SourceCondition,reason:String?,health:So
 private fun SourceListRow(
     p:Provider,reason:String?,health:SourceHealth?,compatible:Boolean,
     selecting:Boolean,checked:Boolean,onTap:()->Unit,onLongPress:()->Unit,interactive:Boolean=true,
-    swipeOpen:Boolean=false,onSwipe:(Boolean)->Unit={},canManage:Boolean=false,atTop:Boolean=false,
-    onEdit:()->Unit={},onEnabled:()->Unit={},onMove:()->Unit={},onDelete:()->Unit={}
+    swipeOpen:Boolean=false,onSwipe:(Boolean)->Unit={},canManage:Boolean=false,pinned:Boolean=false,
+    onBeginSwipe:()->Unit={},onEdit:()->Unit={},onEnabled:()->Unit={},onMove:()->Unit={},onDelete:()->Unit={}
 ){
     val condition=sourceCondition(reason,compatible,health)
     val color=conditionColor(condition,health)
     val shape=RoundedCornerShape(17.dp)
     val latestSwipe=rememberUpdatedState(onSwipe)
+    val latestBegin=rememberUpdatedState(onBeginSwipe)
     val reduced=ReduceMotion.current
-    val gesture=if(interactive&&!selecting)Modifier.pointerInput(p.id){
-        var distance=0f
-        detectHorizontalDragGestures(
-            onDragStart={distance=0f},
-            onHorizontalDrag={change,amount->change.consume();distance+=amount},
-            onDragEnd={if(distance>=40.dp.toPx())latestSwipe.value(true) else if(distance<=-40.dp.toPx())latestSwipe.value(false)},
-            onDragCancel={distance=0f}
-        )
-    }else Modifier
-    Column(Modifier.fillMaxWidth().then(gesture).clip(shape)
-        .background(if(checked)accent.copy(.13f)else card.copy(.72f))
-        .testTag("source-row:${p.id}")){
-        Row(Modifier.fillMaxWidth()
+    // Keep the row's height fixed; dragging slides the foreground over actions
+    // rather than expanding another row underneath. Horizontal pointer handling
+    // leaves vertical scrolling and long press independent.
+    BoxWithConstraints(Modifier.fillMaxWidth().clip(shape).background(card.copy(.78f)).testTag("source-row:${p.id}")){
+        val revealWidth=(maxWidth*.84f).coerceAtMost(264.dp)
+        val revealPx=with(LocalDensity.current){revealWidth.toPx()}
+        var dragging by remember(p.id){mutableStateOf(false)}
+        var dragOffset by remember(p.id){mutableFloatStateOf(0f)}
+        val target=if(selecting)0f else if(dragging)dragOffset else if(swipeOpen)-revealPx else 0f
+        val translated by animateFloatAsState(target,
+            if(reduced||dragging||selecting)snap() else spring(.88f,560f),label="图源左滑")
+        val latestOffset=rememberUpdatedState(translated)
+        val gesture=if(interactive&&!selecting)Modifier.pointerInput(p.id,revealPx){
+            detectHorizontalDragGestures(
+                onDragStart={
+                    dragOffset=latestOffset.value.coerceIn(-revealPx,0f)
+                    dragging=true
+                    latestBegin.value()
+                },
+                onHorizontalDrag={change,amount->
+                    change.consume()
+                    dragOffset=(dragOffset+amount).coerceIn(-revealPx,0f)
+                },
+                onDragEnd={
+                    val open=sourceSwipeShouldOpen(dragOffset,revealPx)
+                    latestSwipe.value(open)
+                    dragging=false
+                },
+                onDragCancel={dragging=false}
+            )
+        }else Modifier
+        if(!selecting&&(swipeOpen||dragging||translated<-.5f)){
+            Row(Modifier.align(Alignment.CenterEnd).width(revealWidth)
+                // During a drag the buttons should not be separate focusable
+                // accessibility targets until the reveal settles.
+                .then(if(swipeOpen)Modifier else Modifier.clearAndSetSemantics{})
+                .padding(horizontal=3.dp),verticalAlignment=Alignment.CenterVertically){
+                SourceAction(Icons.Rounded.Edit,"编辑",Modifier.weight(1f),enabled=canManage&&swipeOpen,action=onEdit)
+                SourceAction(if(p.active)Icons.Rounded.PauseCircleOutline else Icons.Rounded.CheckCircleOutline,
+                    if(p.active)"停用" else "启用",Modifier.weight(1f),enabled=canManage&&swipeOpen&&(p.active||compatible),action=onEnabled)
+                SourceAction(if(pinned)Icons.Rounded.PushPin else Icons.Rounded.VerticalAlignTop,
+                    if(pinned)"取消置顶" else "置顶",Modifier.weight(1f),enabled=canManage&&swipeOpen,action=onMove)
+                SourceAction(Icons.Rounded.DeleteOutline,"删除",Modifier.weight(1f),enabled=canManage&&swipeOpen,
+                    tint=MaterialTheme.colorScheme.error,action=onDelete)
+            }
+        }
+        Row(Modifier.fillMaxWidth().offset{IntOffset(translated.roundToInt(),0)}
+            .clip(shape)
+            .background(if(checked)accent.copy(.13f)else card)
+            .then(gesture)
             .combinedClickable(enabled=interactive,role=Role.Button,
                 onClickLabel=if(selecting)"切换选择" else "浏览图源",
                 onLongClickLabel="选择图源",onClick=onTap,onLongClick=onLongPress)
             .semantics{
                 if(selecting)selected=checked
-                stateDescription=condition.title+(if(p.active)"，已启用" else "，已停用")
+                stateDescription=condition.title+(if(p.active)"，已启用" else "，已停用")+(if(pinned)"，已置顶"else"")
             }
             .heightIn(min=62.dp).padding(horizontal=12.dp,vertical=8.dp),
             verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(9.dp)){
@@ -774,6 +861,7 @@ private fun SourceListRow(
                     maxLines=1,overflow=TextOverflow.Ellipsis)
                 Text(sourceStatusLabel(condition,reason,health),fontSize=11.sp,color=mute,maxLines=1,overflow=TextOverflow.Ellipsis)
             }
+            if(pinned)Icon(Icons.Rounded.PushPin,"已置顶",tint=mute,modifier=Modifier.size(16.dp))
             Box(Modifier.size(width=28.dp,height=24.dp),contentAlignment=Alignment.Center){
                 Box(Modifier.size(9.dp).clip(RoundedCornerShape(50)).background(color)
                     .semantics{contentDescription=condition.title})
@@ -781,23 +869,6 @@ private fun SourceListRow(
             if(!p.active)Icon(Icons.Rounded.PauseCircleOutline,"已停用",tint=mute,modifier=Modifier.size(18.dp))
             if(selecting)Icon(if(checked)Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
                 if(checked)"已选" else "未选",tint=if(checked)accent else mute,modifier=Modifier.size(22.dp))
-        }
-        AnimatedVisibility(visible=swipeOpen&&!selecting,
-            enter=if(reduced)EnterTransition.None else expandVertically(),
-            exit=if(reduced)ExitTransition.None else shrinkVertically()){
-            Column(Modifier.fillMaxWidth().padding(start=5.dp,end=5.dp,bottom=4.dp)){
-                HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant.copy(.3f))
-                Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
-                    SourceAction(Icons.Rounded.CheckCircleOutline,"选择",Modifier.weight(1f),action=onLongPress)
-                    SourceAction(Icons.Rounded.Edit,"编辑",Modifier.weight(1f),enabled=canManage,action=onEdit)
-                    SourceAction(if(p.active)Icons.Rounded.PauseCircleOutline else Icons.Rounded.CheckCircleOutline,
-                        if(p.active)"停用" else "启用",Modifier.weight(1f),enabled=canManage&&(p.active||compatible),action=onEnabled)
-                    SourceAction(if(atTop)Icons.Rounded.VerticalAlignBottom else Icons.Rounded.VerticalAlignTop,
-                        if(atTop)"置底" else "置顶",Modifier.weight(1f),enabled=canManage,action=onMove)
-                    SourceAction(Icons.Rounded.DeleteOutline,"删除",Modifier.weight(1f),enabled=canManage,
-                        tint=MaterialTheme.colorScheme.error,action=onDelete)
-                }
-            }
         }
     }
 }
@@ -883,7 +954,7 @@ private fun SourceBrowse(l:Library,p:Provider,close:()->Unit,details:()->Unit,op
                 (listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index?:-1)>=books.lastIndex-2
         }.collect{atEnd->if(atEnd&&!busy&&canMore){canMore=false;page++}}
     }
-    Panel(sourceDisplayName(p),close){
+    Panel(sourceDisplayName(p),close,scrollBody=false){
         Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
             Column(Modifier.weight(1f)){
                 Text(sourceStatusLabel(condition,l.sourceReasons[p.id],checked),color=conditionColor(condition,checked),fontSize=13.sp,fontWeight=FontWeight.Medium)
@@ -896,7 +967,7 @@ private fun SourceBrowse(l:Library,p:Provider,close:()->Unit,details:()->Unit,op
         }
         if(!p.active){
             Hint("图源已停用")
-            Button(onClick={l.setSourceEnabled(setOf(p.id),true)},enabled=canEnable&&!l.importing&&!l.sourcesSaving&&!l.testingSources,
+            Button(onClick={l.setSourceEnabled(setOf(p.id),true)},enabled=canEnable&&!l.importing&&!l.sourcesSaving,
                 modifier=Modifier.fillMaxWidth().padding(top=8.dp)){Text("启用图源")}
         }else{
             if(p.searchUsable){
@@ -912,7 +983,7 @@ private fun SourceBrowse(l:Library,p:Provider,close:()->Unit,details:()->Unit,op
                 Hint(if(p.searchUsable)"此图源没有推荐栏目，可以直接搜索" else "此图源暂不支持搜索或推荐")
             }
             if(books.isNotEmpty()||busy||error.isNotEmpty()){
-                LazyColumn(Modifier.fillMaxWidth().heightIn(max=410.dp),state=listState,
+                LazyColumn(Modifier.fillMaxWidth().weight(1f,fill=false).heightIn(max=410.dp),state=listState,
                     verticalArrangement=Arrangement.spacedBy(5.dp)){
                     items(books,key={"${it.sid}|${it.url}"}){book->
                         Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp)).clickable{open(book)}
@@ -963,14 +1034,15 @@ private fun SourceDetail(l:Library,p:Provider,close:()->Unit,onTest:()->Unit,onD
     }
     val draftProvider=p.copy(rules=p.rules+drafts)
     Panel("规则与诊断",close){
-        Column(Modifier.heightIn(max=570.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(6.dp)){
+        Column(verticalArrangement=Arrangement.spacedBy(6.dp)){
             Text(sourceDisplayName(p),fontSize=16.sp,fontWeight=FontWeight.SemiBold)
             Text(condition.title,color=conditionColor(condition,health),fontSize=14.sp,fontWeight=FontWeight.SemiBold)
             Text(p.host,color=mute,fontSize=12.sp,maxLines=2,overflow=TextOverflow.Ellipsis)
+            originalSourceGroup(p).takeIf(String::isNotBlank)?.let{Text("原始分组：$it",color=mute,fontSize=12.sp,maxLines=2,overflow=TextOverflow.Ellipsis)}
             if(condition==SourceCondition.NativePending)Text("当前原生解析器不支持此规则，不代表网站已失效。",color=mute,fontSize=12.sp)
             SourceCapabilities(p)
             if(compatible)Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
-                TextButton(onClick=onTest,enabled=!l.testingSources){Text("手动校验图源")}
+                TextButton(onClick=onTest,enabled=l.ready){Text("手动校验图源")}
                 TextButton(onClick={l.setSourceEnabled(setOf(p.id),!p.active)},enabled=!l.importing&&!l.sourcesSaving){
                     Text(if(p.active)"停用" else "启用")
                 }
@@ -1000,11 +1072,11 @@ private fun SourceDetail(l:Library,p:Provider,close:()->Unit,onTest:()->Unit,onD
                 Button(onClick={
                     if(l.providers.any{it.id!=p.id&&it.id==draftProvider.id})l.notify("已存在相同图源")
                     else{l.persistSources(l.providers.map{if(it.id==p.id)draftProvider else it});edit=false;close()}
-                },enabled=!l.importing&&!l.sourcesSaving&&!l.testingSources,modifier=Modifier.fillMaxWidth()){Text("保存规则")}
+                },enabled=!l.importing&&!l.sourcesSaving,modifier=Modifier.fillMaxWidth()){Text("保存规则")}
             }
             ListMenuRow(if(debug)"收起制源调试器" else "制源调试器"){debug=!debug}
             if(debug)SourceDebugger(draftProvider)
-            ListMenuRow("删除此图源",destructive=true,enabled=!l.importing&&!l.sourcesSaving&&!l.testingSources){onDelete()}
+            ListMenuRow("删除此图源",destructive=true,enabled=!l.importing&&!l.sourcesSaving){onDelete()}
         }
     }
 }

@@ -80,7 +80,7 @@ private val discoveryAddresses = setOf("ruleFindUrl","ruleDiscoverUrl","ruleDisc
 
 private fun flatRules(o: JsonObject): MutableMap<String,String> =
     o.entrySet().filter { it.key !in removedFlat && (it.value.isJsonPrimitive ||
-            it.key in discoveryAddresses && (it.value.isJsonArray || it.value.isJsonObject)) }
+            it.key in discoveryAddresses && (it.value.isJsonArray || it.value.isJsonObject) || isPublicFlowJsonField(it.key,it.value)) }
         .associate { it.key to (if(it.value.isJsonPrimitive)it.value.asString else it.value.toString()) }.toMutableMap()
 
 /** Don't misrepresent an unsupported expression as CSS. Keep its field identifiable,
@@ -207,7 +207,7 @@ private fun convertNativeV2(o:JsonObject):Provider {
     val rules=o.obj("rules") ?: error("雾漫原生规则必须是 JSON 对象")
     require(rules.size() in 1..256 && rules.entrySet().all{(key,value)->
         key.length in 1..100 && !key.startsWith("mistPlugin",true) &&
-            (value.isJsonPrimitive || key in discoveryAddresses && (value.isJsonArray || value.isJsonObject))
+            (value.isJsonPrimitive || key in discoveryAddresses && (value.isJsonArray || value.isJsonObject) || isPublicFlowJsonField(key,value))
     }) { "雾漫原生规则字段无效" }
     val type=rules.text("bookSourceType") ?: rules.text("sourceType")
     require(type==null || type.lowercase() in comicTypes) { "非漫画图源类型" }

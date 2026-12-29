@@ -36,6 +36,43 @@ class SourceManagement45Test {
         assertEquals(listOf("自定义","漫画"),sourceGroups(edited))
         // Regression: clearing groups is explicit and cannot resurrect authored fallback.
         assertEquals(emptyList<String>(),sourceGroups(sourceRemoveGroup(edited,null)))
-        assertEquals(listOf("原始分类","新分组"),sourceGroups(sourceAddGroup(source,"新分组")))
+        assertEquals(emptyList<String>(),sourceGroups(source))
+        assertEquals("原始分类",originalSourceGroup(source))
+        assertEquals(listOf("新分组"),sourceGroups(sourceAddGroup(source,"新分组")))
+    }
+    @Test fun actualPinsAreNotTheSameAsFirstPosition() {
+        val a=p("a");val b=p("b");val c=p("c")
+        assertFalse(sourceIsPinned(a))
+        val pinned=sourceSetPinned(listOf(a,b,c),setOf(b.id),true)
+        assertEquals(listOf(b.id,a.id,c.id),pinned.map{it.id})
+        assertTrue(sourceIsPinned(pinned.first()))
+        assertEquals(b.remoteIdentity,pinned.first().remoteIdentity)
+        assertTrue(sameEffectiveSourceRules(b.rules,pinned.first().rules))
+        val next=sourceSetPinned(pinned,setOf(c.id),true)
+        assertEquals(listOf(c.id,b.id,a.id),next.map{it.id})
+        val unpin=sourceSetPinned(next,setOf(b.id),false)
+        assertEquals(listOf(c.id,b.id,a.id),unpin.map{it.id})
+        assertFalse(sourceIsPinned(unpin[1]))
+        val bottom=sourceBulkPosition(next,setOf(c.id),false)
+        assertEquals(listOf(b.id,a.id,c.id),bottom.map{it.id})
+        assertFalse(sourceIsPinned(bottom.last()))
+    }
+
+    @Test fun importedDisplayGroupAndPinAreNotUserCreated() {
+        val original=p("原")
+        val raw=original.copy(rules=original.rules+mapOf("sourceDisplayGroup" to "其它人的组","sourceDisplayPinned" to "true"))
+        val clean=sourceForOrdinaryImport(raw)
+        assertFalse(sourceIsPinned(clean))
+        assertEquals(emptyList<String>(),sourceGroups(clean))
+        assertEquals("原始分类",originalSourceGroup(clean))
+        assertEquals(raw.remoteIdentity,clean.remoteIdentity)
+        assertSame(original,sourceForOrdinaryImport(original))
+    }
+
+    @Test fun onlyLeftwardSwipeCrossingThresholdOpens() {
+        assertFalse(sourceSwipeShouldOpen(80f,200f))
+        assertFalse(sourceSwipeShouldOpen(-20f,200f))
+        assertTrue(sourceSwipeShouldOpen(-90f,200f))
+        assertFalse(sourceSwipeShouldOpen(-100f,0f))
     }
 }

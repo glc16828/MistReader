@@ -337,7 +337,7 @@ fun Home(l: Library) {
     val rows=model.rows
     val hasContent=rows.isNotEmpty()
     var picker by rememberSaveable { mutableStateOf(false) }
-    var expanded by remember(selectedId){mutableStateOf(emptySet<String>())}
+    var expanded by rememberSaveable(selectedId){mutableStateOf(arrayListOf<String>())}
     val preview=LocalNavigationPreview.current
     val column=key(selectedId){rememberLazyListState()}
     val autoAdvance=remember(column){derivedStateOf{
@@ -373,7 +373,7 @@ fun Home(l: Library) {
         }
     }
     androidx.compose.material3.pulltorefresh.PullToRefreshBox(
-        isRefreshing=l.discoveryLoading&&hasContent&&l.discoveryLoadingSection==null,
+        isRefreshing=l.discoveryManualRefreshing&&hasContent,
         onRefresh={l.refreshDiscovery()},modifier=Modifier.fillMaxSize()){
         LazyColumn(Modifier.fillMaxSize(),state=column,contentPadding=PaddingValues(bottom=124.dp),
             verticalArrangement=Arrangement.spacedBy(16.dp)){
@@ -403,15 +403,15 @@ fun Home(l: Library) {
                             Row(inset.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
                                 Text(section.title,Modifier.weight(1f),fontWeight=FontWeight.Bold,fontSize=21.sp,
                                     maxLines=2,overflow=TextOverflow.Ellipsis)
-                                TextButton(onClick={expanded=if(open)expanded-section.id else expanded+section.id}){
+                                TextButton(onClick={expanded=ArrayList(if(open)expanded-section.id else expanded+section.id)}){
                                     Text(if(open)"收起" else "查看更多")
                                 }
                             }
                         }
                         if(open){
-                            items(row.grid,key={gridRow->"row-"+gridRow.first().key},contentType={"home-grid-row"}){gridRow->
+                            itemsIndexed(row.grid,key={index,_->"row-${section.id}-$index"},contentType={_,_->"home-grid-row"}){_,gridRow->
                                 Row(inset.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(11.dp)){
-                                    gridRow.forEach{entry->Box(Modifier.weight(1f)){HomeFeedCard(l,entry)}}
+                                    gridRow.forEach{entry->key(entry.key){Box(Modifier.weight(1f)){HomeFeedCard(l,entry)}}}
                                     repeat(3-gridRow.size){Spacer(Modifier.weight(1f))}
                                 }
                             }
@@ -419,19 +419,19 @@ fun Home(l: Library) {
                                 FeedPageIndicator(
                                     failed=section.id in l.discoveryFailedSections,
                                     loading=l.discoveryLoadingSection==section.id,
-                                    more=if(!l.discoveryLoading){ {l.loadMoreDiscovery(section.id)} }else null)
+                                    more={l.loadMoreDiscovery(section.id)})
                             }
                         }else item(key="rail-"+section.id,contentType="home-rail"){
                             HomeRail(l,section,entries,preview)
                         }
                     }
                     item(key="more-sections"){
-                        if(!l.discoveryHasMore&&!l.discoveryLoading&&l.discoveryFailedSections.isEmpty())
+                        if(!l.discoveryHasMore&&!l.discoveryLoadingMoreSections&&l.discoveryFailedSections.isEmpty())
                             Box(Modifier.fillMaxWidth().padding(vertical=12.dp),contentAlignment=Alignment.Center){Small("到底了～")}
                         else FeedPageIndicator(
                             failed=!l.discoveryHasMore&&l.discoveryFailedSections.isNotEmpty(),
-                            loading=l.discoveryLoading&&l.discoveryLoadingSection==null,
-                            more=if(l.discoveryHasMore&&!l.discoveryLoading){ {l.loadMoreDiscovery()} }else null)
+                            loading=l.discoveryLoadingMoreSections,
+                            more=if(l.discoveryHasMore){ {l.loadMoreDiscovery()} }else null)
                     }
                 }
                 l.discoveryLoading->item(key="loading"){RecommendationSkeleton()}
@@ -450,7 +450,7 @@ fun Home(l: Library) {
             }
         }
     }
-    if(picker&&!LocalNavigationPreview.current)Panel("切换推荐图源",{picker=false}){
+    if(picker&&!LocalNavigationPreview.current)Panel("切换推荐图源",{picker=false},scrollBody=false){
         if(choices.isEmpty())TileRow("管理图源","导入并启用图源",Icons.Rounded.Layers){
             picker=false;l.go(Screen.Sources)
         }
@@ -621,10 +621,17 @@ private fun HomeEntryAction(l:Library,entry:HomeFeedBook,area:String,modifier:Mo
 private fun HomeFeatureCarousel(l:Library,entries:List<HomeFeedBook>,autoAdvance:State<Boolean>){
     if(entries.isEmpty())return
     val keys=remember(entries){entries.map{it.key}}
-    // Pager state belongs to an immutable ordered set of features. A refresh,
-    // source change, or shorter list cannot leave an invalid old page index.
-    key(entries.first().book.sid,keys){
+    // Keep the visible work (not just its numeric page) across refresh, shorter
+    // lists and a return from details. Source changes get independent state.
+    key(entries.first().book.sid){
         val pager=rememberPagerState(pageCount={entries.size})
+        var anchor by rememberSaveable { mutableStateOf<String?>(null) }
+        LaunchedEffect(keys){
+            val restored=discoveryCarouselIndex(keys,anchor,pager.currentPage)
+            if(restored!=pager.currentPage)pager.scrollToPage(restored)
+            anchor=keys.getOrNull(restored)
+            snapshotFlow{pager.settledPage}.collect{index->anchor=keys.getOrNull(index)?:anchor}
+        }
         val preview=LocalNavigationPreview.current
         val canAdvance=autoAdvance.value
         LaunchedEffect(pager,l.reduce,preview,canAdvance){
@@ -723,6 +730,7 @@ fun Shelf(l: Library,onSelectionModeChanged:(Boolean)->Unit={}) {
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
     var removing by remember{mutableStateOf(false)}
     var editingCover by remember{mutableStateOf<Book?>(null)}
+    var shelfMore by remember{mutableStateOf<Book?>(null)}
     var pendingCover by remember { mutableStateOf<Book?>(null) }
     var showUpdateFailures by remember{mutableStateOf(false)}
     val pickCover=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){uri->
@@ -736,7 +744,7 @@ fun Shelf(l: Library,onSelectionModeChanged:(Boolean)->Unit={}) {
         SideEffect{onSelectionModeChanged(selecting)}
         DisposableEffect(Unit){onDispose{onSelectionModeChanged(false)}}
     }
-    BackHandler(!preview&&l.screen==Screen.Shelf&&selecting&&!removing&&editingCover==null){
+    BackHandler(!preview&&l.screen==Screen.Shelf&&selecting&&!removing&&editingCover==null&&shelfMore==null){
         selected=emptySet()
     }
     fun touchFeedback(long:Boolean=false){
@@ -793,7 +801,7 @@ fun Shelf(l: Library,onSelectionModeChanged:(Boolean)->Unit={}) {
                         .combinedClickable(interactionSource=interaction,indication=null,onLongClickLabel="选择收藏",
                             onClick={
                                 if(selecting)toggle(b)
-                                else{touchFeedback();route?.select(key,b);l.open(b,resume=l.history.any{it.book.id==b.id})}
+                                else{touchFeedback();route?.select(key,b);l.openFavorite(b)}
                             },onLongClick={toggle(b,true)}),
                         verticalArrangement=Arrangement.spacedBy(6.dp)){
                     Box(Modifier.fillMaxWidth().aspectRatio(.72f).clip(RoundedCornerShape(15.dp)).border(
@@ -840,8 +848,8 @@ fun Shelf(l: Library,onSelectionModeChanged:(Boolean)->Unit={}) {
                 ShelfAction(Icons.Rounded.Refresh,"检查更新",Modifier.weight(1f),enabled=!l.updating){
                     touchFeedback();l.updateShelf(validSelection)
                 }
-                if(validSelection.size==1)ShelfAction(Icons.Rounded.Image,"更换封面",Modifier.weight(1f)){
-                    touchFeedback();editingCover=books.firstOrNull{it.id in validSelection}
+                if(validSelection.size==1)ShelfAction(Icons.Rounded.MoreHoriz,"更多",Modifier.weight(1f)){
+                    touchFeedback();shelfMore=books.firstOrNull{it.id in validSelection}
                 }
                 ShelfAction(Icons.Rounded.DeleteOutline,"移出收藏",Modifier.weight(1f),destructive=true){
                     touchFeedback();removing=true
@@ -849,19 +857,17 @@ fun Shelf(l: Library,onSelectionModeChanged:(Boolean)->Unit={}) {
             }
         }
     }
-    if(showUpdateFailures&&!preview)Panel("更新失败",{showUpdateFailures=false}){
+    if(showUpdateFailures&&!preview)Panel("更新失败",{showUpdateFailures=false},scrollBody=false){
         LazyColumn(Modifier.heightIn(max=410.dp)){
             items(books.filter{it.id in l.shelfUpdateFailures},key={it.id}){b->
                 Column(Modifier.fillMaxWidth().padding(vertical=8.dp)){
                     Line(b.title,true);Text(l.shelfUpdateFailures[b.id].orEmpty(),color=mute,fontSize=12.sp)
                 }
             }
+            item{Hint("收藏与已有进度已保留。可在作品详情中更换图源，或下拉重新检查。")}
         }
-        Hint("收藏与已有进度已保留。可在作品详情中更换图源，或下拉重新检查。")
     }
-    if(removing&&selecting&&!preview)Panel("移出 ${validSelection.size} 部收藏？",{removing=false}){
-        Text("仅移出收藏列表，阅读历史、书签、下载章节及本地漫画都会保留。",
-            color=mute,fontSize=14.sp,lineHeight=21.sp,modifier=Modifier.padding(vertical=14.dp))
+    if(removing&&selecting&&!preview)Panel("移出 ${validSelection.size} 部收藏？",{removing=false},footer={
         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End){
             Link("取消"){removing=false}
             TextButton(onClick={
@@ -869,6 +875,15 @@ fun Shelf(l: Library,onSelectionModeChanged:(Boolean)->Unit={}) {
                 l.notify("已移出 ${validSelection.size} 部收藏")
                 removing=false;selected=emptySet()
             }){Text("确认移出",color=MaterialTheme.colorScheme.error)}
+        }
+    }){
+        Text("仅移出收藏列表，阅读历史、下载章节及本地漫画都会保留。",
+            color=mute,fontSize=14.sp,lineHeight=21.sp,modifier=Modifier.padding(vertical=14.dp))
+    }
+    shelfMore?.takeIf{!preview}?.let{b->
+        Panel("收藏操作",{shelfMore=null}){
+            TileRow("作品详情","查看简介和完整目录",Icons.Rounded.Info){shelfMore=null;selected=emptySet();l.open(b)}
+            TileRow("更换封面","选择喜欢的封面图片",Icons.Rounded.Image){shelfMore=null;editingCover=b}
         }
     }
     editingCover?.takeIf{!preview}?.let{b->
@@ -989,9 +1004,9 @@ fun Search(l: Library) {
             }
         }
     }
-    if(group.isNotEmpty())Panel("选择漫画来源",{group=emptyList()}){
-        Hint("同名作品可能并非同一版本，请核对作者和封面。")
+    if(group.isNotEmpty())Panel("选择漫画来源",{group=emptyList()},scrollBody=false){
         LazyColumn(verticalArrangement=Arrangement.spacedBy(4.dp)){
+            item{Hint("同名作品可能并非同一版本，请核对作者和封面。")}
             items(group,key={it.sid+"|"+it.url.ifBlank{it.id}}){ book->
                 Row(Modifier.fillMaxWidth().clip(rounded).background(card).clickable{group=emptyList();l.open(book)}.padding(9.dp),
                     horizontalArrangement=Arrangement.spacedBy(10.dp),verticalAlignment=Alignment.CenterVertically){
@@ -1097,10 +1112,10 @@ fun Dialogs(l: Library) {
                     photos.launch(arrayOf("image/*"))
                 }
             }
-        "local-library" -> Panel("本地漫画",close) {
+        "local-library" -> Panel("本地漫画",close,scrollBody=false) {
             val copies=l.localCopies
-            if(copies.isEmpty())Hint("还未导入本地漫画")
-            else LazyColumn(Modifier.heightIn(max=420.dp)){
+            LazyColumn(Modifier.heightIn(max=420.dp)){
+                if(copies.isEmpty())item{Hint("还未导入本地漫画")}
                 items(copies,key={it.id}){b->
                     TileRow(b.title,
                         if(l.shelf.any{it.id==b.id}) "已收藏 · ${b.pages?.size?:0} 页" else "未收藏 · ${b.pages?.size?:0} 页",
@@ -1108,10 +1123,10 @@ fun Dialogs(l: Library) {
                         close();l.open(b)
                     }
                 }
+                item{Hint("移出收藏不删除本地副本，打开作品详情即可重新收藏或单独删除副本。")}
             }
-            Hint("移出收藏不删除本地副本，打开作品详情即可重新收藏或单独删除副本。")
         }
-        "reports" -> Panel("各图源搜索情况", close) { LazyColumn { items(l.reports) { Hint(it) } } }
+        "reports" -> Panel("各图源搜索情况", close,scrollBody=false) { LazyColumn { items(l.reports) { Hint(it) } } }
         "history",
         "clearSources",
         "clearSaved",
@@ -1171,7 +1186,9 @@ private fun LinkedFavoritePanel(l:Library,close:()->Unit){
     var matches by remember{mutableStateOf<List<Book>>(emptyList())}
     var selected by remember{mutableStateOf<Book?>(null)}
     val scope=rememberCoroutineScope()
-    Panel("链接收藏",close){
+    Panel("链接收藏",close,scrollBody=false){
+      LazyColumn {
+       item {
         OutlinedTextField(address,{address=it;matches=emptyList();selected=null;problem=""},enabled=!busy,
             label={Text("漫画作品链接")},singleLine=true,modifier=Modifier.fillMaxWidth())
         Spacer(Modifier.height(8.dp))
@@ -1192,8 +1209,8 @@ private fun LinkedFavoritePanel(l:Library,close:()->Unit){
                 finally{busy=false}
             }
         }){Text("识别作品")}
-        else {
-            LazyColumn(Modifier.heightIn(max=230.dp)){
+       }
+       if(matches.isNotEmpty()){
                 items(matches,key={it.sid+"|"+it.url}){book->
                     Row(Modifier.fillMaxWidth().clip(rounded).clickable{selected=book}.padding(8.dp),
                         verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){
@@ -1202,9 +1219,9 @@ private fun LinkedFavoritePanel(l:Library,close:()->Unit){
                         if(selected==book)Icon(Icons.Rounded.Check,"已选择",tint=accent)
                     }
                 }
-            }
-            Button(enabled=selected!=null,onClick={selected?.let{if(l.addLinkedFavorite(it))close()}}){Text("确认收藏")}
-        }
+                item{Button(enabled=selected!=null,onClick={selected?.let{if(l.addLinkedFavorite(it))close()}}){Text("确认收藏")}}
+       }
+      }
     }
 }
 

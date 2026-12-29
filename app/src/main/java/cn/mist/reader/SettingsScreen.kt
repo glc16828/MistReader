@@ -49,7 +49,7 @@ private val paletteNames=listOf("封面取色","简约黑白")
 
 @Composable
 private fun SettingsGroup(title:String?=null,content:@Composable ColumnScope.()->Unit){
-    Column(verticalArrangement=Arrangement.spacedBy(8.dp)){
+    Column(verticalArrangement=Arrangement.spacedBy(6.dp)){
         if(title!=null)Text(title,fontSize=13.sp,fontWeight=FontWeight.Medium,color=mute,
             modifier=Modifier.padding(start=12.dp,top=5.dp))
         Glass(Modifier.fillMaxWidth(),radius=24.dp,panel=true){
@@ -74,13 +74,13 @@ private fun SettingsRow(title:String,icon:ImageVector,value:String?=null,sub:Str
     enabled:Boolean=true,dropdown:Boolean=false,click:()->Unit){
     val view=LocalView.current
     val feedback=FeedbackEnabled.current
-    Row(Modifier.fillMaxWidth().heightIn(min=62.dp)
+    Row(Modifier.fillMaxWidth().heightIn(min=56.dp)
         .clip(RoundedCornerShape(14.dp)).clickable(enabled=enabled){if(feedback)view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);click()}
-        .padding(horizontal=8.dp,vertical=9.dp),
-        verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(13.dp)){
+        .padding(horizontal=8.dp,vertical=7.dp),
+        verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(11.dp)){
         SettingsIcon(icon)
         Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(2.dp)){
-            Text(title,fontSize=17.sp,fontWeight=FontWeight.Medium,
+            Text(title,fontSize=16.sp,fontWeight=FontWeight.Medium,
                 color=if(enabled)MaterialTheme.colorScheme.onSurface else mute)
             if(sub!=null)Text(sub,fontSize=12.sp,color=mute,lineHeight=16.sp)
         }
@@ -97,16 +97,16 @@ private fun SettingsToggle(title:String,icon:ImageVector,checked:Boolean,sub:Str
     val interaction=remember{MutableInteractionSource()}
     val view=LocalView.current
     val feedback=FeedbackEnabled.current
-    Row(Modifier.fillMaxWidth().heightIn(min=62.dp).clip(RoundedCornerShape(14.dp))
+    Row(Modifier.fillMaxWidth().heightIn(min=56.dp).clip(RoundedCornerShape(14.dp))
         .toggleable(checked,enabled=enabled,interactionSource=interaction,indication=null,role=Role.Switch,onValueChange={
             if(feedback&&it!=checked)view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             change(it)
         })
-        .padding(horizontal=8.dp,vertical=9.dp),verticalAlignment=Alignment.CenterVertically,
-        horizontalArrangement=Arrangement.spacedBy(13.dp)){
+        .padding(horizontal=8.dp,vertical=7.dp),verticalAlignment=Alignment.CenterVertically,
+        horizontalArrangement=Arrangement.spacedBy(11.dp)){
         SettingsIcon(icon)
         Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(2.dp)){
-            Text(title,fontSize=17.sp,fontWeight=FontWeight.Medium,color=if(enabled)MaterialTheme.colorScheme.onSurface else mute)
+            Text(title,fontSize=16.sp,fontWeight=FontWeight.Medium,color=if(enabled)MaterialTheme.colorScheme.onSurface else mute)
             if(sub!=null)Text(sub,fontSize=12.sp,color=mute,lineHeight=16.sp)
         }
         LiquidSwitch(checked,change,enabled=enabled,interactive=false,sharedInteraction=interaction)
@@ -124,14 +124,14 @@ private fun ChoiceRow(title:String,icon:ImageVector,options:List<String>,selecte
         SettingsGroup {
             options.forEachIndexed{index,label->
                 if(index>0)SettingsDivider()
-                Row(Modifier.fillMaxWidth().heightIn(min=54.dp).clip(RoundedCornerShape(14.dp)).clickable{
+                Row(Modifier.fillMaxWidth().heightIn(min=50.dp).clip(RoundedCornerShape(14.dp)).clickable{
                     open=false
                     if(feedback&&index!=selected)view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                     choose(index)
                 }.padding(horizontal=12.dp,vertical=9.dp),verticalAlignment=Alignment.CenterVertically,
                     horizontalArrangement=Arrangement.spacedBy(10.dp)){
                     optionIcons?.getOrNull(index)?.let{SettingsIcon(it)}
-                    Text(label,Modifier.weight(1f),fontSize=17.sp)
+                    Text(label,Modifier.weight(1f),fontSize=16.sp)
                     if(index==selected)Icon(Icons.Rounded.Check,"当前选择",tint=accent,modifier=Modifier.size(20.dp))
                 }
             }
@@ -139,30 +139,50 @@ private fun ChoiceRow(title:String,icon:ImageVector,options:List<String>,selecte
     }
 }
 
-/** Shared global reading preferences used by the settings page and reader sheet. */
+/** Shared global reading preferences used by the settings page and reader sheet.
+ * The single live ReaderProfile is also the quick-control state. */
 @Composable
 internal fun ReadingSettings43(l:Library) {
-    Column(verticalArrangement=Arrangement.spacedBy(16.dp)){
+    val state=readerState(l)
+    val profile=state.profile
+    Column(verticalArrangement=Arrangement.spacedBy(14.dp)){
+        SettingsGroup("阅读界面"){
+            ChoiceRow("阅读方式",Icons.Outlined.MenuBook,
+                listOf("上下滚动","左→右翻页","右→左翻页"),readerModeChoice(profile.mode)){ choice->
+                if(readerModeChoice(state.profile.mode)!=choice)
+                    changeReaderProfile(l){it.copy(mode=readerModeFromChoice(choice))}
+            }
+            SettingsDivider()
+            ChoiceRow("阅读背景",Icons.Outlined.InvertColors,
+                listOf("自动","纯黑","纯白"),when(profile.background){0->1;1->2;else->0}){
+                changeReaderProfile(l){p->p.copy(background=when(it){1->0;2->1;else->2})}
+            }
+            SettingsDivider()
+            ChoiceRow("屏幕方向",Icons.Outlined.ScreenRotation,
+                listOf("跟随系统","固定竖屏","固定横屏"),profile.orientation){
+                changeReaderProfile(l){p->p.copy(orientation=it)}
+            }
+        }
         SettingsGroup("阅读习惯"){
+            SettingsToggle("返回时提示收藏",Icons.Outlined.BookmarkAdd,l.remindFavorite,"未收藏的作品仅提醒一次",
+                change={l.changeReadingPreference("remindFavorite",it)})
+            SettingsDivider()
             SettingsToggle("自动跳转最近阅读",Icons.Outlined.PlayArrow,l.resumeOnStartup,
                 "冷启动时继续阅读；无痕模式暂停",
                 change={l.changeReadingPreference("resumeOnStartup",it)})
-            SettingsDivider()
-            SettingsToggle("返回时提示收藏",Icons.Outlined.BookmarkAdd,l.remindFavorite,"未收藏的作品仅提醒一次",
-                change={l.changeReadingPreference("remindFavorite",it)})
             SettingsDivider()
             SettingsToggle("不保存历史",Icons.Outlined.VisibilityOff,l.incognito,
                 "无痕阅读，不保存本次阅读历史及临时章节缓存",change=l::changeIncognito)
         }
         SettingsGroup("阅读显示"){
-            SettingsToggle("保持屏幕常亮",Icons.Outlined.LightMode,l.readerAlwaysOn,
-                "关闭时跟随系统休眠",change={l.changeReadingPreference("readerAlwaysOn",it)})
-            SettingsDivider()
             SettingsToggle("显示状态栏",Icons.Outlined.ViewDay,l.readerShowStatusBar,
                 change={l.changeReadingPreference("readerShowStatusBar",it)})
             SettingsDivider()
             SettingsToggle("智能去白边",Icons.Outlined.Crop,l.readerAutoCrop,
                 "自动去除纯色页边，保留漫画内容",change={l.changeReadingPreference("readerAutoCrop",it)})
+            SettingsDivider()
+            SettingsToggle("保持屏幕常亮",Icons.Outlined.LightMode,l.readerAlwaysOn,
+                "关闭时跟随系统休眠",change={l.changeReadingPreference("readerAlwaysOn",it)})
         }
         SettingsGroup("阅读辅助"){
             SettingsToggle("智能换源",Icons.Outlined.SwapHoriz,l.readerSmartSwitch,
@@ -172,13 +192,17 @@ internal fun ReadingSettings43(l:Library) {
             SettingsToggle("音量键翻页",Icons.Outlined.VolumeUp,l.readerVolumePaging,
                 change={l.changeReadingPreference("readerVolumePaging",it)})
         }
+        if(l.screen!=Screen.Reader)SettingsGroup("图源"){
+            SettingsToggle("智能校验",Icons.Outlined.FactCheck,l.smartSourceValidation,
+                "导入新增图源后自动后台校验",change=l::setSmartSourceValidation)
+        }
     }
 }
 
 @Composable
 private fun AppearanceSettings(l:Library) {
     val look=l.host.appearance
-    Column(verticalArrangement=Arrangement.spacedBy(16.dp)){
+    Column(verticalArrangement=Arrangement.spacedBy(14.dp)){
         SettingsGroup("主题"){
             val selected=when(look.theme){1->0;2->2;else->if(l.dark)2 else 1}
             ChoiceRow("主题模式",Icons.Outlined.DarkMode,listOf("跟随系统","浅色","深色"),selected,
@@ -193,13 +217,13 @@ private fun AppearanceSettings(l:Library) {
                 optionIcons=listOf(Icons.Outlined.Palette,Icons.Outlined.InvertColors)){look.selectPalette(paletteIds[it])}
         }
         SettingsGroup("界面"){
-            SettingsToggle("合并导航栏",Icons.Outlined.Search,look.mergedSearch,"将搜索并入底部导航",change=look::selectMergedSearch)
-            SettingsDivider()
-            SettingsToggle("固定导航栏",Icons.Outlined.ViewDay,!look.compactDock,"关闭后随滑动收起"){look.selectCompact(!it)}
-            SettingsDivider()
             SettingsToggle("触感反馈",Icons.Outlined.Vibration,l.touch,change=l::changeInterfaceHaptics)
             SettingsDivider()
             SettingsToggle("玻璃效果",Icons.Outlined.BlurOn,look.quality!=2){look.selectQuality(if(it)0 else 2);l.lens=it;l.toggle("lens",it)}
+            SettingsDivider()
+            SettingsToggle("合并导航栏",Icons.Outlined.Search,look.mergedSearch,"将搜索并入底部导航",change=look::selectMergedSearch)
+            SettingsDivider()
+            SettingsToggle("固定导航栏",Icons.Outlined.ViewDay,!look.compactDock,"关闭后随滑动收起"){look.selectCompact(!it)}
             SettingsDivider()
             SettingsToggle("减弱动态效果",Icons.Outlined.SlowMotionVideo,l.reduceMotionPreference,"同时尊重系统无障碍设置",change=l::changeReduceMotion)
         }
@@ -350,14 +374,14 @@ fun Settings(l:Library,onSectionChange:(Boolean)->Unit={}){
             Row(inset.fillMaxWidth().padding(top=13.dp,bottom=9.dp),verticalAlignment=Alignment.CenterVertically,
                 horizontalArrangement=Arrangement.spacedBy(12.dp)){
                 Bubble(Icons.Rounded.ArrowBack,"返回设置"){section=""}
-                Text(title,Modifier.weight(1f),fontSize=30.sp,fontWeight=FontWeight.Bold,letterSpacing=(-.9).sp,
+                Text(title,Modifier.weight(1f),fontSize=28.sp,fontWeight=FontWeight.Bold,letterSpacing=(-.7).sp,
                     maxLines=1,overflow=TextOverflow.Ellipsis)
             }
         }
         val pageScroll=key(section){rememberScrollState()}
         Column(Modifier.weight(1f).verticalScroll(pageScroll).padding(horizontal=20.dp)
             .padding(bottom=if(section.isEmpty())112.dp else 28.dp),
-            verticalArrangement=Arrangement.spacedBy(16.dp)){
+            verticalArrangement=Arrangement.spacedBy(14.dp)){
             when(section){
                 ""->{
                     SettingsGroup {

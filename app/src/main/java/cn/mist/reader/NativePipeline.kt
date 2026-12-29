@@ -58,7 +58,19 @@ internal fun decodePublicJsonLiteral(input:String,mode:String,name:String=""):Js
     return boundedStrictJson(payload)
 }
 
-internal data class PipelineStage(val op:String,val config:JsonObject,val nested:NativeValueRule?=null)
+private const val PIPE_SEQUENCE_LIMIT=1000
+private val pipeInteger=Regex("[0-9]{1,9}")
+private val pipeFieldName=Regex("[A-Za-z_][A-Za-z0-9_]{0,31}")
+private val pipeMappingName=Regex("[A-Za-z_][A-Za-z0-9_]{0,63}")
+private val pipePlaceholder=Regex("\\{([A-Za-z_][A-Za-z0-9_]{0,31})(?::pad([1-8]))?\\}")
+internal sealed interface PipeField {
+    data class Select(val rule:String,val capture:com.google.re2j.Pattern?=null,val group:Int=1):PipeField
+    data class Literal(val value:String):PipeField
+    data class Variable(val name:String):PipeField
+    data class Choose(val rule:String,val match:String,val expected:String,val yes:PipeField,val no:PipeField):PipeField
+}
+internal data class PipelineStage(val op:String,val config:JsonObject,val nested:NativeValueRule?=null,
+    val fields:Map<String,PipeField> = emptyMap())
 internal data class NativePipeline(val select:String,val mode:String,val stages:List<PipelineStage>) {
     fun apply(root:Any,list:Boolean,variables:Map<String,String>,pageUrl:String):List<Any> {
         var evaluations=0
@@ -76,7 +88,38 @@ internal data class NativePipeline(val select:String,val mode:String,val stages:
         }
         fun value(node:Any,rule:String):String {
             touch()
-            return if(rule=="@self")pipeText(node).orEmpty() else Rules.value(node,rule,variables,pageUrl)
+            return when(rule) {
+                "@self" -> pipeText(node).orEmpty()
+                "@raw" -> Rules.pipelineRawText(node).orEmpty()
+                else -> Rules.value(node,rule,variables,pageUrl)
+            }
+        }
+        fun matches(actual:String,match:String,expected:String):Boolean=when(match){
+            "nonEmpty"->actual.isNotBlank()
+            "empty"->actual.isBlank()
+            "equals"->actual==expected
+            "notEquals"->actual!=expected
+            "contains"->actual.contains(expected)
+            else->false
+        }
+        fun field(node:Any,spec:PipeField):String {
+            return when(spec){
+                is PipeField.Select -> {
+                    val raw=value(node,spec.rule)
+                    if(spec.capture==null)raw else {
+                        require(raw.length<=PIPE_TEXT_LIMIT){"映射原始文本超出限制"}
+                        val matcher=spec.capture.matcher(raw)
+                        if(matcher.find())matcher.group(spec.group).orEmpty() else ""
+                    }
+                }
+                is PipeField.Literal -> {touch();spec.value}
+                is PipeField.Variable -> {touch();variables[spec.name].orEmpty()}
+                is PipeField.Choose -> field(node,if(matches(value(node,spec.rule),spec.match,spec.expected))spec.yes else spec.no)
+            }
+        }
+        fun integer(text:String,label:String):Int {
+            require(pipeInteger.matches(text)){"$label 必须是公开非负整数"}
+            return text.toInt()
         }
         // Elements are references to the already bounded document. String and JSON
         // output cannot grow unbounded during a chain of transforms.
@@ -145,24 +188,44 @@ internal data class NativePipeline(val select:String,val mode:String,val stages:
                 }
                 "object" -> mapBounded(result){node->
                     val objectNode=JsonObject()
-                    c.getAsJsonObject("fields").entrySet().forEach{(key,rule)->
-                        val field=value(node,rule.asString)
-                        require(field.length<=65536){"映射字段超出限制"}
-                        objectNode.addProperty(key,field)
+                    stage.fields.forEach{(key,rule)->
+                        val v=field(node,rule)
+                        require(v.length<=65536){"映射字段超出限制"}
+                        objectNode.addProperty(key,v)
                     }
                     listOf(objectNode)
                 }
-                "filter" -> result.filter{node->
-                    val actual=value(node,str("rule"))
-                    val expected=str("value")
-                    when(str("match")){
-                        "nonEmpty"->actual.isNotBlank()
-                        "equals"->actual==expected
-                        "notEquals"->actual!=expected
-                        "contains"->actual.contains(expected)
-                        else->false
+                // Generate only a bounded explicit count from a public data node. Each
+                // result retains the mapped scalar data; no network is performed.
+                "sequence" -> mapBounded(result){node->
+                    val source=(node as? JsonObject) ?: error("序列需要先映射公开对象")
+                    require(!source.has("index")&&source.size() in 1..12&&source.entrySet().all{it.value.isJsonPrimitive}){"序列对象字段无效"}
+                    val n=integer(value(node,str("countRule")),"序列数量")
+                    require(n<=PIPE_SEQUENCE_LIMIT){"序列数量超出限制"}
+                    val start=if(c.has("startRule"))integer(value(node,str("startRule")),"起始编号")
+                        else c.get("start")?.asInt ?: 1
+                    require(start.toLong()+n<=1_000_000_000L){"序列编号超出限制"}
+                    // No speculative range: missing or invalid count fails; zero
+                    // count produces no items. The caller supplies the visible
+                    // public indexing convention explicitly.
+                    List(n){i->
+                        touch()
+                        source.deepCopy().apply{addProperty("index",start+i)}
                     }
                 }
+                "template" -> mapBounded(result){node->
+                    val parts=stage.fields.mapValues{(_,expr)->field(node,expr)}
+                    require(parts.values.all{it.length<=4096&&!it.any(Char::isISOControl)}){"模板字段超出限制"}
+                    val output=pipePlaceholder.replace(str("pattern")){m->
+                        val raw=parts.getValue(m.groupValues[1])
+                        require(raw.isNotEmpty()){"模板字段不存在"}
+                        val width=m.groupValues[2].toIntOrNull()
+                        if(width==null)raw else integer(raw,"补零编号").toString().padStart(width,'0')
+                    }
+                    require(output.length<=65536&&safePipelineGeneratedValue(output)){"模板结果无效或含不安全地址"}
+                    listOf(output)
+                }
+                "filter" -> result.filter{node->matches(value(node,str("rule")),str("match"),str("value"))}
                 "distinct" -> {
                     val seen=HashSet<String>()
                     result.filter{node->
@@ -235,6 +298,52 @@ internal fun parseNativePipeline(raw:String):NativePipeline {
             validateSelection(it)
         }
     }
+    fun matcher(obj:JsonObject):Pair<String,String> {
+        val match=string(obj,"match")
+        require(match in setOf("nonEmpty","empty","equals","notEquals","contains")){"过滤条件无效"}
+        val expected=if(match in setOf("nonEmpty","empty")){
+            require(!obj.has("value")); ""
+        }else string(obj,"value")
+        return match to expected
+    }
+    fun field(raw:JsonElement,depth:Int=0):PipeField {
+        require(depth<=2){"映射条件层级超出限制"}
+        if(raw.isJsonPrimitive&&raw.asJsonPrimitive.isString){
+            val wrapper=JsonObject().apply{add("rule",raw)}
+            return PipeField.Select(selector(wrapper,"rule",true))
+        }
+        val obj=raw.takeIf{it.isJsonObject}?.asJsonObject ?: error("映射字段必须是选择器或声明对象")
+        return when {
+            obj.has("literal") -> {
+                require(obj.keySet()==setOf("literal"));PipeField.Literal(string(obj,"literal"))
+            }
+            obj.has("variable") -> {
+                require(obj.keySet()==setOf("variable"))
+                val name=string(obj,"variable");require(pipeFieldName.matches(name)&&!sensitivePipelineKey(name)){"变量名无效"}
+                PipeField.Variable(name)
+            }
+            obj.has("when") -> {
+                require(obj.keySet()==setOf("when","then","else"))
+                val cond=obj.get("when").takeIf{it.isJsonObject}?.asJsonObject ?: error("条件必须是对象")
+                require(cond.keySet().all{it in setOf("rule","match","value")}&&cond.has("rule")&&cond.has("match"))
+                val (match,expected)=matcher(cond)
+                PipeField.Choose(selector(cond,"rule",true),match,expected,field(obj.get("then"),depth+1),field(obj.get("else"),depth+1))
+            }
+            obj.has("capture") -> {
+                require(obj.keySet()==setOf("rule","capture","group"))
+                val compiled=safeRegex(string(obj,"capture"))
+                val g=obj.get("group")
+                require(g.isJsonPrimitive&&g.asJsonPrimitive.isNumber&&g.toString().matches(Regex("[1-8]"))&&g.asInt<=compiled.matcher("").groupCount()){"映射捕获组无效"}
+                PipeField.Select(selector(obj,"rule",true),compiled,g.asInt)
+            }
+            else -> error("未知映射声明")
+        }
+    }
+    fun fields(obj:JsonObject,max:Int):Map<String,PipeField> {
+        val values=obj.get("fields")?.takeIf{it.isJsonObject}?.asJsonObject ?: error("映射字段必须为对象")
+        require(values.size() in 1..max&&values.keySet().all{pipeMappingName.matches(it)&&!sensitivePipelineKey(it)}){"映射字段无效"}
+        return values.entrySet().associate{it.key to field(it.value)}
+    }
     val select=selector(objectNode,"select")
     val selectionMode=mode(objectNode)
     val stages=objectNode.get("steps").takeIf{it.isJsonArray}?.asJsonArray ?: error("原生 steps 必须为数组")
@@ -247,6 +356,7 @@ internal fun parseNativePipeline(raw:String):NativePipeline {
             require(c.keySet().containsAll(required)&&c.keySet().all{it=="op"||it in required||it in optional}){"原生步骤字段不完整或包含未知字段"}
         }
         var nested:NativeValueRule?=null
+        var mapping:Map<String,PipeField> = emptyMap()
         when(op) {
             "select" -> {keys(setOf("rule"),setOf("mode"));selector(c,"rule");mode(c)}
             "scriptData","base64Utf8","gzipBase64Utf8","reverse","urlEncode" -> keys()
@@ -257,19 +367,21 @@ internal fun parseNativePipeline(raw:String):NativePipeline {
                 if(kind=="json")require(!c.has("name"))
                 else require(string(c,"name").matches(Regex("[A-Za-z_$][A-Za-z0-9_$]{0,63}(?:\\.[A-Za-z_$][A-Za-z0-9_$]{0,63}){0,4}"))){"公开 JSON 名称无效"}
             }
-            "object" -> {
-                keys(setOf("fields"))
-                val fields=c.get("fields").takeIf{it.isJsonObject}?.asJsonObject ?: error("映射字段必须为对象")
-                require(fields.size() in 1..12&&fields.keySet().all{it.matches(Regex("[A-Za-z_][A-Za-z0-9_]{0,63}"))}){"映射字段无效"}
-                fields.keySet().forEach{selector(fields,it,true)}
+            "object" -> {keys(setOf("fields"));mapping=fields(c,12)}
+            "sequence" -> {
+                keys(setOf("countRule"),setOf("start","startRule"))
+                selector(c,"countRule",true)
+                require(!(c.has("start")&&c.has("startRule"))){"序列起始编号声明冲突"}
+                c.get("start")?.let{require(it.isJsonPrimitive&&it.asJsonPrimitive.isNumber&&pipeInteger.matches(it.toString()))}
+                if(c.has("startRule"))selector(c,"startRule",true)
             }
-            "filter" -> {
-                keys(setOf("rule","match"),setOf("value"))
-                selector(c,"rule",true)
-                val match=string(c,"match")
-                require(match in setOf("nonEmpty","equals","notEquals","contains")){"过滤条件无效"}
-                if(match=="nonEmpty")require(!c.has("value"))else string(c,"value")
+            "template" -> {
+                keys(setOf("pattern","fields"));mapping=fields(c,8)
+                val pattern=string(c,"pattern")
+                val placeholders=pipePlaceholder.findAll(pattern).map{it.groupValues[1]}.toSet()
+                require(placeholders.isNotEmpty()&&placeholders==mapping.keys&&pipePlaceholder.replace(pattern,"").none{it=='{'||it=='}'}){"模板占位字段无效"}
             }
+            "filter" -> {keys(setOf("rule","match"),setOf("value"));selector(c,"rule",true);matcher(c)}
             "distinct" -> {keys(setOf("rule"));selector(c,"rule",true)}
             "sort" -> {
                 keys(setOf("rule"),setOf("type","descending"));selector(c,"rule",true)
@@ -290,6 +402,6 @@ internal fun parseNativePipeline(raw:String):NativePipeline {
             }
             else -> error("原生流程不支持该步骤：$op")
         }
-        PipelineStage(op,c,nested)
+        PipelineStage(op,c,nested,mapping)
     })
 }

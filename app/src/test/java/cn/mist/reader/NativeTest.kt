@@ -102,7 +102,7 @@ class NativeTest {
             ui.activity.lib.go(Screen.Sources)
         }
         ui.waitUntil(12000){ui.activity.lib.sourceReasons.size==2 && !ui.activity.lib.sourcesSaving}
-        ui.onNodeWithText("已选 1 个图源").assertDoesNotExist()
+        ui.onNodeWithText("已选 1/2").assertDoesNotExist()
         ui.onNodeWithContentDescription("原生规则待适配",useUnmergedTree=true).assertExists()
         ui.onNodeWithTag("source-search").assertDoesNotExist()
         ui.onNodeWithContentDescription("搜索图源").performClick()
@@ -112,10 +112,17 @@ class NativeTest {
         ui.onNodeWithContentDescription("收起搜索").performClick()
         ui.onNodeWithTag("source-search").assertDoesNotExist()
         ui.onNodeWithText("界面检测测试").performTouchInput { longClick() }
-        ui.onNodeWithText("已选 1 个图源").assertExists()
-        ui.onNodeWithText("全选（1/2）",substring=false).performClick()
-        ui.onNodeWithText("已选 2 个图源").assertExists()
-        ui.onNodeWithText("取消全选（2/2）").assertExists()
+        ui.onNodeWithText("已选 1/2").assertExists()
+        ui.onNodeWithText("全选",substring=false).performClick()
+        ui.onNodeWithText("已选 2/2").assertExists()
+        ui.onNodeWithText("取消全选").assertExists()
+        ui.onNodeWithText("更多",substring=false).performClick()
+        ui.onNodeWithText("校验所选",substring=false).performClick()
+        ui.onNodeWithText("校验 2 个图源").assertExists()
+        ui.onNodeWithText("漫画名称（选填）").assertExists()
+        ui.onNodeWithText("取消",substring=false).performClick()
+        ui.onNodeWithText("已选 2/2").assertExists()
+        ui.runOnIdle { assertFalse(ui.activity.lib.testingSources) }
         ui.onNodeWithText("更多",substring=false).performClick()
         ui.onNodeWithText("停用所选",substring=false).performClick()
         ui.runOnIdle { assertFalse(ui.activity.lib.providers.first{it.id==valid.id}.active) }
@@ -137,7 +144,7 @@ class NativeTest {
         ui.onNodeWithText("打开原网站").assertDoesNotExist()
         ui.runOnIdle { assertNull(org.robolectric.Shadows.shadowOf(ui.activity).nextStartedActivity) }
         ui.onNodeWithContentDescription("规则与诊断").performClick()
-        ui.onNodeWithText("制源调试器").assertExists().performClick()
+        ui.onNodeWithText("制源调试器").assertExists().performScrollTo().performClick()
         ui.onNodeWithText("开始分步调试").assertExists()
         ui.onNodeWithText("搜索",substring=false).assertExists()
         ui.onNodeWithText("画页",substring=false).assertExists()
@@ -294,7 +301,11 @@ class NativeTest {
         ui.onNodeWithText("阅读显示",substring=false).assertExists()
         ui.onNodeWithText("阅读辅助",substring=false).assertExists()
         ui.onNodeWithText("智能去白边").assertExists()
-        ui.onNodeWithText("阅读方式").assertDoesNotExist()
+        ui.onNodeWithText("阅读方式").assertExists()
+        ui.onNodeWithText("阅读背景").assertExists()
+        ui.onNodeWithText("屏幕方向").assertExists()
+        ui.onNodeWithText("智能校验").assertExists()
+        ui.runOnIdle { assertTrue(ui.activity.lib.smartSourceValidation) }
         ui.onNodeWithText("阅读亮度").assertDoesNotExist()
         ui.onNodeWithContentDescription("返回设置").performClick()
         repeat(2) {
@@ -331,29 +342,40 @@ class NativeTest {
         ui.onNodeWithText("章节列表 ·",substring=true).assertExists()
         ui.onNodeWithContentDescription("关闭").performClick()
         ui.runOnIdle{assertEquals(Screen.Reader,ui.activity.lib.screen)}
+        // Four compact buttons; quick controls are collapsed initially and mutually exclusive.
+        ui.onNodeWithContentDescription("阅读亮度").assertDoesNotExist()
+        ui.onNodeWithContentDescription("屏幕").performClick()
         ui.onNodeWithContentDescription("阅读亮度").assertIsNotEnabled()
         ui.onNodeWithContentDescription("亮度跟随系统，点击手动调节").performClick()
         ui.onNodeWithContentDescription("阅读亮度").assertIsEnabled()
         ui.onNodeWithContentDescription("手动亮度，点击跟随系统").performClick()
         ui.onNodeWithContentDescription("阅读亮度").assertIsNotEnabled()
+        ui.onNodeWithContentDescription("画面").performClick()
+        ui.onNodeWithContentDescription("阅读亮度").assertDoesNotExist()
+        ui.onNodeWithText("阅读方式").assertExists()
+        ui.onNodeWithContentDescription("画面").performClick()
+        ui.onNodeWithText("阅读方式").assertDoesNotExist()
         ui.onNodeWithContentDescription("画页导航").performClick()
         ui.onNodeWithText("画页导航").assertExists()
         ui.onNodeWithContentDescription("关闭").performClick()
-        // Compact chrome no longer exposes orientation, mode and background separately.
         ui.onNodeWithText("方式").assertDoesNotExist()
         ui.onNodeWithText("背景").assertDoesNotExist()
         ui.onNodeWithContentDescription("下载").assertExists()
-        ui.onNodeWithContentDescription("阅读设置").performClick()
-        ui.onNodeWithText("屏幕方向").assertExists()
+        // Settings opens the shared global reading settings directly.
+        ui.onNodeWithContentDescription("设置").performClick()
+        ui.onNodeWithText("阅读设置").assertExists()
+        ui.onNodeWithText("屏幕方向").performScrollTo().performClick()
         ui.onNodeWithText("固定竖屏").assertExists()
-        ui.onNodeWithText("全局阅读设置").performClick()
+        ui.onNodeWithText("固定横屏").assertExists()
+        ui.onAllNodesWithText("跟随系统",substring=false).onLast().performClick()
+        ui.runOnIdle { assertEquals(0,readerState(ui.activity.lib).profile.orientation) }
         ui.onNodeWithText("保持屏幕常亮").assertExists()
         ui.runOnIdle { ui.activity.lib.changeReadingPreference("readerAlwaysOn",true) }
         ui.waitForIdle()
         ui.runOnIdle { assertTrue(ui.activity.lib.readerAlwaysOn) }
         ui.runOnIdle { ui.activity.lib.changeReadingPreference("readerAlwaysOn",false) }
-        ui.onNodeWithText("返回阅读设置").performClick()
-        ui.onNodeWithText("左→右翻页").performClick()
+        ui.onNodeWithText("阅读方式").performScrollTo().performClick()
+        ui.onAllNodesWithText("左→右翻页",substring=false).onLast().performClick()
         ui.waitForIdle()
         ui.runOnIdle { assertEquals(1,readerState(ui.activity.lib).profile.mode) }
         ui.onNodeWithContentDescription("关闭").performClick()
@@ -362,7 +384,7 @@ class NativeTest {
         ui.onNodeWithContentDescription("阅读进度").performSemanticsAction(
             androidx.compose.ui.semantics.SemanticsActions.SetProgress) { it(1f) }
         ui.waitUntil(5000) { ui.activity.lib.pos == 1 }
-        ui.onNodeWithContentDescription("阅读设置").performClick()
+        ui.onNodeWithContentDescription("画面").performClick()
         ui.onNodeWithText("上下滚动").performClick()
         ui.waitForIdle()
         ui.runOnIdle { assertEquals(0,readerState(ui.activity.lib).profile.mode); assertEquals(1,ui.activity.lib.pos) }
@@ -375,7 +397,8 @@ class NativeTest {
         ui.runOnIdle { assertEquals(1,readerState(ui.activity.lib).profile.background) }
         ui.onNodeWithText("自动").performClick()
         ui.runOnIdle { assertEquals(2,readerState(ui.activity.lib).profile.background) }
-        ui.onNodeWithContentDescription("关闭").performClick()
+        ui.onNodeWithContentDescription("画面").performClick()
+        ui.onNodeWithText("阅读背景").assertDoesNotExist()
         ui.onNodeWithContentDescription("刷新").performClick()
         ui.waitUntil(5000) { !ui.activity.lib.busy && ui.activity.lib.pages.size == 4 }
         ui.runOnIdle { assertEquals(1, ui.activity.lib.pos) }
@@ -413,15 +436,15 @@ class NativeTest {
         ui.waitUntil(5000){ui.activity.lib.pos==3}
         ui.onRoot().performTouchInput { click(center) }
         ui.waitForIdle()
-        ui.onNodeWithContentDescription("阅读设置").assertDoesNotExist()
+        ui.onNodeWithContentDescription("设置").assertDoesNotExist()
         // The local fixture may be wider than the viewport if rotated: exercise the exact
         // chapter request used by the automatic end-swipe path, with the chrome already hidden.
         ui.runOnIdle { ui.activity.lib.read(1) }
         ui.waitUntil(12000){val lib=ui.activity.lib;lib.part==1&&!lib.busy&&lib.pages.size==4}
-        ui.onNodeWithContentDescription("阅读设置").assertDoesNotExist()
+        ui.onNodeWithContentDescription("设置").assertDoesNotExist()
         ui.onRoot().performTouchInput { click(center) }
         ui.waitForIdle()
-        ui.onNodeWithContentDescription("阅读设置").assertExists()
+        ui.onNodeWithContentDescription("设置").assertExists()
     }
 
     @Test

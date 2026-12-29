@@ -99,7 +99,9 @@ internal class RollingChapterCache(
     suspend fun pages(book: Book, chapter: Chapter, fingerprint: String, allowPartial: Boolean = true): List<String>? =
         withContext(Dispatchers.IO) {
             val record = readRecord(recordKey(book, chapter, fingerprint)) ?: return@withContext null
-            record.paths.takeIf { complete(record) || (allowPartial && fresh(record.timestamp, PartialLifetime)) }
+            // The online caller can immediately use a fresh metadata record;
+            // do not stat every image file on the chapter-transition critical path.
+            record.paths.takeIf { (allowPartial && fresh(record.timestamp, PartialLifetime)) || complete(record) }
         }
 
     suspend fun invalidateMetadata(book: Book, chapter: Chapter, fingerprint: String) = withContext(Dispatchers.IO) {
@@ -129,12 +131,23 @@ internal class RollingChapterCache(
     suspend fun prefetch(
         book: Book, next: List<Chapter>, fingerprint: String, currentPaths: List<String>,
         budgetMb: Int, allowNetwork: () -> Boolean, fetchPages: suspend (Chapter) -> List<String>,
+    ) = prefetchWithLead(book,next,fingerprint,currentPaths,budgetMb,allowNetwork,{_,_->},fetchPages)
+
+    /**
+     * Publish the immediate next chapter's metadata and its first image before
+     * waiting on the following chapter. onLeadReady is called only after an
+     * atomic, valid local file exists. The caller may separately warm one decoded
+     * bitmap without delaying metadata access or this byte-cache worker.
+     */
+    suspend fun prefetchWithLead(
+        book: Book, next: List<Chapter>, fingerprint: String, currentPaths: List<String>,
+        budgetMb: Int, allowNetwork: () -> Boolean, onLeadReady: (Chapter,String) -> Unit,
+        fetchPages: suspend (Chapter) -> List<String>,
     ) = lock.withLock {
         withContext(Dispatchers.IO) {
             if (next.isEmpty() || budgetMb <= 0 || !allowNetwork()) return@withContext
             val budget = budgetMb.coerceAtMost(256).toLong() * MiB
             images.mkdirs(); records.mkdirs()
-            // Remove expired records and orphaned partial files from earlier interrupted processes.
             images.listFiles().orEmpty().forEach { file ->
                 if (!file.name.endsWith(".img") || !fresh(file.lastModified(), CompleteLifetime)) file.delete()
             }
@@ -143,42 +156,14 @@ internal class RollingChapterCache(
             }
             val currentKeys = currentPaths.asSequence().filter(::validPath).map(::imageKey).toSet()
             val protected = currentKeys.toMutableSet()
-
-            // Fetch both chapter lists before image warming, so a quick transition can reuse metadata.
-            val planned = mutableListOf<ChapterCacheRecord>()
-            for (chapter in next.take(2)) {
-                currentCoroutineContext().ensureActive()
-                val key = recordKey(book, chapter, fingerprint)
-                val old = readRecord(key)
-                val record = if (old != null && (complete(old) || fresh(old.timestamp, PartialLifetime))) old
-                else {
-                    if(!allowNetwork())return@withContext
-                    val result = try { fetchPages(chapter) }
-                    catch (e: CancellationException) { throw e }
-                    catch (_: Exception) { continue }
-                    if (result.isEmpty() || result.size > 2000 || result.any { !validPath(it) }) continue
-                    val candidate = ChapterCacheRecord(key, result, now())
-                    val bytes = gson.toJson(candidate).toByteArray(Charsets.UTF_8)
-                    if (bytes.size > MaxMetadataBytes) continue
-                    val target = recordFile(key)
-                    val tmp = File(records, UUID.randomUUID().toString() + ".part")
-                    try {
-                        tmp.writeBytes(bytes)
-                        atomicReplace(tmp, target)
-                        target.setLastModified(now())
-                    } catch (_: IOException) { continue }
-                    finally { tmp.delete() }
-                    candidate
-                }
-                planned += record
-                protected += record.paths.map(::imageKey)
-            }
-
-            // Metadata is bounded as well as original images. Keep recent records only.
-            val activeRecordKeys = planned.map { it.key + ".json" }.toSet()
-            val staleRecords = records.listFiles().orEmpty().filter { it.name.endsWith(".json") }
-                .sortedByDescending { it.lastModified() }
-            staleRecords.drop(24).filter { it.name !in activeRecordKeys }.forEach { it.delete() }
+            val targets = next.take(2).map { chapter -> chapter to recordKey(book,chapter,fingerprint) }
+            val recordsBefore = targets.associate { (_,key) -> key to readRecord(key) }
+            // Keep already-warmed future content when reserving room for the first next chapter.
+            recordsBefore.values.filterNotNull().forEach { protected += it.paths.map(::imageKey) }
+            val targetNames = targets.map { it.second + ".json" }.toSet()
+            records.listFiles().orEmpty().filter { it.name.endsWith(".json") }
+                .sortedByDescending { it.lastModified() }.drop(24)
+                .filter { it.name !in targetNames }.forEach { it.delete() }
 
             val oldFiles = images.listFiles().orEmpty().filter { it.name.endsWith(".img") }
                 .sortedBy { it.lastModified() }.toMutableList()
@@ -194,8 +179,8 @@ internal class RollingChapterCache(
                 }
                 return (budget - used).coerceAtLeast(0)
             }
-            // A decreased cache setting still imposes a hard ceiling. Evict non-window content
-            // first, then future chapter files, then current reader files only as a last resort.
+            // If the budget was reduced, evict non-window files first, then
+            // future files, and only finally current reader pages.
             makeRoom(0)
             if (used > budget) {
                 for (file in oldFiles.sortedBy { if (it.name.removeSuffix(".img") in currentKeys) 1 else 0 }) {
@@ -210,16 +195,14 @@ internal class RollingChapterCache(
                     val bytes = file.length()
                     if (file.delete()) used -= bytes
                 }
-                // Metadata itself cannot fit; leave a cache miss rather than an unbounded cache.
                 if (used > budget) return@withContext
             }
-            for (record in planned) for (path in record.paths.distinct()) {
+            suspend fun warm(path:String):Boolean {
                 currentCoroutineContext().ensureActive()
-                if (!recordFile(record.key).isFile) break
-                if (imageFile(path) != null) continue
-                if (!allowNetwork()) return@withContext
+                if (imageFile(path) != null) return true
+                if (!allowNetwork()) return false
                 val available = minOf(MaxPageBytes, makeRoom(MaxPageBytes))
-                if (available < 1024L) return@withContext
+                if (available < 1024L) return false
                 val target = imageTarget(path)
                 val tmp = File(images, UUID.randomUUID().toString() + ".part")
                 try {
@@ -234,6 +217,50 @@ internal class RollingChapterCache(
                 } catch (e: CancellationException) { throw e }
                 catch (_: Exception) { /* failed or over-limit page stays a cache miss */ }
                 finally { tmp.delete() }
+                return imageFile(path) != null
+            }
+
+            val planned = mutableListOf<ChapterCacheRecord>()
+            for ((chapter,key) in targets) {
+                currentCoroutineContext().ensureActive()
+                if(!allowNetwork())return@withContext
+                val old = recordsBefore[key]?.takeIf { recordFile(key).isFile }
+                val record = if(old!=null && (fresh(old.timestamp,PartialLifetime)||complete(old))) old
+                else {
+                    val result = try { fetchPages(chapter) }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { continue }
+                    if (result.isEmpty() || result.size > 2000 || result.any { !validPath(it) }) continue
+                    val candidate = ChapterCacheRecord(key,result,now())
+                    val bytes = gson.toJson(candidate).toByteArray(Charsets.UTF_8)
+                    if (bytes.size > MaxMetadataBytes) continue
+                    // Include metadata's temporary file in the hard total budget.
+                    protected += candidate.paths.map(::imageKey)
+                    if (makeRoom(bytes.size.toLong()) < bytes.size) continue
+                    val target = recordFile(key)
+                    val tmp = File(records,UUID.randomUUID().toString()+".part")
+                    try {
+                        val replaced=target.length()
+                        tmp.writeBytes(bytes)
+                        atomicReplace(tmp,target)
+                        target.setLastModified(now())
+                        used+=target.length()-replaced
+                    } catch (_:IOException) { continue }
+                    finally { tmp.delete() }
+                    candidate
+                }
+                planned += record
+                protected += record.paths.map(::imageKey)
+                val lead=record.paths.first()
+                if(warm(lead) && allowNetwork())onLeadReady(chapter,lead)
+            }
+
+            // Both leads now have priority over the rest of the byte-cache window.
+            // A failed lead is retried only by explicit opening, not in this pass.
+            for (record in planned) for (path in record.paths.drop(1).distinct().filter{it!=record.paths.first()}) {
+                currentCoroutineContext().ensureActive()
+                if (!recordFile(record.key).isFile || !allowNetwork()) break
+                warm(path)
             }
         }
     }

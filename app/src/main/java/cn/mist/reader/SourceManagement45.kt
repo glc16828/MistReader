@@ -9,9 +9,20 @@ internal fun sourceDisplayRemark(p: Provider): String =
 
 internal fun sourceGroups(p: Provider): List<String> {
     val local = p.rules["sourceDisplayGroup"]
-    return if(local!=null) local.lineSequence().map(String::trim).filter(String::isNotEmpty).distinct().take(32).toList()
-    else listOfNotNull(p["bookSourceGroup"].trim().takeIf(String::isNotEmpty))
+    return local?.lineSequence()?.map(String::trim)?.filter(String::isNotEmpty)?.distinct()?.take(32)?.toList().orEmpty()
 }
+
+/** Authored grouping is informational only; user groups are created locally. */
+internal fun originalSourceGroup(p:Provider):String =
+    p["bookSourceGroup"].ifBlank { p["sourceGroup"] }.trim().take(150)
+
+internal fun sourceIsPinned(p:Provider):Boolean = p.rules["sourceDisplayPinned"]=="true"
+
+/** A source import never supplies personal grouping or pin state. The local
+ * backup restore path is separate and may restore user's own metadata. */
+internal fun sourceForOrdinaryImport(p:Provider):Provider =
+    if("sourceDisplayGroup" !in p.rules && "sourceDisplayPinned" !in p.rules)p
+    else p.copy(rules=p.rules-"sourceDisplayGroup"-"sourceDisplayPinned")
 
 internal fun sourceGroupNames(providers: List<Provider>): List<String> =
     providers.flatMap(::sourceGroups).distinct().sortedWith(String.CASE_INSENSITIVE_ORDER)
@@ -46,3 +57,30 @@ internal fun sourceAddGroup(p:Provider, group:String):Provider {
 
 internal fun sourceRemoveGroup(p:Provider, group:String?):Provider =
     p.copy(rules=p.rules+("sourceDisplayGroup" to (if(group==null)emptyList() else sourceGroups(p).filterNot{it==group}).joinToString("\n")))
+
+
+/** Explicit single-item pin/unpin; pinned providers remain a partition instead
+ * of conflating the first list position with pin state. */
+internal fun sourceSetPinned(providers:List<Provider>,ids:Set<String>,pinned:Boolean):List<Provider> {
+    if(ids.isEmpty())return providers
+    val changed=providers.map { p ->
+        if(p.id in ids && sourceIsPinned(p)!=pinned)
+            p.copy(rules=if(pinned)p.rules+("sourceDisplayPinned" to "true") else p.rules-"sourceDisplayPinned")
+        else p
+    }
+    val (selected,remaining)=changed.partition { it.id in ids }
+    if(pinned)return selected+remaining.filter(::sourceIsPinned)+remaining.filterNot(::sourceIsPinned)
+    return remaining.filter(::sourceIsPinned)+selected+remaining.filterNot(::sourceIsPinned)
+}
+
+/** Batch top pins the set; low-frequency explicit bottom unpins and moves
+ * the set to the end, preserving order within each partition. */
+internal fun sourceBulkPosition(providers:List<Provider>, ids:Set<String>, toTop:Boolean):List<Provider> {
+    if(toTop)return sourceSetPinned(providers,ids,true)
+    return sourceMove(sourceSetPinned(providers,ids,false),ids,false)
+}
+
+
+/** Offset is non-positive for leftward reveal; rightward swipes cannot open. */
+internal fun sourceSwipeShouldOpen(offset:Float,revealWidth:Float):Boolean =
+    revealWidth>0f && offset < -revealWidth*.30f

@@ -54,6 +54,9 @@ class ImportDeviceTest {
         assertEquals("/read?id=123", Rules.value(Rules.root("""{"id":"123"}"""), "/read?id={\$.id}"))
         ActivityScenario.launch(Main::class.java).use { activity ->
             await(activity) { it.ready }
+            var oldSmart=true
+            activity.onActivity{ oldSmart=it.lib.smartSourceValidation;it.lib.setSmartSourceValidation(false) }
+            try {
             activity.onActivity { host ->
                 host.lib.go(Screen.Sources)
                 val sourceFile = File(host.cacheDir, "provider-regression.json")
@@ -83,6 +86,7 @@ class ImportDeviceTest {
                 host.lib.persistSources(host.lib.providers.filterNot { it.name == name })
             }
             await(activity) { !it.sourcesSaving && it.providers.none { p -> p.name == name } }
+            }finally{ activity.onActivity{it.lib.setSmartSourceValidation(oldSmart)} }
         }
     }
     @Test
@@ -90,6 +94,9 @@ class ImportDeviceTest {
         val prefix = "大包回归-" + System.currentTimeMillis() + "-"
         ActivityScenario.launch(Main::class.java).use { activity ->
             await(activity) { it.ready }
+            var oldSmart=true
+            activity.onActivity{ oldSmart=it.lib.smartSourceValidation;it.lib.setSmartSourceValidation(false) }
+            try {
             // 848 synthetic records, similar to the large import size, with no live sources.
             val data = (0 until 848).map { i ->
                 fixture(prefix + i) + ("sourceRemark" to "本地测试".repeat(300))
@@ -123,6 +130,7 @@ class ImportDeviceTest {
                 host.lib.persistSources(host.lib.providers.filterNot { it.name.startsWith(prefix) })
             }
             await(activity,"cleanup") { !it.sourcesSaving && it.providers.none { p -> p.name.startsWith(prefix) } }
+            }finally{ activity.onActivity{it.lib.setSmartSourceValidation(oldSmart)} }
         }
     }
 

@@ -77,7 +77,9 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     private var pendingHealthSnapshot=emptyMap<String,SourceHealth>()
     private var healthSaveWarned=false
     private var readerSourceProof:Pair<String,String>?=null
-    private var batchReportedIds=emptySet<String>()
+    private val batchReportedIds=mutableSetOf<String>()
+    private val batchValidationResults=mutableMapOf<String,SourceHealthTone>()
+    private var sourceTestSkipped=0
     private var subscriptionReadBlocked = false
     var subscriptions by mutableStateOf<List<SourceSubscription>>(emptyList())
         private set
@@ -112,6 +114,8 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     val discoverySections:List<DiscoverySection> get()=discovery.sections
     internal val discoveryPresentation:HomePresentation get()=discovery.presentation
     val discoveryLoading:Boolean get()=discovery.loading
+    val discoveryManualRefreshing:Boolean get()=discovery.manualRefreshing
+    val discoveryLoadingMoreSections:Boolean get()=discovery.loadingMoreSections
     val discoveryLoadingSection:String? get()=discovery.loadingSection
     val discoveryCapableSources:Int get()=discovery.capableSources
     val discoveryStatus:String get()=discovery.status
@@ -142,7 +146,10 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     private var sourceTestCompleted by mutableStateOf(false)
     var sourceTestCompletion by mutableIntStateOf(0)
         private set
-    private var sourceTestPendingIds = mutableSetOf<String>()
+    private val sourceValidationQueue=SourceValidationQueue()
+    private val sourceValidationJobs=mutableMapOf<String,Deferred<SourceHealth>>()
+    // Instrumentation can inject a deterministic offline result; production uses the native probe.
+    internal var sourceHealthProbeOverride:(suspend (Provider,String)->SourceHealth)?=null
     private var sourceRulesById = emptyMap<String, Map<String,String>>()
     private var sourceWriteJob: Job? = null
     private var sourceRevision = 0L
@@ -190,6 +197,8 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     var sourceInfo by mutableStateOf<Map<String, SourceHealth>>(emptyMap())
         private set
     var testingSources by mutableStateOf(false)
+        private set
+    var smartSourceValidation by mutableStateOf(prefs.getBoolean("smartSourceValidation",true))
         private set
     var categories by mutableStateOf(decode<String>(prefs.getString("categories", "[]")!!))
         private set
@@ -458,13 +467,18 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     private fun installSourceState(next: List<Provider>, reasons: Map<String, String?>) {
         val oldRules = providers.associate { it.id to it.rules }
         val nextRules = next.associate { it.id to it.rules }
-        if(oldRules!=nextRules) {
+        if(oldRules.size!=nextRules.size||nextRules.any{(id,rules)->!sameEffectiveSourceRules(oldRules[id],rules)}) {
             // Keep diagnostics in the private retained cache through optimistic writes:
             // a failed edit restores the old rules AND its previous health.
             sourceInfo=matchingSourceHealth(retainedSourceHealth,next)
         }
         sourceRulesById=nextRules
-        if (testingSources && sourceTestPendingIds.none { it in nextRules }) cancelSourceTests()
+        if(testingSources) {
+            val (removed,obsolete)=sourceValidationQueue.prune { sameEffectiveSourceRules(nextRules[it.id],it.rules) }
+            sourceTestSkipped+=removed
+            sourceTestDone+=removed
+            obsolete.forEach { id->sourceValidationJobs[id]?.cancel() }
+        }
         val changed = providers != next
         providers = next
         sourceReasons = reasons
@@ -570,7 +584,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         val old = baseline.associateBy { it.id }
         val list = next.distinctBy { it.id }
         val reasons = list.associate { p ->
-            p.id to if (old[p.id]?.rules == p.rules && known.containsKey(p.id)) known[p.id] else p.enableUnsupportedReason
+            p.id to if (sameEffectiveSourceRules(old[p.id]?.rules,p.rules) && known.containsKey(p.id)) known[p.id] else p.enableUnsupportedReason
         }
         return list.map { p -> if (p.active && reasons[p.id] != null) p.copy(active = false) else p } to reasons
     }
@@ -611,7 +625,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         }
         val old = providers.associateBy { it.id }
         val next = a.distinctBy { it.id }
-        val unchanged = next.filter { it.rules == old[it.id]?.rules }.map { it.id }.toSet()
+        val unchanged = next.filter { sameEffectiveSourceRules(old[it.id]?.rules,it.rules) }.map { it.id }.toSet()
         val cached = sourceReasons.filterKeys { it in unchanged }
         val optimistic = next.map { if (it.active && cached[it.id] != null) it.copy(active = false) else it }
         if (optimistic == providers) return
@@ -658,7 +672,15 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     }
 
     fun deleteSources(ids: Set<String>) {
-        if (ids.isNotEmpty()) persistSources(providers.filterNot { it.id in ids })
+        if(ids.isEmpty())return
+        val removed=providers.filter{it.id in ids}.mapTo(hashSetOf()){it.id}
+        if(removed.isEmpty())return
+        persistSources(providers.filterNot{it.id in removed})
+        scope.launch {
+            sourceWriteJob?.join()
+            if(durableProviders.none{it.id in removed} && providers.none{it.id in removed})
+                notify("已删除 ${removed.size} 个图源")
+        }
     }
 
     fun keep(key: String, list: List<*>) {
@@ -1105,6 +1127,12 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         host.bars()
         scheduleBackup()
     }
+    fun setSmartSourceValidation(value:Boolean) {
+        smartSourceValidation=value
+        prefs.edit().putBoolean("smartSourceValidation",value).apply()
+        scheduleBackup()
+    }
+
     fun changeInterfaceHaptics(value:Boolean) {
         touch=value
         prefs.edit().putBoolean("interfaceHaptics",value).apply()
@@ -1116,6 +1144,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         scheduleBackup()
     }
     private fun reloadReadingSettings() {
+        smartSourceValidation=prefs.getBoolean("smartSourceValidation",true)
         resumeOnStartup=prefs.getBoolean("resumeOnStartup",false)
         remindFavorite=prefs.getBoolean("remindFavorite",true)
         readerAlwaysOn=prefs.getBoolean("readerAlwaysOn",false)
@@ -1423,6 +1452,23 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         return sessionDockSpot(history,incognito,sessionReadingSpot) { spot->
             dockSpotEligible(spot,online,::offlineSpotReadable)
         }
+    }
+
+    /** A collection tile uses only a real, current reading record. In private
+     * mode the transient session is the sole progress source. If its original
+     * source is unavailable, keep the detail recovery route (e.g.换源). */
+    fun readingSpotFor(book:Book):Spot?=collectionResumeSpot(book,history,incognito,sessionReadingSpot)
+
+    fun openFavorite(book:Book) {
+        val spot=readingSpotFor(book)
+        val online=readableOnlineIds()
+        if(spot==null || !dockSpotEligible(spot,online,::offlineSpotReadable)) {
+            open(book)
+            return
+        }
+        val offline=!book.local && book.pages==null && book.sid !in online
+        val offset=if(incognito && sessionReadingSpot==spot)sessionReadingOffset else null
+        open(book,resume=true,offline=offline,target=spot,targetOffset=offset,skipDetail=true)
     }
 
     fun openFromSpot(spot:Spot) {
@@ -1906,19 +1952,44 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         }
     }
 
+    // Only for a direct collection/reader recovery launch. On catalogue failure
+    // a Retry action restarts the catalogue request instead of reading index 0.
+    private var pendingDirectResume:Spot?=null
+    private var pendingDirectOffset:Int?=null
+
+    fun retryReaderLoad(){
+        val pending=pendingDirectResume
+        if(screen==Screen.Reader && pages.isEmpty() && pending!=null && pending.book.id==current.id &&
+            chapters.none{chapterKey(it)==chapterKey(pending.chapter)}){
+            open(current,resume=true,offline=offlineOnly,target=pending,targetOffset=pendingDirectOffset,skipDetail=true)
+        }else read(part,pos,scrollOffset,refresh=true)
+    }
+
     fun open(b: Book, resume: Boolean = false, offline: Boolean = false, target: Spot? = null,
-             targetOffset:Int?=null) {
+             targetOffset:Int?=null,skipDetail:Boolean=false) {
         val directResume=(resume || target!=null) && screen!=Screen.Detail && screen!=Screen.Reader
+        val immediate=skipDetail && target!=null
+        val destination=if(immediate)Screen.Reader else Screen.Detail
         if (screen != Screen.Detail && screen != Screen.Reader) previous = screen
         smartSwitchBudget.clear()
+        pendingDirectResume=if(immediate)target else null
+        pendingDirectOffset=if(immediate)targetOffset else null
+        val generation=++loadingGeneration
+        loading?.cancel()
+        if(immediate){
+            // No previous chapter pixels can leak into the new reader loading
+            // frame. Commit the final destination once, never a Detail bridge.
+            pages=emptyList()
+            part=0
+            pos=target?.page?.coerceAtLeast(0) ?: 0
+            scrollOffset=targetOffset?.coerceAtLeast(0) ?: 0
+        }
         current = b
         chapters = emptyList()
         error = ""
-        go(Screen.Detail)
         offlineOnly = offline
-        val generation=++loadingGeneration
-        loading?.cancel()
         busy = true
+        go(destination)
         loading =
             scope.launch {
                 val local =
@@ -1932,7 +2003,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                             require(provider.readUsable) { "此图源不支持原生阅读，请换用可阅读的图源" }
                             val data = network { SourceRouter.catalog(provider, b) }
                             ensureActive()
-                            if(generation!=loadingGeneration || screen!=Screen.Detail || current.id!=b.id)return@launch
+                            if(generation!=loadingGeneration || screen!=destination || current.id!=b.id)return@launch
                             current = data.first
                             chapters = data.second.distinctBy { chapterKey(it) }
                             noteCatalog(current, chapters)
@@ -1941,16 +2012,25 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    if(generation!=loadingGeneration || screen!=Screen.Detail || current.id!=b.id)return@launch
+                    if(generation!=loadingGeneration || screen!=destination || current.id!=b.id)return@launch
                     if (local.isEmpty()) error = sourceDiagnostic(e.message)
                     else {
                         chapters = local
                         notify("当前仅显示离线章节")
                     }
                 }
+                if(generation!=loadingGeneration || screen!=destination || current.id!=b.id)return@launch
                 busy = false
-                if (chapters.isNotEmpty() && (resume || target != null))
-                    resumeFrom(target,directResume,targetOffset=targetOffset,restoreTargetOffset=resume)
+                if(immediate && target!=null && chapters.none{chapterKey(it)==chapterKey(target.chapter)}){
+                    error=error.ifBlank{"目录中未找到上次阅读的章节，可重试或选择其他章节"}
+                    return@launch
+                }
+                if (chapters.isNotEmpty() && (resume || target != null)){
+                    pendingDirectResume=null;pendingDirectOffset=null
+                    // Already at Reader in the immediate route; the existing
+                    // Detail stack-pop path applies only to legacy opens.
+                    resumeFrom(target,directResume&&!immediate,targetOffset=targetOffset,restoreTargetOffset=resume)
+                }
             }
     }
 
@@ -1977,6 +2057,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
             notify("已到章节边界")
             return
         }
+        pendingDirectResume=null;pendingDirectOffset=null
         val keepPrevious=screen==Screen.Reader && pages.isNotEmpty()
         val previousPart=part
         val previousPages=if(keepPrevious)pages else emptyList()
@@ -1984,7 +2065,9 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         val generation=++loadingGeneration
         loading?.cancel()
         go(Screen.Reader)
-        applyReaderOverrides(this, current.id)
+        // navigate() applies the profile on entry. Ordinary next-chapter
+        // transitions keep the active controls and avoid reparsing preferences.
+        if(readerState(this).bookId!=current.id)applyReaderOverrides(this,current.id)
         busy = true
         if(!keepPrevious) {
             part=i
@@ -2231,7 +2314,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     private suspend fun commitImported(report: SourceImportBatch, address: String? = null) {
         sourceImportPhase="正在保存图源…"
         val old = providers
-        val data = report.accepted
+        val data = report.accepted.map(::sourceForOrdinaryImport)
         if(data.isEmpty())recordImportReport(report,old,"失败")
         require(data.isNotEmpty()) { "没有兼容图源，已跳过 ${report.rejected.size} 条" }
         val safeAddress = address?.let(::safeSubscriptionAddress)
@@ -2239,7 +2322,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         val canRemember=!subscriptionReadBlocked && (previous!=null || subscriptions.size<MAX_SOURCE_SUBSCRIPTIONS)
         var plan: SubscriptionPlan? = null
         var subscriptionWarning = false
-        commitSources { existing ->
+        val savedSources=commitSources { existing ->
             if (safeAddress != null && canRemember) {
                 // Explicit import can restore removed members; routine refresh cannot.
                 plan = runCatching {
@@ -2264,7 +2347,9 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         sourceText = ""
         notify("保存成功，$importSummary" +
             if(subscriptionWarning) "；链接未保存为订阅" else if(address!=null) "；已保存订阅" else "")
-        // Online source tests and subscription refreshes are user-initiated only.
+        // Queue only durably saved new sources, never re-check duplicates or start
+        // networking during preview/failed writes. The setting governs future imports.
+        if(smartSourceValidation)enqueueSourceValidation(newlyAddedSources(old,savedSources),"",manual=false)
     }
 
     fun importSource(uri: Uri? = null) {
@@ -2347,13 +2432,15 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 val allowedMetadata=providers.filter { !it.usable }.map { it.remoteIdentity }.toSet()
                 val report=readSourceInput(null,record.url).nativeOnly(allowedMetadata)
                 recordImportReport(report,providers,"订阅刷新")
-                val incoming=report.accepted
+                val before=providers
+                val incoming=report.accepted.map(::sourceForOrdinaryImport)
                 require(incoming.isNotEmpty()) { "没有兼容图源" }
                 var planned: SubscriptionPlan?=null
-                commitSources { existing ->
+                val savedSources=commitSources { existing ->
                     planSubscriptionUpdate(existing,incoming,record.url,record).also { planned=it }.providers
                 }
                 committed=true
+                if(smartSourceValidation)enqueueSourceValidation(newlyAddedSources(before,savedSources),"",manual=false)
                 val result=checkNotNull(planned).subscription
                 saveSubscriptions(subscriptions.map { if(it.url==record.url) result else it })
                 notify("订阅更新：新增 ${result.added} · 更新 ${result.updated} · 上游缺少 ${result.disappeared}（保留）" +
@@ -2385,7 +2472,9 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         val selected=items.toList()
         scope.launch {
             try {
-                val result=runInterruptible(Dispatchers.Default){exportNativeSourcePackReport(selected)}
+                val result=runInterruptible(Dispatchers.Default){exportNativeSourcePackReport(selected.map { p->
+                    p.copy(rules=p.rules.filterKeys{key->key !in localSourcePresentationKeys})
+                })}
                 withContext(Dispatchers.IO) {
                     requireNotNull(host.contentResolver.openOutputStream(uri,"wt")) { "无法创建图源文件" }.use {
                         it.writer().use { w -> w.write(result.json) }
@@ -2397,21 +2486,34 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         }
     }
 
-    fun testSources(items: List<Provider>, word: String = "") {
-        if (items.isEmpty() || !ready) return
-        sourceTestJob?.cancel()
+    /** Manual checks enter the same background actor; an already running source
+     * is not duplicated. A queued automatic task may take the manual keyword. */
+    fun testSources(items: List<Provider>, word: String = ""):Boolean =
+        enqueueSourceValidation(items,word.trim().take(100),manual=true)
+
+    private fun currentSourceValidation(p:Provider):Boolean =
+        sameEffectiveSourceRules(sourceRulesById[p.id],p.rules)
+
+    private fun enqueueSourceValidation(items:List<Provider>,word:String,manual:Boolean):Boolean {
+        if(items.isEmpty()||!ready)return false
+        val (added,upgraded)=sourceValidationQueue.enqueue(items,word,manual,::currentSourceValidation)
+        if(added+upgraded==0) {
+            if(manual)notify("所选图源正在校验或已失效")
+            return false
+        }
+        if(testingSources) {
+            sourceTestTotal+=added
+            if(manual)notify("已加入后台校验")
+            return true
+        }
         val generation=++sourceTestGeneration
         sourceTestCompleted=false
-        val selected=items.distinctBy { it.id }.filter { sameEffectiveSourceRules(sourceRulesById[it.id],it.rules) }
-        val staticFailures=selected.filter { sourceReasons[it.id]!=null }
-        val candidates=selected.filterNot { it in staticFailures }
-        sourceTestPendingIds=candidates.map { it.id }.toMutableSet()
-        batchReportedIds=staticFailures.map { it.id }.toSet()
-        sourceTestDone=staticFailures.size
-        sourceTestTotal=selected.size
-        for(p in staticFailures)publishSourceHealth(p,SourceHealth("原生待适配",sourceReasons[p.id].orEmpty()),System.currentTimeMillis())
-        testingSources=candidates.isNotEmpty()
-        if(candidates.isEmpty()){sourceTestCompleted=true;sourceTestCompletion++;return}
+        batchReportedIds.clear()
+        batchValidationResults.clear()
+        sourceTestSkipped=0
+        sourceTestDone=0
+        sourceTestTotal=added
+        testingSources=true
         val samples=if(incognito)emptyMap() else history.filter{spot->
             val previous=sourceInfo[spot.book.sid]
             val rules=sourceRulesById[spot.book.sid]
@@ -2429,47 +2531,94 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 return boundedSourceHealthIO { decodeHealthProbeImage(bytes) }
             }
         }
+        if(manual)notify("正在后台校验")
         sourceTestJob=scope.launch {
-            val iterator=candidates.iterator()
             try {
-                coroutineScope {
-                    repeat(minOf(4,candidates.size)) {
-                        launch {
-                            while(iterator.hasNext()) {
-                                ensureActive()
-                                val p=iterator.next()
-                                val started=System.currentTimeMillis()
-                                if(sameEffectiveSourceRules(sourceRulesById[p.id],p.rules)) {
-                                    val health=try { withContext(Dispatchers.Default) { probeSourceHealth(p,word,backend,preferredBook=samples[p.id]) } }
-                                    catch(e:CancellationException){throw e}
-                                    catch(e:Exception){SourceHealth("待检查",sourceDiagnostic(e.message),System.currentTimeMillis()-started)}
-                                    if(generation!=sourceTestGeneration)return@launch
-                                    publishSourceHealth(p,health,started)
-                                    if(sameEffectiveSourceRules(sourceRulesById[p.id],p.rules))batchReportedIds=batchReportedIds+p.id
+                // Two workers bound concurrent I/O; the app still prioritizes
+                // its foreground navigation and image requests. Main owns queue,
+                // result counters and publication; parsing happens off Main.
+                do {
+                    coroutineScope {
+                        repeat(2) {
+                            launch {
+                                while(isActive && generation==sourceTestGeneration) {
+                                    val task=sourceValidationQueue.take()?:break
+                                    val p=task.provider
+                                    val started=System.currentTimeMillis()
+                                    var recorded=false
+                                    try {
+                                        if(currentSourceValidation(p)) {
+                                            val reason=sourceReasons[p.id]
+                                            val preferred=if(incognito)null else samples[p.id]
+                                            val probeOverride=sourceHealthProbeOverride
+                                            val health=if(reason!=null)SourceHealth("原生待适配",reason)
+                                                else supervisorScope {
+                                                    val probe=async(Dispatchers.Default,start=CoroutineStart.LAZY) {
+                                                        try { probeOverride?.invoke(p,task.word) ?: probeSourceHealth(p,task.word,backend,preferredBook=preferred) }
+                                                        catch(e:CancellationException){throw e}
+                                                        catch(e:Exception){SourceHealth("待检查",sourceDiagnostic(e.message),System.currentTimeMillis()-started)}
+                                                    }
+                                                    sourceValidationJobs[p.id]=probe
+                                                    probe.start()
+                                                    try{probe.await()}finally{if(sourceValidationJobs[p.id]===probe)sourceValidationJobs.remove(p.id)}
+                                                }
+                                            if(generation==sourceTestGeneration&&currentSourceValidation(p)) {
+                                                publishSourceHealth(p,health,started)
+                                                batchValidationResults[p.id]=sourceInfo[p.id]?.tone ?: health.tone
+                                                // Only explicit manual batches may select red;
+                                                // auto-import never disrupts the user's selection.
+                                                if(task.manual)batchReportedIds+=p.id
+                                                recorded=true
+                                            }
+                                        }
+                                    }catch(e:CancellationException) {
+                                        // Deleting/editing a specific source cancels only its
+                                        // probe, not other queued sources.
+                                        ensureActive()
+                                        if(generation!=sourceTestGeneration)throw e
+                                    }finally{
+                                        if(generation==sourceTestGeneration) {
+                                            sourceValidationQueue.finish(task)
+                                            if(!recorded)sourceTestSkipped++
+                                            sourceTestDone++
+                                        }
+                                    }
+                                    delay(65) // avoid a burst when many sources fail immediately
                                 }
-                                sourceTestPendingIds.remove(p.id)
-                                sourceTestDone++
                             }
                         }
                     }
-                }
-            } finally {
+                }while(sourceValidationQueue.hasWaiting && generation==sourceTestGeneration)
+            }finally{
                 if(generation==sourceTestGeneration) {
                     testingSources=false
-                    sourceTestPendingIds.clear()
-                    if(sourceTestDone==sourceTestTotal){sourceTestCompleted=true;sourceTestCompletion++}
+                    sourceValidationJobs.clear()
+                    sourceValidationQueue.clear()
+                    if(sourceTestDone==sourceTestTotal && isActive) {
+                        sourceTestCompleted=true
+                        sourceTestCompletion++
+                        val statuses=batchValidationResults.filterKeys{it in sourceRulesById}.values
+                        notify("校验完成 · 正常 ${statuses.count{it==SourceHealthTone.Green}} · 部分可用或待确认 ${statuses.count{it==SourceHealthTone.Yellow}} · 不可用 ${statuses.count{it==SourceHealthTone.Red}}"+
+                            if(sourceTestSkipped>0)" · 跳过 $sourceTestSkipped" else "")
+                    }
                 }
             }
         }
+        return true
     }
 
     fun cancelSourceTests() {
+        if(!testingSources)return
         sourceTestGeneration++
         sourceTestCompleted=false
-        batchReportedIds=emptySet()
+        batchReportedIds.clear()
+        batchValidationResults.clear()
         sourceTestJob?.cancel()
-        sourceTestPendingIds.clear()
+        sourceValidationJobs.values.forEach{it.cancel()}
+        sourceValidationJobs.clear()
+        sourceValidationQueue.clear()
         testingSources=false
+        notify("校验已停止，已完成 $sourceTestDone/$sourceTestTotal")
     }
 
     fun enableHealthySources() {

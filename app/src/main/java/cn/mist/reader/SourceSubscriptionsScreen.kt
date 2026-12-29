@@ -31,14 +31,14 @@ fun SourceSubscriptionManagement(l: Library) {
     val subscriptions = l.subscriptions
     var confirmRemove by remember { mutableStateOf<String?>(null) }
     Text(
-        "通过公开链接导入的合集会记住订阅地址。仅手动刷新规则，不自动校验。上游移除的图源会保留。",
+        "通过公开链接导入的合集会记住订阅地址。仅手动刷新规则；智能校验开启时只检查新增图源。上游移除的图源会保留。",
         color = mute, fontSize = 13.sp, lineHeight = 20.sp,
     )
     if (subscriptions.isEmpty()) {
         Text("暂无图源订阅", color = mute, modifier = Modifier.padding(vertical = 22.dp))
         return
     }
-    Column(Modifier.fillMaxWidth().heightIn(max=420.dp).verticalScroll(rememberScrollState())) {
+    Column(Modifier.fillMaxWidth()) {
     subscriptions.forEachIndexed { index, item ->
         key(item.url) {
             val refreshing = l.subscriptionBusy == item.url

@@ -10,6 +10,13 @@ private const val SELECTED_CACHE_FRESH=30*60*1000L
 private const val SELECTED_REQUEST_TIMEOUT=12_000L
 private const val SELECTED_MAX_PAGES=10
 
+internal fun discoveryCarouselIndex(keys:List<String>,anchor:String?,previous:Int):Int {
+    if(keys.isEmpty())return 0
+    return keys.indexOf(anchor).takeIf{it>=0}?:previous.coerceIn(0,keys.lastIndex)
+}
+
+internal enum class DiscoveryLoadKind { Initial, Automatic, Manual, MoreSections, MorePage, Retry }
+
 /** Main page displays only a verified single source. Native readable/search
  * capability is independent of recommendation eligibility. All mutable cache state
  * is owned by the scope (Main in production); expensive parse/aggregation/encoding
@@ -61,6 +68,10 @@ internal class SelectedDiscoveryController(
         private set
     var loading by mutableStateOf(false)
         private set
+    var loadKind by mutableStateOf<DiscoveryLoadKind?>(null)
+        private set
+    val manualRefreshing get()=loadKind==DiscoveryLoadKind.Manual
+    val loadingMoreSections get()=loadKind==DiscoveryLoadKind.MoreSections
     var loadingSection by mutableStateOf<String?>(null)
         private set
     var hasMore by mutableStateOf(false)
@@ -187,14 +198,14 @@ internal class SelectedDiscoveryController(
     private fun resetSelection(){
         cancel();attempted.clear();failedSections=emptySet();needsLoad=true
         sections=emptyList();presentation=HomePresentation(selectedId);hasMore=false
-        if(homeVisible&&selectedId.isNotBlank())startInitial() else persistCleanup()
+        if(homeVisible&&selectedId.isNotBlank())startInitial(DiscoveryLoadKind.Initial) else persistCleanup()
     }
     private fun switchTo(id:String){
         if(id==selectedId){
             persistChoice()
             // Choosing the same source after an empty/failing response is a
             // genuine explicit retry, not a no-op. A healthy cached page stays.
-            if(homeVisible&&!loading&&(presentation.rows.isEmpty()||hasFailures)){attempted.clear();failedSections=emptySet();startInitial(true)}
+            if(homeVisible&&!loading&&(presentation.rows.isEmpty()||hasFailures)){attempted.clear();failedSections=emptySet();startInitial(DiscoveryLoadKind.Retry,true)}
             return
         }
         selectedId=id;persistChoice();resetSelection()
@@ -218,15 +229,16 @@ internal class SelectedDiscoveryController(
         if(homeVisible==visible)return
         homeVisible=visible
         if(!visible){needsLoad=needsLoad||loading;cancel();persistCleanup()}
-        else if(needsLoad||sections.isEmpty()||sections.any{now()-it.updatedAt>=SELECTED_CACHE_FRESH})startInitial()
+        else if(needsLoad||sections.isEmpty()||sections.any{now()-it.updatedAt>=SELECTED_CACHE_FRESH})
+            startInitial(if(sections.isEmpty())DiscoveryLoadKind.Initial else DiscoveryLoadKind.Automatic)
     }
     private fun cancel(){
-        generation++;job?.cancel();job=null;cacheCleanup?.cancel();cacheCleanup=null;loading=false;loadingSection=null
+        generation++;job?.cancel();job=null;cacheCleanup?.cancel();cacheCleanup=null;loading=false;loadingSection=null;loadKind=null
     }
-    private fun launchFor(section:String?=null,block:suspend (Int)->Unit){
+    private fun launchFor(kind:DiscoveryLoadKind,section:String?=null,block:suspend (Int)->Unit){
         cancel()
         val gen=generation
-        loading=true;loadingSection=section
+        loading=true;loadingSection=section;loadKind=kind
         job=scope.launch {
             try{
                 restoreCache(gen)
@@ -235,11 +247,11 @@ internal class SelectedDiscoveryController(
                 publish(gen)
                 persist(gen)
             }finally{
-                if(generation==gen){loading=false;loadingSection=null}
+                if(generation==gen){loading=false;loadingSection=null;loadKind=null}
             }
         }
     }
-    private suspend fun collect(task:DiscoveryTask,gen:Int,force:Boolean=false){
+    private suspend fun collect(task:DiscoveryTask,gen:Int,force:Boolean=false,preserveLaterPages:Boolean=false){
         val id=task.id
         val prior=cache[id]
         if(task.page==1&&!force&&prior!=null&&valid(prior)&&now()-prior.section.updatedAt<SELECTED_CACHE_FRESH){
@@ -258,13 +270,19 @@ internal class SelectedDiscoveryController(
             }
             ensureGeneration(gen)
             if(task.provider.id==selectedId){attempted+=id;failedSections=failedSections-id}
-            val books=old+new
-            val next=task.rule?.let{discoveryCanRequestPage(task.provider,it,task.page+1)}==true &&
-                task.page<SELECTED_MAX_PAGES&&books.size<SELECTED_SECTION_BOOKS&&new.isNotEmpty()
+            // A return-time refresh must not discard already expanded later pages.
+            // Keep their existing entries, re-deduped by URL against the new first
+            // page. A fresh first page never fabricates additional page cursors.
+            val carried=prior?.takeIf{preserveLaterPages&&task.page==1&&it.section.page>1&&valid(it)}?.section
+            val books=if(carried==null)old+new else (new+carried.books).distinctBy{it.url}.take(SELECTED_SECTION_BOOKS)
+            val lastPage=carried?.page?:task.page
+            val next=task.rule?.let{discoveryCanRequestPage(task.provider,it,lastPage+1)}==true &&
+                lastPage<SELECTED_MAX_PAGES&&books.size<SELECTED_SECTION_BOOKS&&new.isNotEmpty()&&
+                (carried?.canLoadMore!=false)
             if(new.isNotEmpty()){
                 val fingerprint=fingerprints[task.provider.id]?:return
                 cache[id]=RecommendationCacheEntry(fingerprint,task.section().copy(books=books,updatedAt=now(),
-                    page=task.page,canLoadMore=next))
+                    page=lastPage,canLoadMore=next))
                 cacheRevision++
                 currentSession+=id
                 diagnostic(task,"成功 · ${new.size} 部漫画")
@@ -285,32 +303,36 @@ internal class SelectedDiscoveryController(
         currentCoroutineContext().ensureActive()
         if(gen!=generation)throw CancellationException("图源已切换")
     }
-    private suspend fun batch(feeds:List<DiscoveryTask>,gen:Int,force:Boolean=false){
+    private suspend fun batch(feeds:List<DiscoveryTask>,gen:Int,force:Boolean=false,preserveLaterPages:Boolean=false){
         for(chunk in feeds.chunked(3)){
-            coroutineScope{chunk.map{task->async{collect(task,gen,force)}}.awaitAll()}
+            coroutineScope{chunk.map{task->async{collect(task,gen,force,preserveLaterPages)}}.awaitAll()}
             // Publish at most once for a group of network results; write disk
             // only at the end of the request, not once per category.
             publish(gen)
         }
     }
-    private suspend fun firstBatch(p:Provider,gen:Int,force:Boolean){
-        batch(tasks(p).take(SELECTED_SECTION_BATCH),gen,force)
+    private suspend fun firstBatch(p:Provider,gen:Int,force:Boolean,refreshExisting:Boolean=false){
+        val plan=tasks(p)
+        // Any additional sections already exposed by paging also need expiry
+        // maintenance; otherwise one stale lower section forces endless returns.
+        val exposed=if(refreshExisting)plan.filter{it.id in cache}.take(SELECTED_CACHE_ROWS) else emptyList()
+        batch((plan.take(SELECTED_SECTION_BATCH)+exposed).distinctBy{it.id},gen,force,refreshExisting)
         // A recommendation feed must be real site-declared discovery.
         // The same source may still support ordinary search independently.
     }
-    private fun startInitial(force:Boolean=false){
+    private fun startInitial(kind:DiscoveryLoadKind,force:Boolean=false){
         val p=selected()?:return
         if(!homeVisible)return
         needsLoad=false
-        launchFor{gen->
+        launchFor(kind){gen->
             if(!force&&debounceMs>0)delay(debounceMs)
-            firstBatch(p,gen,force)
+            firstBatch(p,gen,force,refreshExisting=kind!=DiscoveryLoadKind.Retry)
         }
     }
     fun refresh(){
-        if(!homeVisible||loading)return
+        if(!homeVisible||manualRefreshing)return
         attempted.clear();failedSections=emptySet()
-        startInitial(true)
+        startInitial(DiscoveryLoadKind.Manual,true)
     }
     /** Explicit diagnostics retry may inspect a declared candidate without
      * changing the visible choice. It does not certify reading or expose it. */
@@ -318,14 +340,14 @@ internal class SelectedDiscoveryController(
         val p=candidates.firstOrNull{it.id==providerId}?:return
         if(loading)return
         if(providerId==selectedId){attempted.clear();failedSections=emptySet()}
-        launchFor{gen->firstBatch(p,gen,true)}
+        launchFor(DiscoveryLoadKind.Retry){gen->firstBatch(p,gen,true)}
     }
     fun loadMore(){
         val p=selected()?:return
         if(!homeVisible||loading)return
         val pending=tasks(p).filter{it.id !in attempted && it.id !in cache}.take(SELECTED_SECTION_BATCH)
         if(pending.isEmpty())return
-        launchFor{gen->batch(pending,gen)}
+        launchFor(DiscoveryLoadKind.MoreSections){gen->batch(pending,gen)}
     }
     fun loadMore(sectionId:String){
         val p=selected()?:return
@@ -335,6 +357,6 @@ internal class SelectedDiscoveryController(
         val task=tasks(p).firstOrNull{it.id==sectionId}?:return
         val page=section.page.coerceAtLeast(1)+1
         if(page>SELECTED_MAX_PAGES||task.rule?.let{discoveryCanRequestPage(p,it,page)}!=true)return
-        launchFor(sectionId){gen->collect(task.copy(page=page),gen)}
+        launchFor(DiscoveryLoadKind.MorePage,sectionId){gen->collect(task.copy(page=page),gen)}
     }
 }

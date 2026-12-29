@@ -20,6 +20,28 @@ class GlobalSettings43DeviceTest {
         }while(System.currentTimeMillis()<deadline)
         fail("global reading preference did not take effect")
     }
+    @Test fun globalReaderModeBackgroundOrientationPersistWithoutRotatingSettings(){
+        ActivityScenario.launch(Main::class.java).use{scenario->
+            waitFor(scenario){it.lib.ready}
+            var oldProfile=ReaderProfile()
+            try{
+                scenario.onActivity{host->
+                    oldProfile=readerState(host.lib).profile
+                    host.lib.go(Screen.Settings)
+                    changeReaderProfile(host.lib){it.copy(mode=2,background=1,orientation=2)}
+                    assertEquals(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,host.requestedOrientation)
+                }
+                scenario.recreate()
+                waitFor(scenario){host->
+                    val profile=readerState(host.lib).profile
+                    host.lib.ready&&profile.mode==2&&profile.background==1&&profile.orientation==2&&
+                        host.requestedOrientation==android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }
+            }finally{
+                scenario.onActivity{host->changeReaderProfile(host.lib){oldProfile}}
+            }
+        }
+    }
     @Test fun readingStatusBarAndAwakeRespectGlobalSwitchesAndPersist(){
         ActivityScenario.launch(Main::class.java).use { scenario->
             waitFor(scenario){it.lib.ready}

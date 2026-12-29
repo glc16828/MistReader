@@ -253,7 +253,14 @@ class Main : ComponentActivity() {
             }
             // Android's default stretch effect can redraw captured glass layers on every
             // edge frame. Keep ordinary page/navigation motion, but remove edge stretch.
-            CompositionLocalProvider(ReduceMotion provides reduced, FeedbackEnabled provides lib.touch, LocalOverscrollConfiguration provides null) {
+            CompositionLocalProvider(
+                ReduceMotion provides reduced, FeedbackEnabled provides lib.touch,
+                LocalOverscrollConfiguration provides null,
+                LocalPanelHostBars provides PanelHostBars(
+                    statusVisible = lib.screen != Screen.Reader || lib.readerShowStatusBar,
+                    navigationVisible = lib.screen != Screen.Reader,
+                ),
+            ) {
                 MaterialTheme(colorScheme = colors) { Root(lib) }
             }
         }
