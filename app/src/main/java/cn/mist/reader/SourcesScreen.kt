@@ -851,7 +851,7 @@ private fun SourceListRow(
                 onLongClickLabel="选择图源",onClick=onTap,onLongClick=onLongPress)
             .semantics{
                 if(selecting)selected=checked
-                stateDescription=condition.title+(if(p.active)"，已启用" else "，已停用")+(if(pinned)"，已置顶"else"")
+                stateDescription=condition.title+(if(p.active)"，已启用" else "，已停用")+(if(pinned)"，已置顶" else "")
             }
             .heightIn(min=62.dp).padding(horizontal=12.dp,vertical=8.dp),
             verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(9.dp)){

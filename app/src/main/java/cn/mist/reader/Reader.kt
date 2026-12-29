@@ -894,7 +894,7 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean,tools:Boo
                             TextButton(onClick={if(l.part<l.chapters.lastIndex)advanceChapter()else l.back()},
                                 enabled=!l.busy,
                                 colors=ButtonDefaults.textButtonColors(contentColor=fadeText)) {
-                                Text(if(l.part<l.chapters.lastIndex)"下一话"else "已读完 · 返回目录")
+                                Text(if(l.part<l.chapters.lastIndex)"下一话" else "已读完 · 返回目录")
                             }
                         }
                     }
