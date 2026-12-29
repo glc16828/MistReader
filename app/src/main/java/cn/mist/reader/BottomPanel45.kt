@@ -1,16 +1,7 @@
 package cn.mist.reader
 
-import android.app.Activity
-import android.content.Context
-import android.content.ContextWrapper
 import android.view.HapticFeedbackConstants
-import android.view.Window
-import android.view.WindowInsets as PlatformInsets
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.EnterTransition
-import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.slideInVertically
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
@@ -18,6 +9,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -32,77 +24,129 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
-import androidx.compose.ui.window.DialogWindowProvider
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 
-/** App route's intended bar visibility, also propagated to a nested panel.
- * Never infer a hidden/visible bar from the new dialog before it is laid out. */
-internal data class PanelHostBars(val statusVisible: Boolean, val navigationVisible: Boolean)
-internal val LocalPanelHostBars = staticCompositionLocalOf<PanelHostBars?> { null }
+private data class PanelRequest(
+    val title: String,
+    val close: () -> Unit,
+    val containerColor: Color?,
+    val contentColor: Color?,
+    val colorScheme: ColorScheme?,
+    val scrollBody: Boolean,
+    val footer: (@Composable ColumnScope.() -> Unit)?,
+    val body: @Composable ColumnScope.() -> Unit,
+    // Reader uses its neutral dark theme and source screens have their own
+    // haptics scope. Preserve the caller's locals even when hosted above Root.
+    val locals: CompositionLocalContext,
+)
 
-private fun Context.panelActivity(): Activity? {
-    var context = this
-    while (true) {
-        if (context is Activity) return context
-        if (context !is ContextWrapper || context.baseContext === context) return null
-        context = context.baseContext
+private class PanelEntry(val request: State<PanelRequest>, val parent: PanelEntry?) {
+    fun descendsFrom(other: PanelEntry): Boolean {
+        var ancestor = parent
+        while (ancestor != null) {
+            if (ancestor === other) return true
+            ancestor = ancestor.parent
+        }
+        return false
     }
 }
 
-private fun Window.applyPanelChrome(statusVisible: Boolean, navigationVisible: Boolean,
-                                    statusDarkIcons: Boolean, navigationDarkIcons: Boolean) {
-    // Dialog uses its own Window, not Main's Window. Without explicit chrome,
-    // a light status bar background/theme can receive white icon defaults.
-    WindowCompat.setDecorFitsSystemWindows(this, false)
-    statusBarColor = android.graphics.Color.TRANSPARENT
-    navigationBarColor = android.graphics.Color.TRANSPARENT
-    isStatusBarContrastEnforced = false
-    isNavigationBarContrastEnforced = false
-    setDimAmount(0f)
-    val controller = WindowCompat.getInsetsController(this, decorView)
-    controller.isAppearanceLightStatusBars = statusDarkIcons
-    controller.isAppearanceLightNavigationBars = navigationDarkIcons
-    if (!statusVisible || !navigationVisible) {
-        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-    } else controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
-    if (statusVisible) controller.show(WindowInsetsCompat.Type.statusBars())
-    else controller.hide(WindowInsetsCompat.Type.statusBars())
-    if (navigationVisible) controller.show(WindowInsetsCompat.Type.navigationBars())
-    else controller.hide(WindowInsetsCompat.Type.navigationBars())
+private class PanelCoordinator {
+    val entries = mutableStateListOf<PanelEntry>()
+    fun register(entry: PanelEntry) {
+        if (entry.parent == null || entry.parent in entries) entries.add(entry)
+    }
+    fun unregister(entry: PanelEntry) {
+        // A route can disappear while one of its nested choice sheets is open.
+        // Remove both atomically; never leave a stale nested panel over a new route.
+        entries.removeAll { it === entry || it.descendsFrom(entry) }
+    }
+}
+
+private val LocalPanelCoordinator = staticCompositionLocalOf<PanelCoordinator?> { null }
+private val LocalPanelParent = staticCompositionLocalOf<PanelEntry?> { null }
+
+/**
+ * One activity-root popup layer instead of a second Window/Compose Dialog.
+ * The old full-screen Dialog had independent size/inset and pointer routing
+ * on recent Android releases. In this host the sheet's actual visible
+ * viewport, touch coordinates, keyboard and underlying page share one
+ * layout tree, and the sheet is a sibling of (never a child of) root scroll.
+ */
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+internal fun PanelOverlayHost(content: @Composable () -> Unit) {
+    val coordinator = remember { PanelCoordinator() }
+    val entries = coordinator.entries.toList()
+    val active = entries.lastOrNull()
+    val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val previous = remember { arrayOfNulls<PanelEntry>(1) }
+    LaunchedEffect(active) {
+        // Actions can close a sheet directly, not just through its close button.
+        // Do not retain focus/keyboard from a dismissed or covered sheet.
+        if (active != null || previous[0] != null) {
+            focus.clearFocus(force = true)
+            keyboard?.hide()
+        }
+        previous[0] = active
+    }
+
+    CompositionLocalProvider(LocalPanelCoordinator provides coordinator, LocalPanelParent provides null) {
+        Box(Modifier.fillMaxSize().testTag("panel-host")) {
+            Box(Modifier.fillMaxSize().then(
+                if (active == null) Modifier
+                else Modifier.clearAndSetSemantics { }
+                    .focusProperties { enter = { FocusRequester.Cancel } }
+                    .focusGroup()
+            )) { content() }
+            // Retain covered panels in composition (their search/scroll state
+            // must survive closing a nested chooser); only the top can receive
+            // back, accessibility focus, scrim clicks or handle drag.
+            for (entry in entries) key(entry) {
+                val request = entry.request.value
+                CompositionLocalProvider(request.locals) {
+                    CompositionLocalProvider(LocalPanelParent provides entry) {
+                        PanelLayer(request, entry === active)
+                    }
+                }
+            }
+        }
+    }
 }
 
 /**
- * Detached, bounded secondary sheet. The one scroller belongs only to the
- * body (or to an explicitly scrollable caller). Header and optional action
- * footer are measured before the weighted body, so a large list, the IME,
- * landscape, or a large font cannot push primary buttons below the window.
- * Only the handle owns a dismiss gesture; list overscroll isn't intercepted.
- *
- * A lazy list/grid or custom scrollable child must use scrollBody=false,
- * since nesting a lazy vertical list in an unbounded outer scroll is invalid.
- * Use footer for fixed confirmation/save/cancel actions after long content.
+ * Declare a sheet at its logical call site; render it through PanelOverlayHost.
+ * [scrollBody] false means caller supplies its own bounded LazyColumn/grid or
+ * other scroller, never nested inside an unbounded outer vertical scroll.
+ * Use [footer] for confirmation/save/cancel buttons that must stay visible.
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun Panel(
     title: String,
@@ -114,186 +158,223 @@ fun Panel(
     footer: (@Composable ColumnScope.() -> Unit)? = null,
     body: @Composable ColumnScope.() -> Unit,
 ) {
+    val coordinator = checkNotNull(LocalPanelCoordinator.current) { "Panel requires PanelOverlayHost" }
+    val parent = LocalPanelParent.current
+    val request = rememberUpdatedState(
+        PanelRequest(title, close, containerColor, contentColor, colorScheme, scrollBody,
+            footer, body, currentCompositionLocalContext)
+    )
+    val entry = remember(coordinator, parent) { PanelEntry(request, parent) }
+    DisposableEffect(coordinator, entry) {
+        coordinator.register(entry)
+        onDispose { coordinator.unregister(entry) }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
+@Composable
+private fun PanelLayer(request: PanelRequest, active: Boolean) {
     val feedback = FeedbackEnabled.current
-    val ownerView = LocalView.current
     val reduced = ReduceMotion.current
-    val latestClose by rememberUpdatedState(close)
-    val ownerDialogWindow = (ownerView.parent as? DialogWindowProvider)?.window
-    val ownerWindow = ownerDialogWindow ?: ownerView.context.panelActivity()?.window
-    val hostBars = LocalPanelHostBars.current
-    val ownerInsets = ownerView.rootWindowInsets
-    val statusVisible = hostBars?.statusVisible ?: ownerInsets?.isVisible(PlatformInsets.Type.statusBars()) ?: true
-    val navigationVisible = hostBars?.navigationVisible ?: ownerInsets?.isVisible(PlatformInsets.Type.navigationBars()) ?: true
-    // The status bar lies over the underlying page and dim layer, not the
-    // reader panel's color scheme. Preserve the owning window's contrast.
-    val fallbackDarkIcons = MaterialTheme.colorScheme.background.luminance() > .55f
-    val ownerController = ownerWindow?.let { WindowCompat.getInsetsController(it, it.decorView) }
-    // A regular app page has a known theme background. For immersive reader
-    // pages or a nested dialog, use the live owner's contrast instead.
-    val inheritContrast = ownerDialogWindow != null || hostBars?.navigationVisible == false
-    val statusDarkIcons = if (inheritContrast)
-        ownerController?.isAppearanceLightStatusBars ?: fallbackDarkIcons else fallbackDarkIcons
-    val navigationDarkIcons = if (inheritContrast)
-        ownerController?.isAppearanceLightNavigationBars ?: fallbackDarkIcons else fallbackDarkIcons
-
-    Dialog(
-        onDismissRequest = { latestClose() },
-        properties = DialogProperties(
-            dismissOnBackPress = true,
-            dismissOnClickOutside = false, // Explicit scrim; full-window Dialog.
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false,
-        ),
-    ) {
-        val view = LocalView.current
-        val window = (view.parent as? DialogWindowProvider)?.window
-        fun dismissWithFeedback() {
-            if (feedback) view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-            latestClose()
-        }
-        SideEffect { view.isHapticFeedbackEnabled = feedback }
-        // Apply only when the target chrome changes. Reassert after the Dialog
-        // gains focus: Dialog's own Window setup runs before these preferences.
-        LaunchedEffect(window, statusVisible, navigationVisible, statusDarkIcons, navigationDarkIcons) {
-            window?.applyPanelChrome(statusVisible, navigationVisible, statusDarkIcons, navigationDarkIcons)
+    val view = LocalView.current
+    val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val inputMode = LocalInputModeManager.current
+    val latestClose by rememberUpdatedState(request.close)
+    val closeFocus = remember { FocusRequester() }
+    fun dismiss() {
+        if (!active) return
+        if (feedback) view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        focus.clearFocus(force = true)
+        keyboard?.hide()
+        latestClose()
+    }
+    BackHandler(enabled = active) { dismiss() }
+    LaunchedEffect(active) {
+        // In touch mode avoid stealing focus from a subsequently tapped field.
+        // With hardware keyboard navigation start inside the modal and trap exit.
+        if (active && inputMode.inputMode == InputMode.Keyboard) {
             withFrameNanos { }
-            window?.applyPanelChrome(statusVisible, navigationVisible, statusDarkIcons, navigationDarkIcons)
+            closeFocus.requestFocus()
         }
-        MaterialTheme(colorScheme = colorScheme ?: MaterialTheme.colorScheme) {
-            StaticGlass {
-                val interaction = remember { MutableInteractionSource() }
-                val threshold = with(LocalDensity.current) { 72.dp.toPx() }
-                val gesture = remember(threshold) { PanelHandleDrag45(threshold) }
-                var dragOffset by remember { mutableFloatStateOf(0f) }
-                var dragging by remember { mutableStateOf(false) }
-                val translation by animateFloatAsState(
-                    dragOffset,
-                    if (reduced || dragging) snap() else spring(.96f, 560f),
-                    label = "面板拖拽返回",
-                )
-                var entered by remember { mutableStateOf(reduced) }
-                LaunchedEffect(Unit) { entered = true }
+    }
 
-                Box(Modifier.fillMaxSize()) {
-                    // A sibling scrim, not a clickable ancestor: list and
-                    // panel input cannot bubble into outside-dismiss actions.
-                    Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = .34f))
-                        .clickable(interactionSource = interaction, indication = null) {
-                            dismissWithFeedback()
-                        }.semantics { contentDescription = "关闭面板" })
-                    // Measure in the dialog's ACTUAL remaining viewport, not
-                    // the Activity's configured screen height. Union all
-                    // system and IME insets once so they are never double-
-                    // counted; reserve the transient navigation gesture area
-                    // even for immersive reader sheets.
-                    val safe = WindowInsets.safeDrawing.union(WindowInsets.ime)
-                        .union(WindowInsets.navigationBarsIgnoringVisibility)
-                        .union(WindowInsets.statusBarsIgnoringVisibility)
-                    BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(safe).clipToBounds()) {
-                        val topGap = if (maxHeight >= 200.dp) 12.dp else 0.dp
-                        val maxPanelHeight = (maxHeight - topGap).coerceAtLeast(0.dp)
-                        val compact = maxPanelHeight < 240.dp
-                        val handleHeight = if (compact) 18.dp else 32.dp
-                        val bottomPadding = if (compact) 5.dp else 14.dp
-                        AnimatedVisibility(
-                            visible = entered,
-                            modifier = Modifier.align(Alignment.BottomCenter),
-                            enter = if (reduced) EnterTransition.None else slideInVertically(
-                                animationSpec = tween(220), initialOffsetY = { it },
-                            ) + fadeIn(tween(170)),
-                            exit = ExitTransition.None,
-                        ) {
-                            val shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp,
-                                bottomStart = 24.dp, bottomEnd = 24.dp)
-                            Surface(
-                                modifier = Modifier.widthIn(max = 640.dp).fillMaxWidth()
-                                    .heightIn(max = maxPanelHeight)
-                                    .testTag("panel-surface")
-                                    .graphicsLayer { translationY = translation }
-                                    // Inert panel areas also block hits to the sibling scrim.
-                                    // Never consume here: interactive children own their input.
-                                    .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } },
-                                color = containerColor ?: MaterialTheme.colorScheme.surface.copy(alpha = .98f),
-                                contentColor = contentColor ?: MaterialTheme.colorScheme.onSurface,
-                                tonalElevation = 0.dp,
-                                shape = shape,
-                                border = if (containerColor == null) null else BorderStroke(
-                                    .6.dp, (contentColor ?: MaterialTheme.colorScheme.onSurface).copy(alpha = .18f),
-                                ),
-                            ) {
-                                Column(Modifier.fillMaxWidth().padding(bottom = bottomPadding)) {
-                                    Box(
-                                        Modifier.fillMaxWidth().height(handleHeight)
-                                            .pointerInput(gesture) {
-                                                detectVerticalDragGestures(
-                                                    onDragStart = {
-                                                        gesture.start()
-                                                        dragOffset = 0f
-                                                        dragging = true
-                                                    },
-                                                    onDragCancel = {
-                                                        gesture.end(cancelled = true)
-                                                        dragging = false
-                                                        dragOffset = 0f
-                                                    },
-                                                    onDragEnd = {
-                                                        val shouldDismiss = gesture.end()
-                                                        dragging = false
-                                                        dragOffset = 0f
-                                                        if (shouldDismiss) dismissWithFeedback()
-                                                    },
-                                                    onVerticalDrag = { change, amount ->
-                                                        change.consume()
-                                                        dragOffset = gesture.move(amount)
-                                                    },
-                                                )
-                                            }
-                                            .semantics { contentDescription = "下滑关闭" },
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Box(
-                                            Modifier.width(34.dp).height(4.dp)
-                                                .clip(RoundedCornerShape(2.dp))
-                                                .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .55f)),
-                                        )
-                                    }
-                                    Row(inset.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                        Text(
-                                            title,
-                                            Modifier.weight(1f),
-                                            fontSize = if (compact) 18.sp else 20.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        Tool(Icons.Rounded.Close, "关闭", action = ::dismissWithFeedback)
-                                    }
-                                    // Column measures non-weight children (header and footer)
-                                    // first. The scrolling interior gets only the leftover
-                                    // finite height. fill=false retains compact short panels.
-                                    Column(
-                                        Modifier.weight(1f, fill = false).fillMaxWidth()
-                                            .testTag("panel-body")
-                                            .padding(horizontal = 19.dp)
-                                            .then(if (scrollBody) Modifier.verticalScroll(rememberScrollState()) else Modifier),
-                                        content = body,
-                                    )
-                                    if (footer != null) {
-                                        // A footer should usually be only one or two
-                                        // controls. In an extreme low letterboxed
-                                        // viewport it remains scrollable rather than cut off.
-                                        Column(Modifier.fillMaxWidth().testTag("panel-footer")
-                                            .padding(horizontal = 19.dp)
-                                            .heightIn(max = (maxPanelHeight - handleHeight - 44.dp - bottomPadding)
-                                                .coerceAtLeast(0.dp))
-                                            .verticalScroll(rememberScrollState()), content = footer)
-                                    }
-                                }
+    MaterialTheme(colorScheme = request.colorScheme ?: MaterialTheme.colorScheme) {
+        StaticGlass {
+            val interaction = remember { MutableInteractionSource() }
+            val threshold = with(LocalDensity.current) { 72.dp.toPx() }
+            val gesture = remember(threshold) { PanelHandleDrag45(threshold) }
+            var dragOffset by remember { mutableFloatStateOf(0f) }
+            var dragging by remember { mutableStateOf(false) }
+            val translation by animateFloatAsState(dragOffset,
+                if (reduced || dragging) snap() else spring(.96f, 560f),
+                label = "面板拖拽返回")
+            var entered by remember { mutableStateOf(reduced) }
+            LaunchedEffect(Unit) { entered = true }
+            val opacity by animateFloatAsState(if (entered) 1f else 0f,
+                if (reduced) snap() else tween(140), label = "面板淡入")
+
+            Box(Modifier.fillMaxSize().then(
+                if (active) Modifier
+                else Modifier.clearAndSetSemantics { }
+                    .focusProperties { enter = { FocusRequester.Cancel } }
+                    .focusGroup()
+            )) {
+                // A sibling scrim, not a gesture modifier on the panel parent.
+                // It covers the full real activity (including screen gutters).
+                Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = .34f))
+                    .focusProperties { canFocus = false }
+                    .clickable(interactionSource = interaction, indication = null, enabled = active) {
+                        dismiss()
+                    }
+                    .semantics { contentDescription = "关闭面板" }
+                    .testTag("panel-scrim"))
+                // The host is outside page safeDrawingPadding. Apply one union
+                // here; actual window/IME constraints decide the body's size.
+                // During immersive reading reserve transient bar gesture area
+                // too, to prevent the last row from lying behind system UI.
+                val safe = WindowInsets.safeDrawing.union(WindowInsets.ime)
+                    .union(WindowInsets.navigationBarsIgnoringVisibility)
+                    .union(WindowInsets.statusBarsIgnoringVisibility)
+                BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(safe)
+                    .clipToBounds().testTag(if (active) "panel-viewport" else "covered-panel-viewport")) {
+                    val topGap = if (maxHeight >= 220.dp) 12.dp else 0.dp
+                    val maxPanelHeight = (maxHeight - topGap).coerceAtLeast(0.dp)
+                    val compact = maxPanelHeight < 240.dp
+                    val handleHeight = if (compact) 16.dp else 30.dp
+                    val bottomPadding = if (compact) 4.dp else 12.dp
+                    val shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp,
+                        bottomStart = 24.dp, bottomEnd = 24.dp)
+                    Surface(
+                        modifier = Modifier.align(Alignment.BottomCenter).widthIn(max = 640.dp)
+                            .fillMaxWidth().heightIn(max = maxPanelHeight)
+                            .testTag(if (active) "panel-surface" else "covered-panel-surface")
+                            .semantics { if (active) paneTitle = request.title }
+                            .focusProperties { exit = { FocusRequester.Cancel } }
+                            .focusGroup()
+                            // No sliding entrance/ancestor hit filter. Displayed
+                            // bounds and gesture hit bounds match from opening.
+                            // Only explicit handle drag applies a translation.
+                            .graphicsLayer { translationY = translation; alpha = opacity },
+                        color = request.containerColor ?: MaterialTheme.colorScheme.surface.copy(alpha = .98f),
+                        contentColor = request.contentColor ?: MaterialTheme.colorScheme.onSurface,
+                        tonalElevation = 0.dp,
+                        shape = shape,
+                        border = if (request.containerColor == null) null else BorderStroke(
+                            .6.dp, (request.contentColor ?: MaterialTheme.colorScheme.onSurface).copy(alpha = .18f)
+                        ),
+                    ) {
+                        val actions = request.footer
+                        val footerContent: (@Composable () -> Unit)? = if (actions == null) null else {
+                            {
+                                Column(Modifier.fillMaxWidth().clipToBounds().testTag("panel-footer")
+                                    .padding(horizontal = 19.dp)
+                                    .verticalScroll(rememberScrollState()), content = actions)
                             }
                         }
+                        PanelLanes(
+                            modifier = Modifier.fillMaxWidth().padding(bottom = bottomPadding),
+                            header = {
+                                Column(Modifier.fillMaxWidth().testTag("panel-header")) {
+                                    Box(Modifier.fillMaxWidth().height(handleHeight)
+                                        .pointerInput(gesture, active) {
+                                            if (!active) return@pointerInput
+                                            detectVerticalDragGestures(
+                                                onDragStart = {
+                                                    gesture.start()
+                                                    dragOffset = 0f
+                                                    dragging = true
+                                                },
+                                                onDragCancel = {
+                                                    gesture.end(cancelled = true)
+                                                    dragging = false
+                                                    dragOffset = 0f
+                                                },
+                                                onDragEnd = {
+                                                    val shouldDismiss = gesture.end()
+                                                    dragging = false
+                                                    dragOffset = 0f
+                                                    if (shouldDismiss) dismiss()
+                                                },
+                                                onVerticalDrag = { change, amount ->
+                                                    change.consume()
+                                                    dragOffset = gesture.move(amount)
+                                                },
+                                            )
+                                        }.semantics { contentDescription = "下滑关闭" },
+                                        contentAlignment = Alignment.Center) {
+                                        Box(Modifier.width(34.dp).height(4.dp)
+                                            .clip(RoundedCornerShape(2.dp))
+                                            .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .55f)))
+                                    }
+                                    Row(inset.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                        Text(request.title, Modifier.weight(1f),
+                                            fontSize = if (compact) 18.sp else 20.sp,
+                                            fontWeight = FontWeight.Bold, maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis)
+                                        Tool(Icons.Rounded.Close, "关闭",
+                                            mod = Modifier.focusRequester(closeFocus), action = ::dismiss)
+                                    }
+                                }
+                            },
+                            body = {
+                                // A single scroller, measured against the exact
+                                // remaining finite lane. Its tail padding is
+                                // inside the scroll, so the final row clears the
+                                // rounded edge rather than ending under it.
+                                Column(Modifier.fillMaxWidth().clipToBounds().testTag("panel-body")
+                                    .padding(horizontal = 19.dp)
+                                    .then(if (request.scrollBody) Modifier.verticalScroll(rememberScrollState()) else Modifier)
+                                    .padding(bottom = if (compact) 6.dp else 12.dp),
+                                    content = request.body)
+                            },
+                            footer = footerContent,
+                        )
                     }
                 }
             }
+        }
+    }
+}
+
+/**
+ * Measure fixed header/footer first, then the actual bounded scroll body.
+ * Unlike nested Column weights/heightIn inside a second Window, this
+ * explicitly reserves a body lane even in a short keyboard viewport.
+ * The whole sheet wraps compact content, and never exceeds the provided
+ * height. Large footer content can itself scroll in extreme short windows.
+ */
+@Composable
+private fun PanelLanes(
+    modifier: Modifier,
+    header: @Composable () -> Unit,
+    body: @Composable () -> Unit,
+    footer: (@Composable () -> Unit)?,
+) {
+    Layout(
+        modifier = modifier,
+        content = {
+            Box(Modifier.fillMaxWidth()) { header() }
+            Box(Modifier.fillMaxWidth()) { body() }
+            if (footer != null) Box(Modifier.fillMaxWidth()) { footer() }
+        },
+    ) { measurables, constraints ->
+        require(constraints.hasBoundedHeight && constraints.hasBoundedWidth) { "Panel host must provide a viewport" }
+        val width = constraints.maxWidth
+        val available = constraints.maxHeight
+        fun lane(height: Int) = Constraints(minWidth = width, maxWidth = width,
+            minHeight = 0, maxHeight = height.coerceAtLeast(0))
+        val head = measurables[0].measure(lane(available))
+        val remaining = (available - head.height).coerceAtLeast(0)
+        val minBody = minOf(44.dp.roundToPx(), remaining / 3)
+        val foot = if (measurables.size == 3) measurables[2].measure(lane(remaining - minBody)) else null
+        val middle = measurables[1].measure(lane(remaining - (foot?.height ?: 0)))
+        val height = (head.height + middle.height + (foot?.height ?: 0))
+            .coerceIn(constraints.minHeight, available)
+        layout(width, height) {
+            head.placeRelative(0, 0)
+            middle.placeRelative(0, head.height)
+            foot?.placeRelative(0, head.height + middle.height)
         }
     }
 }

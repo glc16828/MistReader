@@ -40,6 +40,7 @@ import androidx.compose.ui.input.key.*
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
@@ -1081,23 +1082,30 @@ private fun ReaderBottomAction(label:String,modifier:Modifier=Modifier,active:Bo
     }
 }
 
-/** Outline-only orientation glyph, no dependency on palette or platform icon. */
+/** One rounded handset and a single curved arrow, matching the brightness
+ * glyph's stroke weight. Changing orientation rotates only the handset. */
 @Composable
 private fun ReaderOrientationSymbol(orientation:Int,tint:Color){
+    val reduced=ReduceMotion.current
+    val angle by animateFloatAsState(if(orientation==2)90f else 0f,
+        if(reduced)snap() else spring(.92f,500f),label="屏幕方向")
     Canvas(Modifier.size(24.dp)){
         val u=size.minDimension/24f
-        val stroke=1.6f*u
-        val horizontal=orientation==2
-        val w=(if(horizontal)17f else 11f)*u
-        val h=(if(horizontal)11f else 17f)*u
-        drawRoundRect(tint,topLeft=Offset(center.x-w/2,center.y-h/2),
-            size=androidx.compose.ui.geometry.Size(w,h),
-            cornerRadius=androidx.compose.ui.geometry.CornerRadius(2f*u),style=Stroke(stroke))
-        if(orientation==0){
-            drawArc(tint,200f,112f,false,Offset(2*u,2*u),androidx.compose.ui.geometry.Size(20*u,20*u),
-                style=Stroke(stroke,cap=StrokeCap.Round))
-            drawLine(tint,Offset(19*u,4*u),Offset(21*u,8*u),stroke,StrokeCap.Round)
+        val pen=1.65f*u
+        val handset=Offset(11*u,13*u)
+        rotate(angle,pivot=handset){
+            drawRoundRect(tint,topLeft=Offset(6*u,5.5f*u),
+                size=androidx.compose.ui.geometry.Size(10*u,15*u),
+                cornerRadius=androidx.compose.ui.geometry.CornerRadius(2.1f*u),style=Stroke(pen))
+            drawLine(tint,Offset(10*u,18.3f*u),Offset(12*u,18.3f*u),pen*.85f,StrokeCap.Round)
         }
+        val arrow=Path().apply{
+            moveTo(12.5f*u,2.4f*u)
+            cubicTo(17.4f*u,1.9f*u,21.3f*u,5.3f*u,21.4f*u,10.2f*u)
+        }
+        drawPath(arrow,tint,style=Stroke(pen,cap=StrokeCap.Round))
+        drawLine(tint,Offset(18.4f*u,7.9f*u),Offset(21.4f*u,10.6f*u),pen,StrokeCap.Round)
+        drawLine(tint,Offset(21.4f*u,10.6f*u),Offset(23*u,7.1f*u),pen,StrokeCap.Round)
     }
 }
 

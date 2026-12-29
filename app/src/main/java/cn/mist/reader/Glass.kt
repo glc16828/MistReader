@@ -286,10 +286,17 @@ fun LiquidSwitch(checked:Boolean, change:(Boolean)->Unit, enabled:Boolean=true, 
     val stretch by animateFloatAsState(if(!reduced&&(pressed||drag!=null))1.16f else 1f,
         if(reduced)snap() else spring(.91f,590f),label="开关按压")
     val primary=MaterialTheme.colorScheme.primary
-    val track=lerp(MaterialTheme.colorScheme.surfaceVariant,primary,x)
+    // A white theme accent on a white thumb loses the visual state. Neutral
+    // silver preserves the dark reader's independent palette and thumb contrast.
+    val paleAccent=primary.luminance()>.82f
+    val onTrack=if(paleAccent)Color(0xff85868c) else primary
+    val offTrack=MaterialTheme.colorScheme.surfaceVariant
+    val track=lerp(offTrack,onTrack,x)
+    val thumbTop=lerp(Color(0xffdedee2),Color.White,x)
+    val thumbBottom=lerp(Color(0xffc7c8cd),Color(0xffefedf0),x)
     val shape=RoundedCornerShape(20.dp)
     Box(
-        Modifier.size(56.dp,34.dp).clip(shape).background(track.copy(alpha=if(enabled) 1f else .40f))
+        Modifier.size(50.dp,30.dp).clip(shape).background(track.copy(alpha=if(enabled) 1f else .40f))
             .then(if(interactive&&enabled) Modifier.pointerInput(Unit){
                 detectHorizontalDragGestures(
                     onDragStart={drag=x},
@@ -297,7 +304,7 @@ fun LiquidSwitch(checked:Boolean, change:(Boolean)->Unit, enabled:Boolean=true, 
                     onDragEnd={val result=x>.5f;commit(result);drag=null}
                 ){event,delta->
                     event.consume()
-                    x=(x+delta/(size.width*(22f/56f)).coerceAtLeast(1f)).coerceIn(0f,1f)
+                    x=(x+delta/(size.width*(20f/50f)).coerceAtLeast(1f)).coerceIn(0f,1f)
                     drag=x
                 }
             } else Modifier)
@@ -307,10 +314,10 @@ fun LiquidSwitch(checked:Boolean, change:(Boolean)->Unit, enabled:Boolean=true, 
             ) else Modifier),
         contentAlignment=Alignment.CenterStart,
     ) {
-        Box(Modifier.offset(x=3.dp+22.dp*x).size(28.dp).graphicsLayer {
+        Box(Modifier.offset(x=3.dp+20.dp*x).size(24.dp).graphicsLayer {
             scaleX=stretch; scaleY=2f-stretch
         }.shadow(3.dp,CircleShape).clip(CircleShape)
-            .background(Brush.verticalGradient(listOf(Color.White,Color(0xffefedf0)))))
+            .background(Brush.verticalGradient(listOf(thumbTop,thumbBottom))))
     }
 }
 

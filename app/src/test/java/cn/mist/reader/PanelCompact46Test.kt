@@ -37,6 +37,7 @@ class PanelCompact46Test {
             var shown by remember { mutableStateOf(true) }
             MaterialTheme(colorScheme = lightColorScheme()) {
                 CompositionLocalProvider(ReduceMotion provides true) {
+                    PanelOverlayHost {
                     if (shown) Panel(
                         "所选图源 · 20",
                         { shown = false },
@@ -51,6 +52,7 @@ class PanelCompact46Test {
                             Text("批量操作 $it", Modifier.fillMaxWidth().height(53.dp))
                         }
                     } else Text("处理完毕")
+                    }
                 }
             }
         }
@@ -78,6 +80,7 @@ class PanelCompact46Test {
         ui.setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 CompositionLocalProvider(ReduceMotion provides true) {
+                    PanelOverlayHost {
                     Panel("章节列表", {}, scrollBody = false, footer = {
                         Button(onClick = {}, modifier = Modifier.fillMaxWidth()) { Text("确认章节") }
                     }) {
@@ -86,6 +89,7 @@ class PanelCompact46Test {
                                 Text("第 $it 话", Modifier.fillMaxWidth().heightIn(min = 48.dp))
                             }
                         }
+                    }
                     }
                 }
             }

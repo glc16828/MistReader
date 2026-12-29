@@ -352,23 +352,8 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
     if(showSubscriptions)Panel("图源订阅",{showSubscriptions=false}){
         SourceSubscriptionManagement(l)
     }
-    if(showCategories)Panel("分类",{showCategories=false},scrollBody=false){
-        LazyColumn(Modifier.fillMaxWidth().heightIn(max=500.dp),verticalArrangement=Arrangement.spacedBy(3.dp)){
-            item(key="all"){CategoryMenuRow("全部",allIds.size,statusFilter==null&&groupFilter==null){chooseCategory(null,null)}}
-            items(listOf(SourceHealthTone.Green,SourceHealthTone.Yellow,SourceHealthTone.Red,SourceHealthTone.Gray),key={it.name}){tone->
-                CategoryMenuRow(toneTitle(tone),counts[tone]?:0,statusFilter==tone){chooseCategory(tone,null)}
-            }
-            if(groups.isNotEmpty()){
-                item(key="custom-groups-heading"){
-                    HorizontalDivider(Modifier.padding(vertical=5.dp),color=MaterialTheme.colorScheme.outlineVariant.copy(.4f))
-                    Text("自定义分组",fontSize=12.sp,color=mute,modifier=Modifier.padding(horizontal=6.dp,vertical=3.dp))
-                }
-                items(groups,key={"group:$it"}){group->
-                    CategoryMenuRow(group,groupCounts[group]?:0,groupFilter==group){chooseCategory(null,group)}
-                }
-            }
-        }
-    }
+    if(showCategories)SourceCategoriesPanel(allIds.size,counts,groups,groupCounts,statusFilter,groupFilter,
+        close={showCategories=false},choose=::chooseCategory)
     if(showBatch)Panel("所选图源 · ${selected.size}",{showBatch=false}){
         Column(verticalArrangement=Arrangement.spacedBy(3.dp)){
             ListMenuRow("校验所选",enabled=l.ready&&selected.isNotEmpty()){
@@ -490,6 +475,31 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
     detail?.takeIf{manualCheckIds==null}?.let{p->
         if(detailRules)SourceDetail(l,p,{detailRules=false},onTest={requestValidation(setOf(p.id))},onDelete={detailId=null;deleteConfirm=setOf(p.id)})
         else SourceBrowse(l,p,{detailId=null},{detailRules=true},{detailId=null;l.open(it)})
+    }
+}
+
+/** Actual source category selector, retained as one bounded lazy list. */
+@Composable
+internal fun SourceCategoriesPanel(
+    allCount:Int,counts:Map<SourceHealthTone,Int>,groups:List<String>,groupCounts:Map<String,Int>,
+    statusFilter:SourceHealthTone?,groupFilter:String?,close:()->Unit,choose:(SourceHealthTone?,String?)->Unit
+){
+    Panel("分类",close,scrollBody=false){
+        LazyColumn(Modifier.fillMaxWidth().testTag("source-category-list"),verticalArrangement=Arrangement.spacedBy(3.dp)){
+            item(key="all"){CategoryMenuRow("全部",allCount,statusFilter==null&&groupFilter==null){choose(null,null)}}
+            items(listOf(SourceHealthTone.Green,SourceHealthTone.Yellow,SourceHealthTone.Red,SourceHealthTone.Gray),key={it.name}){tone->
+                CategoryMenuRow(toneTitle(tone),counts[tone]?:0,statusFilter==tone){choose(tone,null)}
+            }
+            if(groups.isNotEmpty()){
+                item(key="custom-groups-heading"){
+                    HorizontalDivider(Modifier.padding(vertical=5.dp),color=MaterialTheme.colorScheme.outlineVariant.copy(.4f))
+                    Text("自定义分组",fontSize=12.sp,color=mute,modifier=Modifier.padding(horizontal=6.dp,vertical=3.dp))
+                }
+                items(groups,key={"group:$it"}){group->
+                    CategoryMenuRow(group,groupCounts[group]?:0,groupFilter==group){choose(null,group)}
+                }
+            }
+        }
     }
 }
 

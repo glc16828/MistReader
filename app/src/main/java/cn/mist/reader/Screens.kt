@@ -9,6 +9,7 @@ import androidx.compose.animation.core.*
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -450,15 +451,26 @@ fun Home(l: Library) {
             }
         }
     }
-    if(picker&&!LocalNavigationPreview.current)Panel("切换推荐图源",{picker=false},scrollBody=false){
-        if(choices.isEmpty())TileRow("管理图源","导入并启用图源",Icons.Rounded.Layers){
-            picker=false;l.go(Screen.Sources)
-        }
-        else LazyColumn(Modifier.fillMaxWidth().heightIn(max=480.dp)){
+    if(picker&&!LocalNavigationPreview.current)RecommendationSourcePanel(
+        choices,selectedId,close={picker=false},onManage={picker=false;l.go(Screen.Sources)}
+    ){p->
+        if(l.touch)l.host.window.decorView.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+        l.selectDiscoverySource(p.id);picker=false
+    }
+}
+
+/** Actual recommendation picker. The host owns the viewport, this list owns
+ * its scroll; no arbitrary fixed maxHeight from a detached window. */
+@Composable
+internal fun RecommendationSourcePanel(
+    choices:List<Provider>,selectedId:String,close:()->Unit,onManage:()->Unit,onSelect:(Provider)->Unit
+){
+    Panel("切换推荐图源",close,scrollBody=false){
+        if(choices.isEmpty())TileRow("管理图源","导入并启用图源",Icons.Rounded.Layers,onManage)
+        else LazyColumn(Modifier.fillMaxWidth().testTag("recommendation-picker-list")){
             items(choices,key={it.id},contentType={"source-choice"}){p->
                 Row(Modifier.fillMaxWidth().heightIn(min=55.dp).clip(RoundedCornerShape(13.dp)).clickable{
-                    if(l.touch)l.host.window.decorView.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
-                    l.selectDiscoverySource(p.id);picker=false
+                    onSelect(p)
                 }.padding(horizontal=12.dp,vertical=9.dp),verticalAlignment=Alignment.CenterVertically){
                     Column(Modifier.weight(1f)){
                         Line(sourceDisplayName(p),p.id==selectedId)

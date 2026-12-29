@@ -256,12 +256,8 @@ class Main : ComponentActivity() {
             CompositionLocalProvider(
                 ReduceMotion provides reduced, FeedbackEnabled provides lib.touch,
                 LocalOverscrollConfiguration provides null,
-                LocalPanelHostBars provides PanelHostBars(
-                    statusVisible = lib.screen != Screen.Reader || lib.readerShowStatusBar,
-                    navigationVisible = lib.screen != Screen.Reader,
-                ),
             ) {
-                MaterialTheme(colorScheme = colors) { Root(lib) }
+                MaterialTheme(colorScheme = colors) { PanelOverlayHost { Root(lib) } }
             }
         }
     }
