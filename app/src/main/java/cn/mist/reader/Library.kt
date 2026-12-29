@@ -2496,7 +2496,30 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
 
     private fun enqueueSourceValidation(items:List<Provider>,word:String,manual:Boolean):Boolean {
         if(items.isEmpty()||!ready)return false
-        val (added,upgraded)=sourceValidationQueue.enqueue(items,word,manual,::currentSourceValidation)
+        val current=items.distinctBy{it.id}.filter(::currentSourceValidation)
+        // Static incompatibility is a local result, not a network operation:
+        // a batch containing only already-known invalid rules completes now.
+        // In particular no trailing pacing delay can hold the progress UI open.
+        if(!testingSources&&current.isNotEmpty()&&current.all{sourceReasons[it.id]!=null}) {
+            sourceTestGeneration++
+            sourceTestCompleted=false
+            batchReportedIds.clear()
+            batchValidationResults.clear()
+            sourceTestSkipped=0
+            sourceTestTotal=current.size
+            sourceTestDone=0
+            for(p in current) {
+                publishSourceHealth(p,SourceHealth("原生待适配",sourceReasons[p.id].orEmpty()),System.currentTimeMillis())
+                batchValidationResults[p.id]=sourceInfo[p.id]?.tone ?: SourceHealthTone.Red
+                if(manual)batchReportedIds+=p.id
+                sourceTestDone++
+            }
+            sourceTestCompleted=true
+            sourceTestCompletion++
+            notify("校验完成 · 不可用 ${sourceTestDone}")
+            return true
+        }
+        val (added,upgraded)=sourceValidationQueue.enqueue(current,word,manual,::currentSourceValidation)
         if(added+upgraded==0) {
             if(manual)notify("所选图源正在校验或已失效")
             return false
@@ -2583,7 +2606,9 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                                             sourceTestDone++
                                         }
                                     }
-                                    delay(65) // avoid a burst when many sources fail immediately
+                                    // Pace only when more work remains; a finished batch
+                                    // must publish its result without a useless timer.
+                                    if(sourceValidationQueue.hasWaiting)delay(65)
                                 }
                             }
                         }
