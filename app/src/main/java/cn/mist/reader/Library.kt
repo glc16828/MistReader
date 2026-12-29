@@ -180,7 +180,6 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         private set
     var previewImportReport by mutableStateOf<SourceImportBatch?>(null)
         private set
-        private set
     var importSummary by mutableStateOf("")
         private set
     var lastImportDiagnostics by mutableStateOf(validatedImportDiagnostics(prefs.getString("lastSourceImportDiagnostics",null)))
