@@ -98,7 +98,7 @@ internal fun detectSourcePageRestriction(node:Any):SourcePageResult? {
 
 /** Source-provided metadata expressly says the adapter only exposes a preview. */
 internal fun sourceDeclaredPreview(p:Provider):Boolean {
-    val label=(p.name+" "+p["sourceRemark"]).take(2000)
+    val label=(p.name+" "+p["sourceRemark"]+" "+p["bookSourceComment"]).take(2000)
     return listOf("网页预览","公开预览","仅提供预览","仅支持预览","仅为预览","不代表完整版","试读版").any{it in label}
 }
 
@@ -134,7 +134,7 @@ internal fun compactImportAudit(records:List<SourceImportAudit>):List<SourceImpo
 
 internal fun importAudit(report:SourceImportBatch,existing:List<Provider>,time:Long,phase:String):SourceImportAudit {
     val accepted=report.accepted.map { p ->
-        val format=p["sourceImportFormat"].ifBlank{if(p["mistPluginId"].isNotBlank())"雾漫插件" else "原生规则"}
+        val format=p["sourceImportFormat"].ifBlank{if(isRetiredPlugin(p))"不支持的旧格式" else "原生规则"}
         SourceImportAuditEntry(report.itemIndices[p.id] ?: 0,auditText(p.name,100),auditText(format,50),
             if(p.usable)"可导入" else "仅资料",
             ("搜索 ${if(p.searchUsable)"支持" else "无"} · 发现 ${if(p.discoveryUsable)"支持" else "无"} · 目录 ${if(p.catalogUsable)"支持" else "无"} · 画页 ${if(p.readUsable)"支持" else "无"}"+p["sourceImportNote"].takeIf{it.isNotBlank()}?.let{" · "+auditText(it,140)}.orEmpty()).take(220))
@@ -186,9 +186,9 @@ internal fun archiveObsoleteSourceHealth(old:List<Provider>,next:List<Provider>,
     previous:List<SourceHealthArchive>,now:Long):List<SourceHealthArchive> {
     val byId=next.associateBy{it.id}
     val added=old.mapNotNull{p->
-        val h=health[p.id]?.takeIf{it.fingerprint==stableRulesFingerprint(p.rules)} ?: return@mapNotNull null
+        val h=health[p.id]?.takeIf{it.fingerprint==effectiveSourceFingerprint(p.rules)} ?: return@mapNotNull null
         val updated=byId[p.id]
-        if(updated?.rules==p.rules)return@mapNotNull null
+        if(updated!=null&&sameEffectiveSourceRules(updated.rules,p.rules))return@mapNotNull null
         sanitizedHealthArchive(p.name,h,now,if(updated==null)"已删除" else "规则已更新")
     }
     if(added.isEmpty())return previous

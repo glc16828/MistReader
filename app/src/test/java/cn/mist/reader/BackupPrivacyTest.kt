@@ -39,7 +39,7 @@ class BackupPrivacyTest {
             "automaticBackupDocumentUri" to JsonPrimitive("content://fixture.invalid/document/private"),
             "lastBackupAt" to JsonPrimitive(12345L)
         ))
-        assertEquals(keys+"appearance_customColor",clean.keys)
+        assertEquals(keys,clean.keys)
     }
 
     @Test fun encodedCredentialsAndInlineHeadersAreOmittedBeforePreview(){

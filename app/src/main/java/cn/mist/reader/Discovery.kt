@@ -414,7 +414,7 @@ internal class DiscoveryController(
         val current=enabled.associateBy { it.id }
         fingerprints.keys.retainAll(current.keys)
         for(p in enabled) if(previous[p.id]?.rules != p.rules)
-            fingerprints[p.id]=stableRulesFingerprint(p.rules)
+            fingerprints[p.id]=effectiveSourceFingerprint(p.rules)
         sourceSnapshot=enabled
         if(!cacheLoaded){
             cacheLoaded=true

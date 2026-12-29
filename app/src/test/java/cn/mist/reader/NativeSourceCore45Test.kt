@@ -5,7 +5,7 @@ import com.google.gson.JsonParser
 import org.junit.Assert.*
 import org.junit.Test
 
-class NativeSourceConversion44Test {
+class NativeSourceCore45Test {
     private val source=mapOf("bookSourceName" to "fixture","bookSourceUrl" to "https://fixture.invalid",
         "bookSourceType" to "comic","ruleSearchUrl" to "/q?q={{key}}","ruleSearchList" to "@css:li",
         "ruleSearchName" to "text","ruleSearchNoteUrl" to "href",
@@ -26,30 +26,36 @@ class NativeSourceConversion44Test {
         assertFalse(saved.first{it.id==legacy.id}.active)
         assertEquals(saved.map{it.id},validatedProviderRecords(JsonParser.parseString(encode(saved)).asJsonArray).map{it.id})
     }
-    @Test fun conversionRoundTripsAndRejectsCredentialExportsAndRetiredPlugin() {
+    @Test fun nativeExportsRoundTripWithoutCredentialOrRetiredFormat() {
         val good=source+("ruleChapterList" to "@css:li@js:result.reverse()")
         val secret=source+mapOf("bookSourceName" to "secret","loginUrl" to "https://fixture.invalid/login?token=do-not-emit")
         val partial=source+mapOf("bookSourceName" to "partial","ruleBookContent" to "@js:java.ajax('no')")
         val plugin=mapOf("format" to "mistplugin","rules" to source)
-        val report=analyzeNativeSourceConversion(encode(listOf(good,good,secret,partial,plugin)))
+        val report=importSourceBatch(encode(listOf(good,good,secret,partial,plugin)))
+        val export=exportNativeSourcePackReport(report.accepted)
         assertEquals(5,report.total)
-        assertEquals(2,report.staticComplete)
-        assertEquals(1,report.partial)
-        assertEquals(1,report.duplicates)
-        assertEquals(1,report.rejected)
-        assertEquals(1,report.candidateCount)
-        assertFalse(report.candidateJson.contains("do-not-emit"))
-        assertFalse(report.candidateJson.contains("@js:"))
-        assertEquals(1,importSourceBatch(report.candidateJson).fullNative)
-        assertTrue(report.entries.any{it.status=="待适配" && it.detail.contains("插件")})
+        assertEquals(1,report.duplicateCount)
+        assertEquals(1,report.rejected.size)
+        assertFalse(export.json.contains("do-not-emit"))
+        assertFalse(export.json.contains("@js:"))
+        assertEquals(1,importSourceBatch(export.json).fullNative)
     }
-    @Test fun inertFixtureNeverClaimsLiveReadability() {
-        val report=analyzeNativeSourceConversion(encode(source))
-        val json=JsonParser.parseString(report.candidateJson).asJsonObject.getAsJsonArray("sources")[0].toString()
-        val checks=analyzeNativeSourceFixtures(json,"<li href='/book'>漫画</li>","<li href='/chapter'>章节</li>",
-            "<script>alert('never')</script><img src='/image.jpg'>")
-        assertEquals(listOf(1,1,1),checks.map{it.matched})
-        assertTrue(checks.all{it.detail.contains("未")})
+    @Test fun presentationEditsDoNotChangeIdentityOrHealth() {
+        val p=Provider(source,active=true)
+        val edited=p.copy(rules=p.rules+mapOf("bookSourceDisplayName" to "别名","sourceDisplayGroup" to "分组","sourceDisplayRemark" to "备注"))
+        assertEquals(p.remoteIdentity,edited.remoteIdentity)
+        assertEquals(effectiveSourceFingerprint(p.rules),effectiveSourceFingerprint(edited.rules))
+        assertEquals("别名",mergeImportedSources(listOf(edited),listOf(p)).single()["bookSourceDisplayName"])
+        val portable=exportNativeSourcePackReport(listOf(edited))
+        assertEquals(1,portable.exported)
+        assertEquals("别名",importSourceBatch(portable.json).accepted.single()["bookSourceDisplayName"])
+    }
+    @Test fun aiPromptDoesNotForwardSecretsOrUntrustedScript() {
+        val original=encode(source+mapOf("ruleBookContent" to "@js:external('secret-body')","loginUrl" to "https://fixture.invalid/login?token=secret-value"))
+        val prompt=nativeSourceAiPrompt("https://fixture.invalid","例子",original)
+        assertFalse(prompt.contains("secret-body"))
+        assertFalse(prompt.contains("secret-value"))
+        assertTrue(prompt.contains("需重新分析"))
     }
     @Test fun malformedAndDeepInputIsBounded() {
         assertTrue(importSourceBatch("[{invalid:1}]").rejected.isNotEmpty())

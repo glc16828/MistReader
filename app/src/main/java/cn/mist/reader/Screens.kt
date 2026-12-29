@@ -341,7 +341,7 @@ fun Home(l: Library) {
     val preview=LocalNavigationPreview.current
     val column=key(selectedId){rememberLazyListState()}
     val autoAdvance=remember(column){derivedStateOf{
-        !column.isScrollInProgress&&column.layoutInfo.visibleItemsInfo.any{it.key=="featured-carousel"}
+        !picker&&!column.isScrollInProgress&&column.layoutInfo.visibleItemsInfo.any{it.key=="featured-carousel"}
     }}
     val pageTargets=remember(rows,expanded){
         rows.asSequence().map{it.section}.filter{it.id in expanded&&it.canLoadMore}
@@ -378,7 +378,7 @@ fun Home(l: Library) {
         LazyColumn(Modifier.fillMaxSize(),state=column,contentPadding=PaddingValues(bottom=124.dp),
             verticalArrangement=Arrangement.spacedBy(16.dp)){
             item(key="header"){
-                HomeHeader(l,source?.name){picker=true}
+                HomeHeader(l,source?.let(::sourceDisplayName)){picker=true}
             }
             when{
                 l.providers.isEmpty()->item(key="no-sources"){
@@ -454,14 +454,14 @@ fun Home(l: Library) {
         if(choices.isEmpty())TileRow("管理图源","导入并启用图源",Icons.Rounded.Layers){
             picker=false;l.go(Screen.Sources)
         }
-        else LazyColumn(Modifier.heightIn(max=480.dp)){
-            items(choices,key={it.id}){p->
+        else LazyColumn(Modifier.fillMaxWidth().heightIn(max=480.dp)){
+            items(choices,key={it.id},contentType={"source-choice"}){p->
                 Row(Modifier.fillMaxWidth().heightIn(min=55.dp).clip(RoundedCornerShape(13.dp)).clickable{
                     if(l.touch)l.host.window.decorView.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
                     l.selectDiscoverySource(p.id);picker=false
                 }.padding(horizontal=12.dp,vertical=9.dp),verticalAlignment=Alignment.CenterVertically){
                     Column(Modifier.weight(1f)){
-                        Line(p.name,p.id==selectedId)
+                        Line(sourceDisplayName(p),p.id==selectedId)
                         Small("阅读 · 推荐已校验")
                     }
                     if(p.id==selectedId)Icon(Icons.Rounded.Check,"当前图源",tint=accent)
@@ -1055,38 +1055,6 @@ fun Downloads(l: Library) {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun Panel(title: String, close: () -> Unit, body: @Composable ColumnScope.() -> Unit) {
-    ModalBottomSheet(
-        onDismissRequest = close,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false),
-        shape = RoundedCornerShape(topStart=34.dp,topEnd=34.dp),
-        containerColor = MaterialTheme.colorScheme.surface.copy(.98f),
-        tonalElevation = 0.dp,
-    ) {
-        val feedback=FeedbackEnabled.current
-        val localView=androidx.compose.ui.platform.LocalView.current
-        SideEffect{localView.isHapticFeedbackEnabled=feedback}
-        StaticGlass {
-        Column(inset.fillMaxWidth().navigationBarsPadding().imePadding().padding(bottom = 20.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    title,
-                    Modifier.weight(1f),
-                    fontSize = 21.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Tool(Icons.Rounded.Close, "关闭", action = close)
-            }
-            body()
-        }
-        }
-    }
-}
-
 @Composable
 fun Dialogs(l: Library) {
     val zip =
@@ -1247,7 +1215,7 @@ private fun PageBody(l:Library,page:Screen,onSelectionModeChanged:(Boolean)->Uni
         Screen.Shelf->Shelf(l,onSelectionModeChanged)
         Screen.Discover->Discover(l) // retained only for legacy route/data compatibility
         Screen.History->History(l)
-        Screen.Settings->Settings(l)
+        Screen.Settings->Settings(l,onSelectionModeChanged)
         Screen.Search->Search(l)
         Screen.Sources->Sources(l,onSelectionModeChanged)
         Screen.Downloads->Downloads(l)

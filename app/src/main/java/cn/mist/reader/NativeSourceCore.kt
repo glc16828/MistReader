@@ -1,0 +1,183 @@
+package cn.mist.reader
+
+import com.google.gson.*
+import com.google.gson.stream.JsonReader
+import com.google.gson.stream.JsonToken
+import java.io.StringReader
+import java.net.URLDecoder
+
+internal val localSourcePresentationKeys=setOf("bookSourceDisplayName","sourceDisplayGroup","sourceDisplayRemark")
+internal fun sameEffectiveSourceRules(first:Map<String,String>?,second:Map<String,String>):Boolean =
+    first==second || (first!=null && first.filterKeys{it !in localSourcePresentationKeys}==second.filterKeys{it !in localSourcePresentationKeys})
+internal fun effectiveSourceFingerprint(rules:Map<String,String>):String =
+    stableRulesFingerprint(rules.filterKeys{it !in localSourcePresentationKeys})
+internal fun retainLocalSourcePresentation(incoming:Provider,old:Provider?):Provider =
+    if(old==null)incoming else incoming.copy(rules=incoming.rules+old.rules.filterKeys{it in localSourcePresentationKeys})
+
+/** Identity excludes provenance, not behavior. Conservatively distinct unknown fields
+ * must never collapse two chapter/page variants. Length-framed map hashing is deterministic. */
+internal fun sourceRuleIdentity(p: Provider): String =
+    stableRulesFingerprint(p.rules.filterKeys {
+        it !in setOf("sourceImportFormat","sourceImportNote","id","active","enabled","enable","bookSourceDisplayName","sourceDisplayGroup","sourceDisplayRemark")
+    })
+
+internal fun isRetiredPlugin(p: Provider): Boolean =
+    p.rules.keys.any { it.startsWith("mistPlugin",true) } ||
+        p["format"].equals("mistplugin",true)
+
+internal fun boundedSourceJson(raw: String): JsonElement {
+    require(raw.length <= 16_000_000) { "图源文件过大" }
+    var depth=0; var quoted=false; var escaped=false
+    for((index,c) in raw.withIndex()) {
+        if(index % 4096==0 && Thread.currentThread().isInterrupted)throw java.util.concurrent.CancellationException("已取消转换")
+        if(quoted) {
+            if(escaped)escaped=false else if(c=='\\')escaped=true else if(c=='"')quoted=false
+        } else when(c) {
+            '"'->quoted=true
+            '[' ,'{'->require(++depth<=48) { "图源嵌套层级过多" }
+            ']' ,'}'->require(--depth>=0) { "图源结构无效" }
+        }
+    }
+    require(depth==0&&!quoted) { "图源结构无效" }
+    val reader=JsonReader(StringReader(raw)).apply { strictness=Strictness.STRICT }
+    val node=JsonParser.parseReader(reader)
+    require(reader.peek()==JsonToken.END_DOCUMENT) { "图源末尾存在其他内容" }
+    return node
+}
+
+private val sensitiveField=Regex("(?i)(?:^|[^a-z0-9_])(?:authorization|auth|access[_-]?token|refresh[_-]?token|token|cookie|set-cookie|password|passwd|session(?:id)?|secret|api[_-]?key|signature|sig|credential|jwt)\\s*[\"']?\\s*[:=]|https?://[^/\\s?#]*@|\\b(?:bearer|basic)\\s+[a-z0-9+/=_-]{8,}")
+private fun safeDeclaration(value:String):Boolean {
+    if(value.length>65_536 || Provider.unsafe.containsMatchIn(value))return false
+    var s=value
+    repeat(3){
+        if(sensitiveField.containsMatchIn(s))return false
+        s=runCatching { URLDecoder.decode(s,"UTF-8") }.getOrDefault(s)
+    }
+    return true
+}
+private val portableRuleFields=setOf(
+    "bookSourceDisplayName","sourceDisplayGroup","sourceDisplayRemark","bookSourceName","bookSourceUrl","sourceName","sourceUrl","bookSourceType","sourceType","type",
+    "sourceRemark","sourceGroup","bookSourceGroup","bookSourceComment","httpUserAgent",
+    "ruleImageResolve","ruleSearchNextUrl","rulePageRender","ruleSearchUrl","ruleSearchMethod","ruleSearchBody","ruleSearchContentType","ruleSearchQueryMode","ruleSearchIndexPages",
+    "ruleSearchList","ruleSearchName","ruleSearchNoteUrl","ruleSearchCoverUrl","ruleSearchAuthor",
+    "ruleChapterUrl","ruleIntroduce","ruleChapterList","ruleChapterName","ruleContentUrl","ruleBookContent",
+    "ruleChapterNextUrl","ruleContentNextUrl","ruleBookContentDecoder","ruleChapterUrlNext","ruleContentUrlNext",
+    "searchUrl","searchList","searchName","searchBookUrl","searchCoverUrl","searchAuthor","chapterList","chapterName","chapterLink","bookContent",
+    "ruleSearchBookList","ruleSearchBookName","ruleSearchBookUrl","ruleSearchDetailUrl","ruleSearchBookCoverUrl","ruleSearchBookAuthor",
+    "ruleCatalogList","ruleCatalogName","ruleChapterLink","ruleChapterContentUrl","rulePageList","ruleImageList",
+    "recommendUrl","rankUrl","categoryUrl","updateUrl","exploreUrl","findUrl","discoverUrl","discoveryUrl")
+private val portableDiscoveryRule=Regex("rule(?:Recommend|Recommendation|Rank|Ranking|Category|Classification|Update|Latest|Find|Discover|Discovery|Explore)(?:Url|NextUrl|List|BookList|Name|BookName|BookTitle|NoteUrl|BookUrl|DetailUrl|InfoUrl|BookNoteUrl|BookDetailUrl|CoverUrl|Cover|BookCoverUrl|Author|BookAuthor)")
+private val sensitiveKeyName=Regex("(?i)(?:login|password|passwd|token|cookie|authorization|credential|secret|signature|session|api[_-]?key|jslib|proxy)")
+private fun sensitiveKey(key:String)=sensitiveKeyName.containsMatchIn(key)
+private fun nativeWrapper(p:Provider):JsonObject? {
+    if(!p.usable || isRetiredPlugin(p)) return null
+    val rules=p.rules.filterKeys{it !in setOf("sourceImportFormat","sourceImportNote")}
+    if(rules.size !in 1..256 || rules.any{(key,value)->key.length !in 1..100 ||
+        (key !in portableRuleFields && !portableDiscoveryRule.matches(key)) || sensitiveKey(key) || !safeDeclaration(value)})return null
+    val wrapper=JsonObject().apply {
+        addProperty("format","mist-source");addProperty("version",2)
+        add("rules",JsonObject().apply{rules.forEach{(key,value)->addProperty(key,value)}})
+    }
+    val roundtrip=importSourceBatch(wrapper.toString()).accepted.singleOrNull() ?: return null
+    if(roundtrip.remoteIdentity!=p.remoteIdentity || !roundtrip.usable ||
+        roundtrip.searchUsable!=p.searchUsable || roundtrip.discoveryUsable!=p.discoveryUsable ||
+        roundtrip.catalogUsable!=p.catalogUsable || roundtrip.readUsable!=p.readUsable)return null
+    return wrapper
+}
+
+/** Local prompt only. User selects what to send to an AI; no source inputs are transmitted. */
+fun nativeSourceAiPrompt(siteUrl:String="",siteDescription:String="",originalRules:String=""):String {
+    val safeSite=if(safeDeclaration(siteUrl)&&siteUrl.length<=500&&!siteUrl.contains('?'))
+        publicSourceWebsite(Provider(mapOf("bookSourceUrl" to siteUrl.trim()))).orEmpty() else ""
+    require(siteUrl.isBlank() || safeSite.isNotBlank()) { "网站地址无效或含敏感参数" }
+    return buildString {
+        appendLine("请为雾漫创建严格 JSON 格式的声明式漫画图源，且仅使用你有权访问和分析的公开网页/响应。")
+        if(safeSite.isNotEmpty())appendLine("站点：$safeSite")
+        if(siteDescription.isNotBlank())appendLine("说明："+auditText(siteDescription,500))
+        if(originalRules.isNotBlank()) {
+            require(originalRules.length<=250_000){"待转换规则过长"}
+            val root=boundedSourceJson(originalRules)
+            val rows=if(root.isJsonArray)root.asJsonArray.toList() else listOf(root)
+            require(rows.size in 1..20){"一次最多复制20条参考规则"}
+            val summaries=rows.mapNotNull { row ->
+                if(!row.isJsonObject) return@mapNotNull null
+                val fields=row.asJsonObject
+                val rules=fields.get("rules")?.takeIf{it.isJsonObject}?.asJsonObject ?: fields
+                JsonObject().apply {
+                    for((key,value) in rules.entrySet()) {
+                        if(key.length>100 || sensitiveKey(key) || !value.isJsonPrimitive || !value.asJsonPrimitive.isString)continue
+                        val v=value.asString
+                        if(key in portableRuleFields || portableDiscoveryRule.matches(key)) {
+                            if(safeDeclaration(v))addProperty(key,v.take(4096))
+                            else if(key.startsWith("rule"))addProperty(key,"[需重新分析原站公开结构：含外部脚本/超限/敏感数据]")
+                        }
+                    }
+                }
+            }
+            appendLine("参考源声明（已隔离外部脚本和敏感字段，不能视为可执行）：")
+            appendLine(com.google.gson.Gson().toJson(summaries).take(50_000))
+        }
+        appendLine("输出 { \"format\":\"mist-source\", \"version\":2, \"rules\":{...} }。")
+        appendLine("要求：bookSourceName, bookSourceUrl, bookSourceType=comic；搜索或推荐入口至少具备一种（如果只有搜索和阅读则无需推荐）；目录 ruleChapterList, ruleContentUrl；画页 ruleBookContent。")
+        appendLine("规则结构示例（必须用经过验证的真实字段替换；fixture.invalid 只是测试占位，不是可用图源）：")
+        appendLine("""{"format":"mist-source","version":2,"rules":{"bookSourceName":"示例","bookSourceUrl":"https://fixture.invalid/","bookSourceType":"comic","ruleSearchUrl":"/search?q={{key}}","ruleSearchList":"@css:.comic-card","ruleSearchName":"@css:h3@text","ruleSearchNoteUrl":"@css:a@href","ruleChapterList":"@css:.chapter-list a","ruleChapterName":"text","ruleContentUrl":"href","ruleBookContent":"@css:.reader-content img@src"}}""")
+        appendLine("可选：ruleSearchCoverUrl, ruleSearchAuthor, ruleIntroduce, ruleChapterUrl, ruleChapterName, ruleChapterNextUrl, ruleContentNextUrl；推荐 ruleRecommendUrl, ruleRecommendList, ruleRecommendName, ruleRecommendNoteUrl。")
+        appendLine("4.5 数据管线：@pipe:{\"select\":\"selector\",\"mode\":\"nodes\",\"steps\":[...]}; 最多12步、4000节点。select 可为固定 CSS/XPath/JSONPath、@root 或 @raw，mode=nodes/values。")
+        appendLine("""示例（虚构数据）：@pipe:{"select":"@css:script#data","steps":[{"op":"scriptData"},{"op":"decodeJson","mode":"assignment","name":"window.__PUBLIC_DATA__"},{"op":"select","rule":"$.items[*]","mode":"nodes"}]}。仅解析公开严格字面量，不执行脚本。""")
+        appendLine("步骤：select(rule,mode)，scriptData，decodeJson(mode=json/assignment/jsonp,后两种需显式name)，base64Utf8，gzipBase64Utf8，object(fields:字段到选择器)，filter(rule,match=nonEmpty/equals/notEquals/contains,value)，distinct(rule)，sort(rule,type=text/number,descending)，reverse，take/drop(count)，join(delimiter)，urlEncode，transform(rule:原生op对象)。禁止动态代码及敏感字段。")
+        appendLine("分页：ruleSearchNextUrl、ruleFindNextUrl / ruleRecommendNextUrl 等显式公开同源下一页链接；ruleImageResolve 适用于中间公开页面后提取图片地址。仅提供已验证的真实链接和结构。")
+        appendLine("使用实际已确认的 CSS、XPath 或 JSONPath，搜索变量 {{key}}、{{page}}；不得猜测接口、嵌入脚本或执行任意代码，不得绕过登录、付费或访问限制。")
+        append("仅提供公开结构示例，不要附带账户、Cookie、令牌、签名、作品内容。用 bookSourceComment 说明是否需要登录、授权或付费、哪些能力已验证、哪些未验证；无法确认的字段请单列说明，不要宣称验证成功。")
+    }
+}
+
+/** Preserve incompatibility without persisting sensitive or executable foreign text.
+ * Hashes keep unsupported variants distinct; no untrusted script is ever evaluated.
+ * Keep already-compiled, strict native declaration syntax intact. */
+internal fun sanitizeImportedProvider(p:Provider):Provider {
+    var omitted=false
+    val fields=p.rules.mapValues { (key,value)->
+        val sensitiveKey=sensitiveKey(key)
+        if(sensitiveKey || !safeDeclaration(value)) {
+            omitted=true
+            val fallback=if(key.startsWith("rule")&&!sensitiveKey&&!sensitiveField.containsMatchIn(value)&&value.length<=65536)
+                compiledSafeImportFallback(value)?.takeIf(::safeDeclaration) else null
+            val hash=stableRulesFingerprint(mapOf(key to value))
+            when {
+                fallback!=null->fallback
+                Regex(":_\\w+_").containsMatchIn(value)->":_unsupported_${hash}_"
+                sensitiveKey||sensitiveField.containsMatchIn(value)->"@js:unsupported-credential-"+hash
+                value.length>65_536->"@js:unsupported-limit-"+hash
+                else->"@js:unsupported-import-"+hash
+            }
+        } else value
+    }.toMutableMap()
+    if(omitted)fields["sourceImportNote"]="已隔离不支持的脚本、敏感或超长字段；相关能力待适配"
+    return p.copy(rules=fields)
+}
+
+data class NativeSourcePackExport(val json:String,val exported:Int,val skipped:Int)
+/** Export eligible static original declarations only; unsupported old records and
+ * unresolved/sensitive rules are retained in local backup, never in portable pack. */
+fun exportNativeSourcePackReport(items:List<Provider>):NativeSourcePackExport {
+    require(items.size<=12_000){"图源条目超过限制"}
+    val sources=JsonArray()
+    items.distinctBy{it.remoteIdentity}.forEach{p->
+        if(Thread.currentThread().isInterrupted)throw java.util.concurrent.CancellationException("已取消转换")
+        nativeWrapper(p)?.let(sources::add)
+    }
+    val pack=JsonObject().apply{addProperty("format","mist-source-pack");addProperty("version",2);add("sources",sources)}
+    return NativeSourcePackExport(pack.toString(),sources.size(),items.size-sources.size())
+}
+fun exportNativeSourcePack(items:List<Provider>):String=exportNativeSourcePackReport(items).json
+
+/** An old stored local ID may coincide with a new fingerprint after migration.
+ * Never overwrite a different record, even in that exceptional case. */
+internal fun allocateSourceLocalId(p:Provider,existing:Map<String,Provider>):String {
+    val base=p.remoteIdentity
+    for(index in 0..existing.size) {
+        val id=if(index==0)base else "$base|variant-$index"
+        if(p.validStableSourceId(id) && existing[id]?.remoteIdentity?.let{it==base}!=false)return id
+    }
+    error("无法分配独立图源身份")
+}

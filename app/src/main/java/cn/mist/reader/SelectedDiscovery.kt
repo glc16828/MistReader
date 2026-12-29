@@ -154,7 +154,7 @@ internal class SelectedDiscoveryController(
         val oldById=candidates.associateBy{it.id}
         val fresh=enabled.associate{p->
             p.id to (fingerprints[p.id]?.takeIf{oldById[p.id]?.rules==p.rules}
-                ?:stableRulesFingerprint(p.rules))
+                ?:effectiveSourceFingerprint(p.rules))
         }
         val changed=(fingerprints.keys+fresh.keys).filter{fingerprints[it]!=fresh[it]}.toSet()
         fingerprints.clear();fingerprints.putAll(fresh)
@@ -259,7 +259,7 @@ internal class SelectedDiscoveryController(
             ensureGeneration(gen)
             if(task.provider.id==selectedId){attempted+=id;failedSections=failedSections-id}
             val books=old+new
-            val next=task.rule?.let{discoveryPageAddress(task.provider,it,task.page+1)}!=null &&
+            val next=task.rule?.let{discoveryCanRequestPage(task.provider,it,task.page+1)}==true &&
                 task.page<SELECTED_MAX_PAGES&&books.size<SELECTED_SECTION_BOOKS&&new.isNotEmpty()
             if(new.isNotEmpty()){
                 val fingerprint=fingerprints[task.provider.id]?:return
@@ -334,7 +334,7 @@ internal class SelectedDiscoveryController(
         val section=sections.firstOrNull{it.id==sectionId&&it.canLoadMore}?:return
         val task=tasks(p).firstOrNull{it.id==sectionId}?:return
         val page=section.page.coerceAtLeast(1)+1
-        if(page>SELECTED_MAX_PAGES||task.rule?.let{discoveryPageAddress(p,it,page)}==null)return
+        if(page>SELECTED_MAX_PAGES||task.rule?.let{discoveryCanRequestPage(p,it,page)}!=true)return
         launchFor(sectionId){gen->collect(task.copy(page=page),gen)}
     }
 }

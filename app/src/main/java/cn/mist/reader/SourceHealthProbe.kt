@@ -360,7 +360,7 @@ internal suspend fun probeSourceHealth(source:Provider, word:String, backend:Sou
 internal fun validatedSourceHealth(text:String, providers:List<Provider>):Map<String,SourceHealth> {
     val root=JsonParser.parseString(text)
     require(root.isJsonObject)
-    val fingerprints=providers.associate { it.id to stableRulesFingerprint(it.rules) }
+    val fingerprints=providers.associate { it.id to effectiveSourceFingerprint(it.rules) }
     return root.asJsonObject.entrySet().mapNotNull { (id,node) ->
         if(!node.isJsonObject)return@mapNotNull null
         val obj=node.asJsonObject
@@ -403,7 +403,7 @@ internal fun validatedHealthNode(obj:com.google.gson.JsonObject,fingerprint:Stri
 
 internal fun matchingSourceHealth(records:Map<String,SourceHealth>,providers:List<Provider>):Map<String,SourceHealth> {
     val exact=providers.associateBy { it.id }
-    return records.filter { (id,health) -> exact[id]?.let { stableRulesFingerprint(it.rules)==health.fingerprint }==true }
+    return records.filter { (id,health) -> exact[id]?.let { effectiveSourceFingerprint(it.rules)==health.fingerprint }==true }
 }
 
 /** Old releases treated any decoded bitmap as green, including pay notices.

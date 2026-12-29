@@ -51,10 +51,8 @@ class Appearance(context:Context) {
     // 0 = optical + blur, 1 = blur only, 2 = static tint.
     var quality by mutableIntStateOf(prefs.getInt("appearance_quality",0).coerceIn(0,2))
         private set
-    private fun readPalette()=paletteSelection(prefs.getInt("appearance_palette",PaletteDefault),prefs.getInt("appearance_customColor",DefaultCustomColor))
-    var palette by mutableIntStateOf(readPalette().first)
-        private set
-    var customColor by mutableIntStateOf(readPalette().second)
+    private fun readPalette()=paletteSelection(prefs.getInt("appearance_palette",PaletteCover))
+    var palette by mutableIntStateOf(readPalette())
         private set
     var compactDock by mutableStateOf(prefs.getBoolean("appearance_compact",true))
         private set
@@ -65,13 +63,12 @@ class Appearance(context:Context) {
     fun selectMergedSearch(v:Boolean){mergedSearch=v;prefs.edit().putBoolean("appearance_search_merged",v).apply()}
     fun selectTheme(v:Int) { theme=v.coerceIn(0,2);prefs.edit().putInt("appearance_theme",theme).apply() }
     fun selectQuality(v:Int) {quality=v.coerceIn(0,2);prefs.edit().putInt("appearance_quality",quality).apply()}
-    fun selectPalette(v:Int) {val normalized=paletteSelection(v,customColor);palette=normalized.first;customColor=normalized.second;prefs.edit().putInt("appearance_palette",palette).putInt("appearance_customColor",customColor).apply()}
-    fun selectCustomColor(color:Int) {customColor=color or 0xff000000.toInt();palette=PaletteCustom;prefs.edit().putInt("appearance_palette",palette).putInt("appearance_customColor",customColor).apply()}
+    fun selectPalette(v:Int) {palette=paletteSelection(v);prefs.edit().putInt("appearance_palette",palette).remove("appearance_customColor").apply()}
     fun selectCompact(v:Boolean){compactDock=v;prefs.edit().putBoolean("appearance_compact",v).apply()}
     fun reload(){
         theme=prefs.getInt("appearance_theme",1).coerceIn(0,2)
         quality=prefs.getInt("appearance_quality",0).coerceIn(0,2)
-        readPalette().let{palette=it.first;customColor=it.second}
+        palette=readPalette()
         compactDock=prefs.getBoolean("appearance_compact",true)
         mergedSearch=prefs.getBoolean("appearance_search_merged",false)
     }
@@ -105,7 +102,6 @@ class Appearance(context:Context) {
     fun primary(dark:Boolean,bookId:String?=null):Color = when(palette){
         PaletteCover -> bookId?.let{tones[it]}?.let{Color(coverAccent(it,dark))}
             ?: if(dark) Color(0xffffa6a3) else Color(0xffa33b4d)
-        PaletteCustom -> Color(accessibleAccent(customColor,dark))
         else -> if(dark) Color(0xffe4e4e4) else Color(0xff242424)
     }
     /** Controls on dark reader glass need the light counterpart even in light app mode. */
@@ -148,6 +144,7 @@ class Main : ComponentActivity() {
         installDiagnostics()
         appearance=Appearance(this)
         val appContext=applicationContext
+        DynamicWebRenderer.initialize(appContext)
         configureNat64Prefix {
             val manager=appContext.getSystemService(ConnectivityManager::class.java)
             val prefix=manager?.let { cm -> cm.activeNetwork?.let { cm.getLinkProperties(it)?.nat64Prefix } }
@@ -175,7 +172,7 @@ class Main : ComponentActivity() {
             val d=when(appearance.theme){1->isSystemInDarkTheme();2->true;else->lib.dark}
             val pure=appearance.theme==2
             val reduced=systemReducedMotion||lib.reduceMotionPreference
-            // The default/custom palette must not subscribe to recommendations,
+            // The neutral palette must not subscribe to recommendations,
             // history, or every loaded cover. Cover mode reuses the prepared hero
             // (stable for a selected source while that book remains available).
             val tintBook=if(appearance.palette==PaletteCover){

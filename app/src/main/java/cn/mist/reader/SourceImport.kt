@@ -30,7 +30,7 @@ internal fun SourceImportBatch.nativeOnly(allowedMetadataIds:Set<String> = empty
     val skipIds=removed.map { it.id }.toSet()
     val kept=accepted.filterNot { it.id in skipIds }
     val extra=removed.map { p->
-        SourceImportIssue(itemIndices[p.id] ?: 1,p.name.filterNot(Char::isISOControl).take(100),p["sourceImportFormat"].ifBlank{"雾漫插件"},
+        SourceImportIssue(itemIndices[p.id] ?: 1,p.name.filterNot(Char::isISOControl).take(100),p["sourceImportFormat"].ifBlank{"雾漫原生"},
             "未提供原生阅读能力：" + (p.readUnsupportedReason ?: "仅资料来源").take(190))
     }
     return copy(accepted=kept,rejected=(rejected+extra).sortedBy { it.index },
@@ -66,7 +66,7 @@ internal fun validatedImportDiagnostics(raw:String?):SourceImportDiagnostics? = 
 private fun importRank(p:Provider):Int =
     (if(p.usable) 8 else 0) + (if(p.catalogUsable)4 else 0) +
     (if(p.searchUsable&&p.discoveryUsable)2 else 0) +
-    (if(p["sourceImportFormat"] in setOf("雾漫/异次元明文","雾漫原生 v2","雾漫插件",""))1 else 0)
+    (if(p["sourceImportFormat"] in setOf("雾漫/异次元明文","雾漫原生 v2",""))1 else 0)
 
 private fun JsonObject.text(key: String): String? =
     get(key)?.takeIf { it.isJsonPrimitive }?.asString
@@ -259,28 +259,27 @@ internal fun importSourceBatch(text: String): SourceImportBatch {
                 "雾漫原生 v2" -> convertNativeV2(obj)
                 "阅读 JSON" -> convertLegado(obj)
                 "益达 JSON" -> convertYida(obj)
-                "雾漫/异次元明文", "雾漫插件" -> {
+                "雾漫/异次元明文" -> {
                     // Historical flat comic maps predate content-type metadata; require
                     // native comic image or discovery/search rule markers.
                     val type=obj.text("bookSourceType") ?: obj.text("sourceType") ?: obj.text("type")
                     require(type==null || type.lowercase() in comicTypes) { "非漫画图源类型" }
                     require(obj.text("format")?.lowercase()!="mistplugin") { "插件清单格式无效" }
-                    val flat=flatRules(obj).let{if(fmt=="雾漫插件")it else normalizeFlatRules(it)}
+                    val flat=normalizeFlatRules(flatRules(obj))
                     val provider=Provider(flat)
                     require(Provider.keys.any { provider[it].isNotBlank() } || discoveryAddresses.any { provider[it].isNotBlank() }) { "未找到声明式漫画规则" }
                     if(!flat.containsKey("sourceImportFormat")) flat["sourceImportFormat"]=fmt
-                    MistPluginManifest.validateFlat(Provider(flat))
+                    Provider(flat)
                 }
                 else -> error("未知格式或专用脚本，需手动适配")
             }
+            require(!isRetiredPlugin(rawProvider)){"插件格式已停用；请使用雾漫原生图源"}
             val sanitized=sanitizeImportedProvider(rawProvider)
             require(sanitized.name.length in 1..256 && !Provider.unsafe.containsMatchIn(sanitized.name) && sanitized.host.length in 1..4096 && sanitized.validStableSourceId(sanitized.remoteIdentity)) { "图源身份或长度无效" }
             val p=sanitized.copy(stableId=sanitized.remoteIdentity)
             require(p.canEnable) {
-                val manifest=MistPluginManifest.ofProvider(p)
-                val searchReason=p.searchUnsupportedReason?.takeIf { manifest==null || SourceCapability.SEARCH in manifest.capabilities }
-                val discoverReason=if(manifest?.capabilities?.contains(SourceCapability.DISCOVER)==true)
-                    "未提供可用的推荐规则，请检查推荐地址、列表、标题与链接" else null
+                val searchReason=p.searchUnsupportedReason
+                val discoverReason="未提供可用的推荐规则，请检查推荐地址、列表、标题与链接"
                 val readReason=p.readUnsupportedReason
                 listOfNotNull(searchReason,discoverReason,readReason?.takeUnless { it==searchReason }).distinct().joinToString("；").ifBlank { "未提供可用的目录或搜索规则" }
             }

@@ -9,7 +9,7 @@ internal val portablePreferenceKeys = setOf(
     "wifiOnly","incognito","autoBackup","updateFrequency","appearance_theme","appearance_quality",
     "appearance_palette","appearance_compact","appearance_search_merged","reader.profile","reader.bookProfiles",
     "reader.scrolls","reader.ratios","cacheLimitMb","searchConcurrency","shelfSort",
-    "appearance_customColor","interfaceHaptics","reduceMotionPreference",
+    "interfaceHaptics","reduceMotionPreference",
     "resumeOnStartup","remindFavorite","readerAlwaysOn","readerShowStatusBar","readerAutoCrop","readerVolumePaging","readerSmartSwitch"
 )
 
@@ -38,15 +38,15 @@ private val ruleFields = setOf(
     "ruleSearchAuthor","ruleSearchBookAuthor","searchAuthor","ruleChapterUrl","ruleIntroduce","ruleChapterList",
     "ruleCatalogList","chapterList","ruleChapterName","ruleCatalogName","chapterName","ruleContentUrl","ruleChapterLink",
     "ruleChapterContentUrl","chapterLink","ruleBookContent","rulePageList","ruleImageList","bookContent",
-    "ruleChapterNextUrl","ruleContentNextUrl","ruleBookContentDecoder","mistPluginApiVersion","mistPluginId",
-    "mistPluginVersion","mistPluginCapabilities","recommendUrl","rankUrl","categoryUrl","updateUrl",
+    "ruleChapterNextUrl","ruleContentNextUrl","ruleBookContentDecoder","ruleImageResolve","ruleSearchNextUrl","rulePageRender","bookSourceDisplayName","sourceDisplayGroup","sourceDisplayRemark","recommendUrl","rankUrl","categoryUrl","updateUrl",
     "exploreUrl","findUrl","discoverUrl","discoveryUrl"
 )
-private val publicFeedField = Regex("""rule(?:Recommend|Recommendation|Rank|Ranking|Category|Classification|Update|Latest|Find|Discover|Discovery|Explore)(?:Url|List|BookList|Name|BookName|BookTitle|NoteUrl|BookUrl|DetailUrl|InfoUrl|BookNoteUrl|BookDetailUrl|CoverUrl|Cover|BookCoverUrl|Author|BookAuthor)?""")
+private val publicFeedField = Regex("""rule(?:Recommend|Recommendation|Rank|Ranking|Category|Classification|Update|Latest|Find|Discover|Discovery|Explore)(?:Url|NextUrl|List|BookList|Name|BookName|BookTitle|NoteUrl|BookUrl|DetailUrl|InfoUrl|BookNoteUrl|BookDetailUrl|CoverUrl|Cover|BookCoverUrl|Author|BookAuthor)?""")
 
 /** Unknown storage fields never cross the export boundary. An inline header or credential
  * in a retained rule excludes that provider rather than creating a subtly broken source. */
 private fun portableProvider(p:Provider):Provider? {
+    if(isRetiredPlugin(p))return null
     val filtered=p.rules.filterKeys{ it in ruleFields || publicFeedField.matches(it) }
     if(filtered.values.any{ !portableText(it) || it.contains("@header:",ignoreCase=true) || Provider.unsafe.containsMatchIn(it) })return null
     if(!portableText(p.id))return null

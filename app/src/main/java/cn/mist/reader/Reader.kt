@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.*
 import androidx.compose.foundation.shape.*
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
@@ -38,8 +39,6 @@ import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.layout.ContentScale
@@ -244,33 +243,132 @@ fun Detail(l: Library) {
     }
 }
 
+/**
+ * Reader panels are detached windows; use a static frosted tint instead of recording
+ * a second live RenderNode. The local color scheme keeps nested buttons and lists legible
+ * even when the reader background is different from the application's theme.
+ */
+@Composable
+private fun ReaderPanel(l:Library,title:String,close:()->Unit,body:@Composable ColumnScope.()->Unit) {
+    if (l.screen != Screen.Reader) {
+        Panel(title,close,body=body)
+        return
+    }
+    val state=readerState(l)
+    val background=when(state.profile.background) {
+        0->Color.Black
+        1->Color.White
+        else->state.panelBackground
+    }
+    val dark=background.luminance()<.52f
+    val primary=l.host.appearance.primary(dark,l.current.id)
+    val surface=if(dark)Color(0xff222229)else Color(0xfff7f7fa)
+    val ink=if(dark)Color(0xfff0f0f2)else Color(0xff202024)
+    val subdued=if(dark)Color(0xffc6c6cb)else Color(0xff57575d)
+    val colorScheme=remember(dark,primary) {
+        val variant=if(dark)Color(0xff323238)else Color(0xffe8e8ec)
+        val onPrimary=if(primary.luminance()>.35f)Color.Black else Color.White
+        val tintContainer=lerp(surface,primary,.16f)
+        if(dark) darkColorScheme(
+            primary=primary,onPrimary=onPrimary,primaryContainer=tintContainer,onPrimaryContainer=primary,
+            secondary=primary,onSecondary=onPrimary,secondaryContainer=tintContainer,onSecondaryContainer=primary,
+            surface=surface,onSurface=ink,surfaceVariant=variant,onSurfaceVariant=subdued,
+            background=surface,onBackground=ink,outline=Color(0xff85858a),outlineVariant=Color(0xff46464c),
+            surfaceContainerLowest=surface,surfaceContainerLow=surface,surfaceContainer=surface,
+            surfaceContainerHigh=variant,surfaceContainerHighest=variant,surfaceTint=Color.Transparent,
+        ) else lightColorScheme(
+            primary=primary,onPrimary=onPrimary,primaryContainer=tintContainer,onPrimaryContainer=primary,
+            secondary=primary,onSecondary=onPrimary,secondaryContainer=tintContainer,onSecondaryContainer=primary,
+            surface=surface,onSurface=ink,surfaceVariant=variant,onSurfaceVariant=subdued,
+            background=surface,onBackground=ink,outline=Color(0xff74747a),outlineVariant=Color(0xffccccd0),
+            surfaceContainerLowest=surface,surfaceContainerLow=surface,surfaceContainer=surface,
+            surfaceContainerHigh=variant,surfaceContainerHighest=variant,surfaceTint=Color.Transparent,
+        )
+    }
+    // A sufficiently opaque tint stays readable over either bright or dark artwork.
+    Panel(title,close,containerColor=surface.copy(alpha=if(l.lens).94f else 1f),
+        contentColor=ink,colorScheme=colorScheme,body=body)
+}
+
+@Composable
+private fun ReaderChoices(labels:List<String>,selectedIndex:Int,change:(Int)->Unit) {
+    val view=androidx.compose.ui.platform.LocalView.current
+    val feedback=FeedbackEnabled.current
+    Row(Modifier.fillMaxWidth().selectableGroup(),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+        labels.forEachIndexed { index,label ->
+            val active=index==selectedIndex
+            Box(Modifier.weight(1f).heightIn(min=48.dp).clip(RoundedCornerShape(15.dp))
+                .background(if(active) accent.copy(.18f) else MaterialTheme.colorScheme.surfaceVariant.copy(.56f))
+                .then(if(active)Modifier.border(1.dp,accent.copy(.5f),RoundedCornerShape(15.dp))else Modifier)
+                .clickable(role=Role.RadioButton) {
+                    if(!active){
+                        if(feedback)view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                        change(index)
+                    }
+                }.semantics { selected=active }.padding(horizontal=4.dp,vertical=9.dp),
+                contentAlignment=Alignment.Center) {
+                Text(label,color=if(active)accent else MaterialTheme.colorScheme.onSurface,
+                    fontSize=13.sp,maxLines=2,textAlign=androidx.compose.ui.text.style.TextAlign.Center,
+                    fontWeight=if(active)FontWeight.SemiBold else FontWeight.Normal)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReaderQuickSettings(l:Library) {
+    val state=readerState(l)
+    val profile=state.profile
+    Column(Modifier.fillMaxWidth().heightIn(max=480.dp).verticalScroll(rememberScrollState()),
+        verticalArrangement=Arrangement.spacedBy(12.dp)) {
+        Text("阅读方式",fontWeight=FontWeight.SemiBold,fontSize=15.sp)
+        ReaderChoices(listOf("上下滚动","左→右翻页","右→左翻页"),readerModeChoice(profile.mode)) { mode->
+            if(mode!=profile.mode) {
+                if(profile.mode==0) state.stripAnchor=ReaderStripAnchor(l.requestId,l.pos,l.scrollOffset)
+                changeReaderProfile(l){it.copy(mode=readerModeFromChoice(mode))}
+            }
+        }
+        Text("阅读背景",fontWeight=FontWeight.SemiBold,fontSize=15.sp)
+        ReaderChoices(listOf("自动","纯黑","纯白"),when(profile.background){0->1;1->2;else->0}) { choice->
+            val selected=when(choice){1->0;2->1;else->2}
+            if(profile.background!=selected)changeReaderProfile(l){it.copy(background=selected)}
+        }
+        Text("屏幕方向",fontWeight=FontWeight.SemiBold,fontSize=15.sp)
+        ReaderChoices(listOf("跟随系统","固定竖屏","固定横屏"),profile.orientation) { orientation->
+            if(profile.orientation!=orientation)changeReaderProfile(l){it.copy(orientation=orientation)}
+        }
+        Row(Modifier.fillMaxWidth().clip(rounded)
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(.55f))
+            .clickable{readerFeedback(l);l.sheet="reading-settings"}
+            .padding(horizontal=15.dp,vertical=13.dp),verticalAlignment=Alignment.CenterVertically) {
+            Text("全局阅读设置",Modifier.weight(1f),fontSize=15.sp)
+            Icon(Icons.Rounded.ChevronRight,null,tint=mute)
+        }
+    }
+}
+
 @Composable
 fun ReaderDialogs(l: Library) {
     val dismiss = { l.sheet = "" }
     val b = l.current
     when (l.sheet) {
-        "reader", "reading-settings" -> Panel("阅读设置", dismiss) {
-            Column(Modifier.heightIn(max=480.dp).verticalScroll(rememberScrollState())) { ReadingSettings43(l) }
-        }
-        "reader-mode" -> Panel("横向翻页方向", dismiss) {
-            val profile=readerState(l).profile
-            Filters(listOf("左→右翻页","右→左翻页"),if(profile.horizontalMode==2)1 else 0){
-                changeReaderProfile(l){ old ->
-                    val mode=it+1
-                    old.copy(mode=if(old.mode==0)0 else mode,horizontalMode=mode)
-                }
-                dismiss()
+        "reader" -> ReaderPanel(l,"阅读设置", dismiss) { ReaderQuickSettings(l) }
+        "reading-settings" -> ReaderPanel(l,"全局阅读设置", dismiss) {
+            Column(Modifier.heightIn(max=480.dp).verticalScroll(rememberScrollState())) {
+                Link("返回阅读设置"){readerFeedback(l);l.sheet="reader"}
+                ReadingSettings43(l)
             }
         }
+        "reader-mode" -> ReaderPanel(l,"阅读设置", dismiss) { ReaderQuickSettings(l) }
         "chapters" -> ReaderChapterSheet(l, dismiss)
-        "seek" -> Panel("画页导航", dismiss) {
+        "seek" -> ReaderPanel(l,"画页导航", dismiss) {
             var text by remember { mutableStateOf((l.pos + 1).toString()) }
             fun jump(i: Int) {
                 if (i !in l.pages.indices) { l.notify("请输入有效页码"); return }
                 readerFeedback(l)
                 l.pos = i
                 l.scrollOffset = 0
-                storeReaderScroll(l, l.chapters[l.part], i, 0)
+                l.chapters.getOrNull(l.part)?.let { storeReaderScroll(l, it, i, 0) }
                 l.requestId++
                 dismiss()
                 l.saveHistory()
@@ -316,7 +414,7 @@ fun ReaderDialogs(l: Library) {
         }
         "alternatives" -> {
             DisposableEffect(Unit) { onDispose { l.cancelAlternatives(); l.cancelAlternativeChapterChoice() } }
-            Panel("选择其他图源", dismiss) {
+            ReaderPanel(l,"选择其他图源", dismiss) {
                 var target by remember(b.id) { mutableStateOf<Book?>(null) }
                 val pendingBook=l.pendingAlternativeBook
                 val chosen = target
@@ -397,7 +495,7 @@ fun ReaderDialogs(l: Library) {
             }
         }
         "marks" ->
-            Panel("我的书签", dismiss) {
+            ReaderPanel(l,"我的书签", dismiss) {
                 val marks = l.marks.filter { it.book.id == b.id }
                 if (marks.isEmpty()) Hint("没有已保存的书签。")
                 LazyColumn {
@@ -422,7 +520,7 @@ fun ReaderDialogs(l: Library) {
                 }
             }
         "download" ->
-            Panel("离线阅读", dismiss) {
+            ReaderPanel(l,"离线阅读", dismiss) {
                 val available =
                     l.chapters.indices.filter { i ->
                         val key = chapterKey(l.chapters[i])
@@ -502,7 +600,7 @@ private fun ReaderChapterSheet(l: Library, dismiss: () -> Unit) {
     val state = rememberLazyListState(indices.indexOf(current).coerceAtLeast(0))
     var reposition by remember { mutableIntStateOf(0) }
 
-    Panel("章节列表 · ${chapters.size}", dismiss) {
+    ReaderPanel(l,"章节列表 · ${chapters.size}", dismiss) {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
                 Modifier.fillMaxWidth().clip(rounded)
@@ -595,6 +693,10 @@ private fun ReaderChapterSheet(l: Library, dismiss: () -> Unit) {
 
 @Composable
 fun Reader(l: Library) {
+    // The reader session owns chrome visibility, not a page request/chapter/layout.
+    // RequestId changes every chapter and refresh, so a remember inside Reading would
+    // incorrectly show controls after an automatic forward swipe.
+    var tools by rememberSaveable { mutableStateOf(true) }
     val profile = readerState(l).profile.withGlobalReaderOptions(l.readerAutoCrop,l.readerVolumePaging,l.readerAlwaysOn)
     LaunchedEffect(l.readerShowStatusBar) { l.host.bars() }
     val foreground = rememberReaderForeground(l)
@@ -626,7 +728,7 @@ fun Reader(l: Library) {
         } else if (l.pages.isNotEmpty()) {
             val landscape = LocalConfiguration.current.screenWidthDp > LocalConfiguration.current.screenHeightDp
             key(l.requestId, profile.mode, readerUsesDouble(profile.mode, landscape), profile.coverSingle) {
-                Reading(l, landscape, foreground)
+                Reading(l, landscape, foreground, tools) { tools = !tools }
             }
             if(l.busy) LinearProgressIndicator(
                 Modifier.align(Alignment.TopCenter).fillMaxWidth(),
@@ -637,8 +739,7 @@ fun Reader(l: Library) {
 
 @OptIn(kotlinx.coroutines.FlowPreview::class)
 @Composable
-private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
-    var tools by remember { mutableStateOf(true) }
+private fun Reading(l: Library, landscape: Boolean, foreground:Boolean,tools:Boolean,onToggleTools:()->Unit) {
     val images = l.pages
     val chapter = l.chapters[l.part]
     val bookId = l.current.id
@@ -676,6 +777,9 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
         animationSpec = if (l.reduce) snap() else tween(280),
         label = "阅读背景颜色"
     )
+    // Panel tint uses the stable target, not an animated frame sampled at 60 Hz.
+    val panelBackground=when(profile.background){1->Color.White;2->palette;else->Color.Black}
+    SideEffect { readerState(l).panelBackground=panelBackground }
     val fadeText = if (backColor.luminance() > .5f) Color.Black else Color.White
     val statusLuminance=palettes[l.pos]?.luminance() ?: when(profile.background){1->1f;else->0f}
     var statusLight by remember(readRequest){mutableStateOf(readerStatusUsesDarkIcons(statusLuminance))}
@@ -775,9 +879,7 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
         if (group in spreads.indices) move(spreads[group].first())
         else move(if (delta < 0) -1 else images.size)
     }
-    fun toggleTools() {
-        tools = !tools
-    }
+    fun toggleTools() = onToggleTools()
     fun tapPage(x: Float, y: Float) {
         if (!single || profile.tapZones == 2) { toggleTools(); return }
         if (profile.tapZones == 1) when {
@@ -947,6 +1049,7 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
 
     Layered(
         l,
+        capture=tools && l.sheet.isBlank(),
         body = {
             Box(Modifier.fillMaxSize().background(backColor)) {
                 if (single) {
@@ -969,7 +1072,7 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
                     }
                     item {
                         Box(
-                            Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 164.dp),
+                            Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 112.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             if (l.part < l.chapters.lastIndex) Link("下一话") { advanceChapter() }
@@ -1030,19 +1133,18 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
                     ) {
                         Glass(Modifier.widthIn(max = 580.dp).fillMaxWidth(), true, 28.dp) {
                             Column(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp)) {
-                                ReaderBrightnessControl(l, profile) { captureVisiblePosition();changeReaderProfile(l){it.cycleReaderOrientation()} }
+                                ReaderBrightnessControl(l, profile)
+                                Box(Modifier.fillMaxWidth().padding(horizontal=12.dp)
+                                    .height(1.dp).background(Color.White.copy(.12f)))
                                 Row(
-                                    Modifier.fillMaxWidth().padding(horizontal = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
+                                    Modifier.fillMaxWidth().padding(horizontal=4.dp,vertical=2.dp),
+                                    verticalAlignment=Alignment.CenterVertically,
                                 ) {
-                                    Tool(
-                                        Icons.Rounded.SkipPrevious,
-                                        "上一话",
-                                        color = Color.White.copy(if (l.part == 0) .42f else 1f),
-                                    ) {
-                                        if (l.part > 0) {readerFeedback(l);l.read(l.part - 1)}
+                                    ReaderTopAction(Icons.Rounded.List,"章节") {
+                                        readerFeedback(l);captureVisiblePosition();l.sheet="chapters"
                                     }
-                                    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                                    Row(Modifier.weight(1f).padding(horizontal=3.dp),
+                                        verticalAlignment=Alignment.CenterVertically) {
                                         ReaderProgressRail(
                                             value = sliding ?: l.pos.toFloat(),
                                             pageCount = images.size,
@@ -1061,82 +1163,31 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean) {
                                         )
                                         Row(
                                             Modifier.clip(RoundedCornerShape(14.dp))
-                                                .clickable { readerFeedback(l);l.sheet = "seek" }
-                                                .padding(horizontal = 5.dp, vertical = 10.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
+                                                .clickable(role=Role.Button) {
+                                                    readerFeedback(l);captureVisiblePosition();l.sheet="seek"
+                                                }
+                                                .semantics{contentDescription="画页导航"}
+                                                .heightIn(min=44.dp)
+                                                .padding(horizontal=5.dp),
+                                            verticalAlignment=Alignment.CenterVertically,
                                         ) {
                                             Text("${(sliding?.roundToInt() ?: l.pos) + 1} / ${images.size}",
-                                                color = Color.White.copy(.9f), fontSize = 12.sp, maxLines = 1)
-                                            Icon(Icons.Rounded.GridView, "画页导航", Modifier.padding(start = 4.dp).size(14.dp),
-                                                tint = Color.White.copy(.75f))
+                                                color=Color.White.copy(.9f),fontSize=12.sp,maxLines=1)
+                                            Icon(Icons.Rounded.GridView,null,Modifier.padding(start=4.dp).size(14.dp),
+                                                tint=Color.White.copy(.75f))
                                         }
                                     }
-                                    Tool(
-                                        Icons.Rounded.SkipNext,
-                                        "下一话",
-                                        color =
-                                            Color.White.copy(
-                                                if (l.part == l.chapters.lastIndex) .42f else 1f
-                                            ),
-                                    ) {
-                                        if (l.part < l.chapters.lastIndex) {readerFeedback(l);l.read(l.part + 1)}
-                                    }
-                                }
-                                Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp)
-                                    .height(1.dp).background(Color.White.copy(.12f)))
-                                Row(
-                                    Modifier.fillMaxWidth().padding(4.dp),
-                                    horizontalArrangement = Arrangement.SpaceEvenly,
-                                ) {
-                                    val options=listOf("章节","方式","背景","设置")
-                                    options.forEachIndexed { i, label ->
-                                        Column(
-                                            Modifier.weight(1f).heightIn(min = 48.dp)
-                                                .clip(RoundedCornerShape(18.dp))
-                                                .background(if (i == 0) Color.White.copy(.08f) else Color.Transparent)
-                                                .combinedClickable(
-                                                    role=Role.Button,
-                                                    onLongClick=if(i==1) {{
-                                                        readerFeedback(l)
-                                                        captureVisiblePosition()
-                                                        l.sheet="reader-mode"
-                                                    }} else null,
-                                                    onLongClickLabel=if(i==1)"选择横向翻页方向" else null,
-                                                    onClick={
-                                                        readerFeedback(l)
-                                                        when (i) {
-                                                            0 -> { captureVisiblePosition(); l.sheet = "chapters" }
-                                                            2 -> changeReaderProfile(l){it.cycleReaderBackground()}
-                                                            1 -> {
-                                                                val (page,offset)=captureVisiblePosition()
-                                                                if(!single)readerState(l).stripAnchor=ReaderStripAnchor(readRequest,page,offset)
-                                                                changeReaderProfile(l){it.toggledReadingMode()}
-                                                            }
-                                                            3 -> { captureVisiblePosition();l.sheet="reading-settings" }
-                                                        }
-                                                    }
-                                                )
-                                                .semantics {
-                                                    contentDescription=when(i){1->"阅读方式";2->"阅读背景";3->"阅读设置";else->label}
-                                                    stateDescription=when(i){
-                                                        2->when(profile.background){0->"纯黑";1->"纯白";else->"自动"}
-                                                        1->if(single)"左右翻页" else "上下滚动"
-                                                        else->label
-                                                    }
-                                                }
-                                                .padding(vertical = 6.dp),
-                                            horizontalAlignment = Alignment.CenterHorizontally,
-                                            verticalArrangement = Arrangement.Center,
-                                        ) {
-                                            val tint = if (i == 0) l.host.appearance.readerAccent(l.current.id) else Color.White
-                                            when(i){
-                                                0->Icon(Icons.Rounded.List,null,Modifier.size(22.dp),tint=tint)
-                                                1->ReaderModeSymbol(single,tint)
-                                                2->ReaderBackgroundSymbol(profile.background,tint)
-                                                else->ReaderSettingsSymbol(tint)
+                                    Column(
+                                        Modifier.size(48.dp).clip(RoundedCornerShape(16.dp))
+                                            .clickable(role=Role.Button) {
+                                                readerFeedback(l);captureVisiblePosition();l.sheet="reader"
                                             }
-                                            Text(label, color = tint, fontSize = 11.sp, lineHeight = 15.sp, maxLines=1, overflow=TextOverflow.Ellipsis)
-                                        }
+                                            .semantics { contentDescription="阅读设置" },
+                                        horizontalAlignment=Alignment.CenterHorizontally,
+                                        verticalArrangement=Arrangement.Center,
+                                    ) {
+                                        ReaderSettingsSymbol(Color.White.copy(.95f))
+                                        Text("设置",color=Color.White.copy(.95f),fontSize=11.sp,lineHeight=15.sp)
                                     }
                                 }
                             }
@@ -1175,41 +1226,6 @@ internal fun readerStatusHysteresis(luminance:Float,previous:Boolean):Boolean = 
 }
 
 @Composable
-private fun ReaderModeSymbol(horizontal:Boolean,tint:Color){
-    Canvas(Modifier.size(22.dp)){
-        val u=size.minDimension/24f
-        val pen=1.65f*u
-        val stroke=Stroke(pen,cap=StrokeCap.Round,join=StrokeJoin.Round)
-        if(horizontal){
-            drawRoundRect(tint,Offset(2*u,5*u),Size(9*u,14*u),CornerRadius(2*u),style=stroke)
-            drawRoundRect(tint,Offset(13*u,5*u),Size(9*u,14*u),CornerRadius(2*u),style=stroke)
-            drawLine(tint,Offset(5*u,9*u),Offset(8*u,9*u),pen,StrokeCap.Round)
-            drawLine(tint,Offset(16*u,9*u),Offset(19*u,9*u),pen,StrokeCap.Round)
-        }else{
-            drawRoundRect(tint,Offset(5*u,2*u),Size(14*u,9*u),CornerRadius(2*u),style=stroke)
-            drawRoundRect(tint,Offset(5*u,13*u),Size(14*u,9*u),CornerRadius(2*u),style=stroke)
-            drawLine(tint,Offset(9*u,5.9f*u),Offset(15*u,5.9f*u),pen,StrokeCap.Round)
-            drawLine(tint,Offset(9*u,16.9f*u),Offset(15*u,16.9f*u),pen,StrokeCap.Round)
-        }
-    }
-}
-
-@Composable
-private fun ReaderBackgroundSymbol(background:Int,tint:Color){
-    Canvas(Modifier.size(22.dp)){
-        val u=size.minDimension/24f
-        val pen=1.65f*u
-        drawRoundRect(tint,Offset(3*u,3*u),Size(18*u,18*u),CornerRadius(5*u),
-            style=Stroke(pen,cap=StrokeCap.Round,join=StrokeJoin.Round))
-        val r=5.2f*u
-        val origin=Offset(center.x-r,center.y-r)
-        if(background==1)drawCircle(tint,r)
-        else if(background!=0)drawArc(tint,90f,180f,true,topLeft=origin,size=Size(r*2,r*2))
-        drawCircle(tint,r,style=Stroke(pen))
-    }
-}
-
-@Composable
 private fun ReaderSettingsSymbol(tint:Color){
     Canvas(Modifier.size(22.dp)){
         val u=size.minDimension/24f
@@ -1218,30 +1234,6 @@ private fun ReaderSettingsSymbol(tint:Color){
             drawLine(tint,Offset(3*u,y*u),Offset((knob-2.6f)*u,y*u),pen,StrokeCap.Round)
             drawCircle(tint,2.6f*u,Offset(knob*u,y*u),style=Stroke(pen))
             drawLine(tint,Offset((knob+2.6f)*u,y*u),Offset(21*u,y*u),pen,StrokeCap.Round)
-        }
-    }
-}
-
-@Composable
-private fun ReaderOrientationSymbol(orientation:Int,tint:Color){
-    Canvas(Modifier.size(24.dp)){
-        val u=size.minDimension/24f
-        val pen=1.65f*u
-        val style=Stroke(pen,cap=StrokeCap.Round,join=StrokeJoin.Round)
-        val landscape=orientation==2
-        val w=(if(landscape)18f else 11f)*u
-        val h=(if(landscape)11f else 18f)*u
-        if(orientation==0){
-            // A single centered device with an open rotation cue, not two competing glyphs.
-            drawArc(tint,205f,110f,false,topLeft=Offset(1.5f*u,1.5f*u),size=Size(21*u,21*u),style=style)
-            drawLine(tint,Offset(20.0f*u,5.1f*u),Offset(20.8f*u,9*u),pen,StrokeCap.Round)
-            drawLine(tint,Offset(20.8f*u,9*u),Offset(17f*u,7.7f*u),pen,StrokeCap.Round)
-            drawRoundRect(tint,Offset(8*u,7*u),Size(8*u,13*u),CornerRadius(2.2f*u),style=style)
-            drawLine(tint,Offset(11*u,17.5f*u),Offset(13*u,17.5f*u),pen,StrokeCap.Round)
-        }else{
-            drawRoundRect(tint,Offset(center.x-w/2,center.y-h/2),Size(w,h),CornerRadius(2.9f*u),style=style)
-            if(landscape)drawLine(tint,Offset(center.x-w/2+2.6f*u,center.y-u),Offset(center.x-w/2+2.6f*u,center.y+u),pen,StrokeCap.Round)
-            else drawLine(tint,Offset(center.x-u,center.y+h/2-2.6f*u),Offset(center.x+u,center.y+h/2-2.6f*u),pen,StrokeCap.Round)
         }
     }
 }
@@ -1268,14 +1260,13 @@ private fun ReaderBrightnessSymbol(auto:Boolean,tint:Color){
 
 /** Manual brightness uses one continuous rail. Auto mode never writes a manual level. */
 @Composable
-private fun ReaderBrightnessControl(l:Library,profile:ReaderProfile,onOrientation:()->Unit){
+private fun ReaderBrightnessControl(l:Library,profile:ReaderProfile){
     val auto=profile.light!=2
     var value by remember(profile.manual){mutableFloatStateOf(profile.manual)}
     val enabledTint=l.host.appearance.readerAccent(l.current.id)
     Row(Modifier.fillMaxWidth().padding(horizontal=4.dp),verticalAlignment=Alignment.CenterVertically){
-        Box(Modifier.size(44.dp).clip(RoundedCornerShape(16.dp)).clickable(role=Role.Button){readerFeedback(l);onOrientation()}
-            .semantics{contentDescription="屏幕方向";stateDescription=listOf("跟随系统","固定竖屏","固定横屏")[profile.orientation]},contentAlignment=Alignment.Center){
-            ReaderOrientationSymbol(profile.orientation,Color.White.copy(.92f))
+        Box(Modifier.size(36.dp),contentAlignment=Alignment.Center){
+            ReaderBrightnessSymbol(false,Color.White.copy(.72f))
         }
         ReaderBrightnessRail(value,!auto,enabledTint,Modifier.weight(1f),
             preview={value=it;l.manual=it},
@@ -1470,7 +1461,7 @@ private fun ReaderTopAction(
 ) {
     val tint = Color.White.copy(alpha = if (enabled) .95f else .32f)
     Column(
-        Modifier.size(46.dp).clip(RoundedCornerShape(16.dp))
+        Modifier.size(48.dp).clip(RoundedCornerShape(16.dp))
             .clickable(enabled = enabled, role = Role.Button, onClick = action)
             .semantics { contentDescription = label },
         horizontalAlignment = Alignment.CenterHorizontally,

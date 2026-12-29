@@ -83,7 +83,7 @@ internal fun planSubscriptionUpdate(
         }
         val oldMember = (exactMember ?: previousBySite[site]?.singleOrNull()
             ?.takeIf { incomingBySite[site]?.size == 1 && it.remoteId !in matched &&
-                MistPluginManifest.ofProvider(source)==null &&
+                !isRetiredPlugin(source) &&
                 !it.remoteId.startsWith("${it.sourceName}|${it.website}|mistplugin:") &&
                 (!allowRestoreDeleted || byLocal[it.localId]==null) })
         val previousLocal = oldMember?.let { byLocal[it.localId] }
@@ -98,7 +98,7 @@ internal fun planSubscriptionUpdate(
             continue
         }
         val localId = old?.id ?: oldMember?.localId?.takeIf { source.validStableSourceId(it) && byLocal[it]==null } ?: allocateSourceLocalId(source,byLocal)
-        val next = source.copy(
+        val next = retainLocalSourcePresentation(source,old).copy(
             active = old?.active ?: true,
             stableId = localId.takeIf { source.validStableSourceId(it) },
         )

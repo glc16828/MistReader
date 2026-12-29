@@ -8,18 +8,14 @@ class CoverPalette42Test {
         assertEquals(7,PaletteDefault)
         assertNull(sampledCoverTone(intArrayOf(0xffffffff.toInt(),0xff101010.toInt(),0xffcccccc.toInt())))
     }
-    @Test fun migrationRetainsOldPresetAsCustomAndHexIsBounded() {
-        assertEquals(PaletteDefault,paletteSelection(7).first)
-        assertEquals(PaletteCover,paletteSelection(8).first)
-        assertEquals(PaletteDefault,paletteSelection(9).first)
-        assertEquals(PaletteCustom to 0xff925621.toInt(),paletteSelection(4))
-        assertEquals(PaletteCustom to 0xff123456.toInt(),paletteSelection(PaletteCustom,0x00123456))
-        assertEquals(0xff123abc.toInt(),parseCustomAccent("#123ABC"))
-        assertNull(parseCustomAccent("123"))
-        assertNull(parseCustomAccent("12345678"))
-        assertNull(parseCustomAccent("ZZZZZZ"))
+    @Test fun onlyCoverAndMonochromeAreSelectable() {
+        assertEquals(PaletteDefault,paletteSelection(PaletteDefault))
+        assertEquals(PaletteCover,paletteSelection(PaletteCover))
+        for(legacy in listOf(-1,0,1,2,3,4,5,6,PaletteMonet,PaletteCustom,999)) {
+            assertEquals(PaletteDefault,paletteSelection(legacy))
+        }
     }
-    @Test fun customArbitraryColorsStayReadable(){
+    @Test fun accentAdjustmentStaysReadable(){
         listOf(0xff000000,0xffffffff,0xff00ff00,0xffff0000,0xff0000ff,0xff787878).forEach{c->
             for(dark in listOf(false,true)){
                 val accent=accessibleAccent(c.toInt(),dark)

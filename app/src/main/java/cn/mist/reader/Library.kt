@@ -133,9 +133,6 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     }
     private val chapterFingerprints=LinkedHashMap<String,Pair<Map<String,String>,String>>()
     private var pendingSourceImportJob:Job?=null
-    private var rebuildTargets by mutableStateOf<List<NativeSiteRebuildTarget>>(emptyList())
-    val rebuildTargetCount:Int get()=rebuildTargets.size
-    var rebuildingSources by mutableStateOf(false)
         private set
     val sourceImportCancelable:Boolean get()=importing && pendingSourceImportJob?.isActive==true && !sourcesSaving
     fun cancelPendingSourceImport() { if(sourceImportCancelable)pendingSourceImportJob?.cancel() }
@@ -510,7 +507,8 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     }
 
     private fun pruneDurableHealth(old:List<Provider>,next:List<Provider>) {
-        if(old.associate{it.id to it.rules}==next.associate{it.id to it.rules})return
+        val oldRules=old.associate{it.id to it.rules}
+        if(oldRules.size==next.size&&next.all{sameEffectiveSourceRules(oldRules[it.id],it.rules)})return
         val archive=archiveObsoleteSourceHealth(old,next,retainedSourceHealth,sourceHealthArchive,System.currentTimeMillis())
         if(archive!=sourceHealthArchive) {
             sourceHealthArchive=archive
@@ -521,9 +519,9 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     }
 
     private fun publishSourceHealth(provider:Provider,health:SourceHealth,startedAt:Long=0L) {
-        if(sourceRulesById[provider.id]!=provider.rules)return
+        if(!sameEffectiveSourceRules(sourceRulesById[provider.id],provider.rules))return
         val previous=retainedSourceHealth[provider.id]
-        val fingerprint=stableRulesFingerprint(provider.rules)
+        val fingerprint=effectiveSourceFingerprint(provider.rules)
         val now=System.currentTimeMillis()
         val next=mergeSourceHealth(previous,health.copy(fingerprint=fingerprint),now,if(startedAt==0L)now else startedAt)
         retainedSourceHealth=retainedSourceHealth+(provider.id to next)
@@ -1326,8 +1324,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                             "mode" -> if(v.isNumber) editor.putInt(key, v.asInt.coerceIn(0, 7))
                             "light" -> if(v.isNumber) editor.putInt(key,if(v.asInt==2)2 else 1)
                             "appearance_theme","appearance_quality" -> if(v.isNumber) editor.putInt(key,v.asInt.coerceIn(0,2))
-                            "appearance_palette" -> if(v.isNumber) editor.putInt(key,v.asInt.coerceIn(0,PaletteCustom))
-                            "appearance_customColor" -> if(v.isNumber) editor.putInt(key,v.asInt or 0xff000000.toInt())
+                            "appearance_palette" -> if(v.isNumber) editor.putInt(key,paletteSelection(v.asInt))
                             "reader.profile","reader.bookProfiles","reader.scrolls","reader.ratios" ->
                                 if(v.isString) safeReaderSetting(key,v.asString)?.let { editor.putString(key,it) }
                             "searchConcurrency" -> if(v.isNumber) editor.putInt(key,v.asInt.coerceIn(2,8))
@@ -1751,7 +1748,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         return synchronized(chapterFingerprints) {
             val cached=chapterFingerprints[provider.id]
             if(cached!=null && cached.first==provider.rules) cached.second
-            else stableRulesFingerprint(provider.rules).also { fingerprint->
+            else effectiveSourceFingerprint(provider.rules).also { fingerprint->
                 chapterFingerprints[provider.id]=provider.rules to fingerprint
                 if(chapterFingerprints.size>64)chapterFingerprints.remove(chapterFingerprints.keys.first())
             }
@@ -1776,7 +1773,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     )
 
     private fun smartSourceAllowed(p:Provider):Boolean =
-        p.active && p.readUsable && p.rules.keys.none{it.startsWith("mistPlugin",ignoreCase=true)} &&
+        p.active && p.readUsable && !isRetiredPlugin(p) &&
             sourceInfo[p.id]?.status !in setOf("仅预览","需要授权","原生待适配")
 
     private suspend fun tryAutomaticReaderSwitch(
@@ -2147,7 +2144,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         }
     }
 
-    suspend fun readSourceInput(uri: Uri?, address: String, collectRebuildTargets:Boolean=false): SourceImportBatch {
+    suspend fun readSourceInput(uri: Uri?, address: String): SourceImportBatch {
         if(importing)sourceImportPhase="正在读取图源…"
         val bytes = if (uri != null) withContext(Dispatchers.IO) {
             requireNotNull(host.contentResolver.openInputStream(uri)) { "无法打开图源文件" }.use {
@@ -2156,52 +2153,10 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         } else withTimeoutOrNull(45_000L) {
             boundedSourceHealthIO { Network.bytes(address,limit=16_000_000) }
         } ?: throw IOException("读取图源超时")
-        if(importing)sourceImportPhase="正在转换并过滤规则…"
-        val parsed=runInterruptible(Dispatchers.Default) {
+        if(importing)sourceImportPhase="正在检查并过滤规则…"
+        return runInterruptible(Dispatchers.Default) {
             val text=runCatching{unpack(bytes)}.getOrElse{bytes.toString(Charsets.UTF_8)}
-            val report=importSourceBatch(text)
-            val targets=if(collectRebuildTargets)nativeSiteRebuildTargets(text,report) else emptyList()
-            report to targets
-        }
-        if(collectRebuildTargets)rebuildTargets=parsed.second
-        return parsed.first
-    }
-
-    /** Explicit in-app batch action, only from a prepared import preview. 8 sites
-     * at most, three observed same-origin HTML documents per site, cancellable.
-     * Structural candidates still need normal manual online image verification. */
-    fun rebuildSkippedSources() {
-        if(importing||sourcesSaving||!ready||rebuildTargets.isEmpty())return
-        var report=(previewImportReport ?: return).nativeOnly()
-        val rejected=report.rejected.map{it.index}.toSet()
-        val batch=rebuildTargets.filter{it.index in rejected}.take(8)
-        if(batch.isEmpty()){rebuildTargets=emptyList();return}
-        importing=true;rebuildingSources=true;importKeepMetadataOnly=false
-        sourceImportPhase="正在分析公开网页结构…"
-        pendingSourceImportJob=scope.launch {
-            try {
-                for((index,target) in batch.withIndex()) {
-                    ensureActive()
-                    sourceImportPhase="网页结构重建 ${index+1}/${batch.size}…"
-                    val result=withTimeoutOrNull(22_000L) {
-                        boundedSourceHealthIO {
-                            rebuildPublicSiteTemplate(target,true) { address,limit->
-                                Network.structureDocument(target.website,address,limit)
-                            }
-                        }
-                    } ?: SiteTemplateResult(reason="网页结构分析超时")
-                    report=withContext(Dispatchers.Default){applyRebuiltSource(report,target,result)}
-                    rebuildTargets=rebuildTargets.filterNot{it.index==target.index}
-                    rawPreviewImportReport=report;previewImportReport=report;previewSources=report.accepted
-                    importSummary=report.summary(providers)
-                }
-            } catch(e:CancellationException){throw e}
-            finally {
-                pendingSourceImportJob=null;rebuildingSources=false;importing=false;sourceImportPhase=""
-                previewImportReport?.let{
-                    rememberImportDiagnostics(it,providers);rememberImportAudit(it,"预览")
-                }
-            }
+            importSourceBatch(text)
         }
     }
 
@@ -2295,7 +2250,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         importSummary = report.summary(old)
         rememberImportDiagnostics(report,old)
         rememberImportAudit(report,"已保存",old)
-        rebuildTargets=emptyList()
+
         previewSources = emptyList()
         previewImportReport = null
         rawPreviewImportReport = null
@@ -2319,7 +2274,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 pendingSourceImportJob=null
                 commitImported(report,address.takeIf { uri==null })
             }
-            catch (e: CancellationException) { rememberImportAudit(null,"已取消",message="已取消读取或转换");throw e }
+            catch (e: CancellationException) { rememberImportAudit(null,"已取消",message="已取消读取或检查");throw e }
             catch (e: Exception) { rememberImportAudit(null,"失败",message=sourceDiagnostic(e.message));notify("导入失败：${sourceDiagnostic(e.message)}") }
             finally { pendingSourceImportJob=null;importing = false;sourceImportPhase="" }
         }
@@ -2330,7 +2285,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         val address = sourceText.trim()
         sourceImportPhase="正在读取图源…"
         importing = true
-        rebuildTargets=emptyList()
+
         previewSources=emptyList()
         previewImportReport=null
         rawPreviewImportReport=null
@@ -2338,7 +2293,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         previewSubscriptionAddress=null
         pendingSourceImportJob=scope.launch {
             try {
-                val raw = readSourceInput(uri, address, collectRebuildTargets=true)
+                val raw = readSourceInput(uri, address)
                 rawPreviewImportReport=raw
                 val report=withContext(Dispatchers.Default){raw.nativeOnly()}
                 previewSources = report.accepted
@@ -2347,7 +2302,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 importSummary = report.summary(providers)
                 rememberImportDiagnostics(report,providers)
                 rememberImportAudit(report,"预览")
-            } catch (e: CancellationException) { rememberImportAudit(null,"已取消",message="已取消读取或转换");throw e }
+            } catch (e: CancellationException) { rememberImportAudit(null,"已取消",message="已取消读取或检查");throw e }
             catch (e: Exception) { rememberImportAudit(null,"失败",message=sourceDiagnostic(e.message));notify("导入预览失败：${sourceDiagnostic(e.message)}") }
             finally { pendingSourceImportJob=null;importing=false;sourceImportPhase="" }
         }
@@ -2380,7 +2335,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
 
     fun cancelSourceImport() {
         if(importAuditPreviewTime!=null)rememberImportAudit(previewImportReport,"已取消")
-        rebuildTargets=emptyList()
+
         previewSources=emptyList();previewImportReport=null;rawPreviewImportReport=null
         importKeepMetadataOnly=false;previewSubscriptionAddress=null;importSummary=""
     }
@@ -2458,7 +2413,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         sourceTestJob?.cancel()
         val generation=++sourceTestGeneration
         sourceTestCompleted=false
-        val selected=items.distinctBy { it.id }.filter { sourceRulesById[it.id]==it.rules }
+        val selected=items.distinctBy { it.id }.filter { sameEffectiveSourceRules(sourceRulesById[it.id],it.rules) }
         val staticFailures=selected.filter { sourceReasons[it.id]!=null }
         val candidates=selected.filterNot { it in staticFailures }
         sourceTestPendingIds=candidates.map { it.id }.toMutableSet()
@@ -2471,7 +2426,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         val samples=if(incognito)emptyMap() else history.filter{spot->
             val previous=sourceInfo[spot.book.sid]
             val rules=sourceRulesById[spot.book.sid]
-            previous!=null&&rules!=null&&previous.fingerprint==stableRulesFingerprint(rules)&&
+            previous!=null&&rules!=null&&previous.fingerprint==effectiveSourceFingerprint(rules)&&
                 (previous.lastVerifiedAt>0||previous.lastCachedAt>0||previous.status=="正常")
         }.distinctBy{it.book.sid}.associate{it.book.sid to it.book}
         val backend=object:SourceHealthBackend {
@@ -2495,13 +2450,13 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                                 ensureActive()
                                 val p=iterator.next()
                                 val started=System.currentTimeMillis()
-                                if(sourceRulesById[p.id]==p.rules) {
+                                if(sameEffectiveSourceRules(sourceRulesById[p.id],p.rules)) {
                                     val health=try { withContext(Dispatchers.Default) { probeSourceHealth(p,word,backend,preferredBook=samples[p.id]) } }
                                     catch(e:CancellationException){throw e}
                                     catch(e:Exception){SourceHealth("待检查",sourceDiagnostic(e.message),System.currentTimeMillis()-started)}
                                     if(generation!=sourceTestGeneration)return@launch
                                     publishSourceHealth(p,health,started)
-                                    if(sourceRulesById[p.id]==p.rules)batchReportedIds=batchReportedIds+p.id
+                                    if(sameEffectiveSourceRules(sourceRulesById[p.id],p.rules))batchReportedIds=batchReportedIds+p.id
                                 }
                                 sourceTestPendingIds.remove(p.id)
                                 sourceTestDone++

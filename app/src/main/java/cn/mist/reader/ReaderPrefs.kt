@@ -88,6 +88,7 @@ internal data class ReaderStripAnchor(val request:Int,val page:Int,val offset:In
 
 class ReaderProfileState(initial: ReaderProfile) {
     internal var stripAnchor:ReaderStripAnchor?=null
+    internal var panelBackground by mutableStateOf(androidx.compose.ui.graphics.Color(0xff17171c))
     var profile by mutableStateOf(initial)
     var bookId by mutableStateOf<String?>(null)
 }
@@ -115,7 +116,10 @@ fun applyReaderOverrides(l: Library, bookId: String) {
     // Keep a manual screen orientation only through the active reader session, including
     // chapter changes and source switches. Leaving the reader clears it.
     val orientation=if(state.bookId!=null && l.screen==Screen.Reader)state.profile.orientation else 0
-    if (state.bookId != bookId) state.stripAnchor=null
+    if (state.bookId != bookId) {
+        state.stripAnchor=null
+        state.panelBackground=androidx.compose.ui.graphics.Color(0xff17171c)
+    }
     state.bookId = bookId
     state.profile = defaults(l).copy(orientation=orientation)
     applyProfile(l, state.profile)
@@ -126,6 +130,7 @@ fun restoreReaderDefaults(l: Library) {
     val state = readerState(l)
     state.bookId = null
     state.stripAnchor=null
+    state.panelBackground=androidx.compose.ui.graphics.Color(0xff17171c)
     state.profile = defaults(l)
     applyProfile(l, state.profile)
     if (l.host.requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED)

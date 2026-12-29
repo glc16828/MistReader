@@ -74,7 +74,7 @@ fun mergeImportedSources(old:List<Provider>,incoming:List<Provider>):List<Provid
         val previous=byRemote[p.remoteIdentity]?.firstOrNull()
         // A new variant gets its full fingerprint; old records and their history stay untouched.
         val targetId=previous?.id ?: allocateSourceLocalId(p,byId)
-        val retained=p.copy(active=previous?.active ?: true,
+        val retained=retainLocalSourcePresentation(p,previous).copy(active=previous?.active ?: true,
             stableId=targetId.takeIf { p.validStableSourceId(it) })
         byId[retained.id]=retained
     }
