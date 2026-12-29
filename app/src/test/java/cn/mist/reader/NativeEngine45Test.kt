@@ -85,6 +85,7 @@ class NativeEngine45Test {
         val malformed=fixtureProvider(mapOf("ruleBookContent" to pipeline("""{"select":"@root","steps":[{"op":"fetch","url":"/other"}]}""")))
         assertFalse(malformed.readUsable)
         assertFalse(fixtureProvider(mapOf("rulePageRender" to "js")).readUsable)
+        assertFalse(fixtureProvider(mapOf("rulePageRender" to "dom")).readUsable)
     }
 
     @Test fun cursorRequestsOnlyFollowExplicitSameOrigin() {

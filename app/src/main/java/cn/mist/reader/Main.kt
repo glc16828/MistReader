@@ -144,7 +144,6 @@ class Main : ComponentActivity() {
         installDiagnostics()
         appearance=Appearance(this)
         val appContext=applicationContext
-        DynamicWebRenderer.initialize(appContext)
         configureNat64Prefix {
             val manager=appContext.getSystemService(ConnectivityManager::class.java)
             val prefix=manager?.let { cm -> cm.activeNetwork?.let { cm.getLinkProperties(it)?.nat64Prefix } }

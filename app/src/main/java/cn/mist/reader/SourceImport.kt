@@ -274,7 +274,21 @@ internal fun importSourceBatch(text: String): SourceImportBatch {
                 else -> error("未知格式或专用脚本，需手动适配")
             }
             require(!isRetiredPlugin(rawProvider)){"插件格式已停用；请使用雾漫原生图源"}
-            val sanitized=sanitizeImportedProvider(rawProvider)
+            val safe=sanitizeImportedProvider(rawProvider)
+            // Retain a non-sensitive capability note even when legacy login fields
+            // were stripped. Public rules can still be verified independently.
+            val declaresLogin=listOfNotNull(obj,obj.obj("rules"),obj.obj("config")).any{ candidate->
+                listOf("loginUrl","loginUi","loginCheckJs").any { key->
+                    candidate.get(key)?.let { value->
+                        !value.isJsonNull && value.toString().trim('"').trim().lowercase() !in setOf("","false","0","[]","{}","null")
+                    }==true
+                }
+            }
+            val sanitized=if(declaresLogin){
+                val note="原规则声明登录配置（未导入）；雾漫仅尝试公开内容，受限章节需正常授权。"
+                val previous=safe["bookSourceComment"].take(1000).takeUnless{Provider.unsafe.containsMatchIn(it)}.orEmpty()
+                safe.copy(rules=safe.rules+("bookSourceComment" to listOf(previous,note).filter{it.isNotBlank()}.distinct().joinToString("\n")))
+            }else safe
             require(sanitized.name.length in 1..256 && !Provider.unsafe.containsMatchIn(sanitized.name) && sanitized.host.length in 1..4096 && sanitized.validStableSourceId(sanitized.remoteIdentity)) { "图源身份或长度无效" }
             val p=sanitized.copy(stableId=sanitized.remoteIdentity)
             require(p.canEnable) {

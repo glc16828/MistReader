@@ -125,7 +125,7 @@ fun nativeSourceAiPrompt(siteUrl:String="",siteDescription:String="",originalRul
         appendLine("4.5 数据管线：@pipe:{\"select\":\"selector\",\"mode\":\"nodes\",\"steps\":[...]}; 最多12步、4000节点。select 可为固定 CSS/XPath/JSONPath、@root 或 @raw，mode=nodes/values。")
         appendLine("""示例（虚构数据）：@pipe:{"select":"@css:script#data","steps":[{"op":"scriptData"},{"op":"decodeJson","mode":"assignment","name":"window.__PUBLIC_DATA__"},{"op":"select","rule":"$.items[*]","mode":"nodes"}]}。仅解析公开严格字面量，不执行脚本。""")
         appendLine("步骤：select(rule,mode)，scriptData，decodeJson(mode=json/assignment/jsonp,后两种需显式name)，base64Utf8，gzipBase64Utf8，object(fields:字段到选择器)，filter(rule,match=nonEmpty/equals/notEquals/contains,value)，distinct(rule)，sort(rule,type=text/number,descending)，reverse，take/drop(count)，join(delimiter)，urlEncode，transform(rule:原生op对象)。禁止动态代码及敏感字段。")
-        appendLine("分页：ruleSearchNextUrl、ruleFindNextUrl / ruleRecommendNextUrl 等显式公开同源下一页链接；ruleImageResolve 适用于中间公开页面后提取图片地址。仅提供已验证的真实链接和结构。")
+        appendLine("分页：ruleSearchNextUrl、ruleFindNextUrl / ruleRecommendNextUrl 等显式公开同源下一页链接；ruleImageResolve 适用于中间公开页面后提取图片地址。仅提供已验证的真实链接和结构。动态渲染尚未启用；不要声明 rulePageRender。")
         appendLine("使用实际已确认的 CSS、XPath 或 JSONPath，搜索变量 {{key}}、{{page}}；不得猜测接口、嵌入脚本或执行任意代码，不得绕过登录、付费或访问限制。")
         append("仅提供公开结构示例，不要附带账户、Cookie、令牌、签名、作品内容。用 bookSourceComment 说明是否需要登录、授权或付费、哪些能力已验证、哪些未验证；无法确认的字段请单列说明，不要宣称验证成功。")
     }

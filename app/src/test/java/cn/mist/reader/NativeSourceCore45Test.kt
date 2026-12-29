@@ -38,7 +38,12 @@ class NativeSourceCore45Test {
         assertEquals(1,report.rejected.size)
         assertFalse(export.json.contains("do-not-emit"))
         assertFalse(export.json.contains("@js:"))
-        assertEquals(1,importSourceBatch(export.json).fullNative)
+        val restored=importSourceBatch(export.json)
+        // The safe declarative part remains portable after stripping login URL;
+        // the source note makes its authorization boundary explicit.
+        assertEquals(2,restored.fullNative)
+        assertTrue(restored.accepted.first{it.name=="secret"}["bookSourceComment"].contains("登录配置（未导入）"))
+        assertFalse(restored.accepted.first{it.name=="secret"}.rules.containsKey("loginUrl"))
     }
     @Test fun presentationEditsDoNotChangeIdentityOrHealth() {
         val p=Provider(source,active=true)

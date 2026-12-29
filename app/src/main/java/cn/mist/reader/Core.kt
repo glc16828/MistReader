@@ -169,11 +169,9 @@ data class Provider(val rules: Map<String, String>, val active: Boolean = false,
     val readUnsupportedReason:String? get() {
         readCheck?.let { return it.issue }
         val issue=try {
-            identityIssue() ?: if(this["rulePageRender"] !in setOf("","dom")) "仅支持明确声明的公开 DOM 页面模式"
-            else if(this["rulePageRender"]=="dom" && (this["ruleImageResolve"].isNotBlank()||this["ruleContentNextUrl"].isNotBlank()))
-                "离线 DOM 仅支持单文档可见画页，暂不与中间画页或章节内翻页组合"
-            else if((this["rulePageRender"]=="dom"||this["ruleImageResolve"].isNotBlank()) &&
-                host.toHttpUrlOrNull()?.isHttps!=true) "公开 DOM 和中间画页需要 HTTPS 图源"
+            identityIssue() ?: if(this["rulePageRender"].trim() !in missingRuleMarkers) "此版本未启用动态网页渲染；请使用公开声明式数据规则"
+            else if(this["ruleImageResolve"].isNotBlank() &&
+                host.toHttpUrlOrNull()?.isHttps!=true) "中间画页需要 HTTPS 图源"
             else if(this["ruleBookContentDecoder"].trim() !in missingRuleMarkers)
                 "图片需要专用解码器" else ruleIssue(readKeys+listOf("ruleChapterUrl","ruleChapterNextUrl","ruleContentNextUrl","ruleImageResolve").filter{this[it].trim() !in missingRuleMarkers})
         }catch(_:Exception){"规则格式无效"}
@@ -1705,9 +1703,8 @@ object Network {
     }
 
     private fun fetch(url:String,ref:String,s:Provider,rule:String,stored:Map<String,String>?=null,search:Pair<String,Int>?=null,paging:Boolean=false,
-        pipelineOrigin:String?=null,renderDom:Boolean=false):Pair<Any,String> {
+        pipelineOrigin:String?=null):Pair<Any,String> {
         if(pipelineOrigin!=null)require(samePublicPipelineUrl(pipelineOrigin,url)!=null){"公开后续请求地址不安全"}
-        if(renderDom)require(url.toHttpUrlOrNull()?.query==null){"公开 DOM 仅支持无查询参数的章节地址"}
         val spec=parseRule(rule)
         val headers=sourceHeaders(s,rule,ref)+stored.orEmpty()
         val baseRequest=if(search==null)request(url,ref,headers)else searchRequest(s,search.first,search.second,headers)
@@ -1717,10 +1714,6 @@ object Network {
         }.build()
         return execute(outgoing).use {
             require(it.isSuccessful) { "HTTP ${it.code}" }
-            // A snapshot must never weaken an actual HTTP CSP. This offline
-            // renderer does not reproduce header-based server policy.
-            if(renderDom&&it.headers("Content-Security-Policy").any(String::isNotBlank))
-                throw IOException("网站声明 CSP 安全策略，离线渲染暂不支持")
             val cs=spec.charset?.let{charset(it)} ?: it.body?.contentType()?.charset()
                 ?: if(it.header("Content-Type").orEmpty().contains("gb",true))charset("GB18030")
                 else spec.queryCharset?.let{charset(it)} ?: Charsets.UTF_8
@@ -1853,34 +1846,17 @@ object Network {
         require(s.readUsable){s.readUnsupportedReason?:"图源不支持"}
         val inherited=b.variables.orEmpty()+c.variables.orEmpty()
         val resolve=s["ruleImageResolve"].takeIf{it.trim() !in missingRuleMarkers}
-        val dom=s["rulePageRender"]=="dom"
-        val publicMode=dom||resolve!=null
-        fun render(response:Pair<Any,String>):Pair<Any,String> {
-            val (node,address)=response
-            detectSourcePageRestriction(node)?.let{throw SourceAccessException(it)}
-            if(!dom)return response
-            require(node is Document){"公开 DOM 模式需要 HTML 页面"}
-            require(samePublicPipelineUrl(s.host,address)!=null){"公开 DOM 必须为同源 HTTPS"}
-            val title=node.title().lowercase()
-            require(listOf("just a moment","access denied","captcha","验证码","访问验证","访问受限").none{it in title}){"网页需要访问验证，请在网站正常处理"}
-            val rendered=Jsoup.parse(DynamicPageRenderer.render(node.outerHtml(),address),address)
-            detectSourcePageRestriction(rendered)?.let{throw SourceAccessException(it)}
-            return rendered to address
-        }
-        val (node,base)=render(fetch(c.url,b.url,s,s.contentUrlRule,c.requestHeaders,pipelineOrigin=s.host.takeIf{publicMode},renderDom=dom))
+        val publicMode=resolve!=null
+        val (node,base)=fetch(c.url,b.url,s,s.contentUrlRule,c.requestHeaders,pipelineOrigin=s.host.takeIf{publicMode})
         val references=boundedRulePages(node to base,s["ruleContentNextUrl"],24,inherited,
-            { next,ref -> render(fetch(next,ref,s,s["ruleContentNextUrl"],paging=true,pipelineOrigin=s.host.takeIf{publicMode})) }) { pageNode,pageAddress ->
+            { next,ref -> fetch(next,ref,s,s["ruleContentNextUrl"],paging=true,pipelineOrigin=s.host.takeIf{publicMode}) }) { pageNode,pageAddress ->
             detectSourcePageRestriction(pageNode)?.let { throw SourceAccessException(it) }
             val vars=Rules.variables(pageNode,listOf(s["ruleBookContent"]),inherited)
             val selected=Rules.values(pageNode,s["ruleBookContent"],false,vars)
-            val observed=if(dom)(pageNode as? Document)?.select("img[src]")?.mapNotNull { el->
-                absolute(pageAddress,el.attr("src")).toHttpUrlOrNull()?.takeIf{it.isHttps&&it.query==null&&it.fragment==null}?.toString()
-            }?.toSet().orEmpty() else emptySet()
             val refs=selected.mapNotNull { value ->
                 val raw=value.toString()
-                absolute(pageAddress,raw).takeIf{it.isNotBlank()&&(!dom||it in observed)}?.let{raw to pageAddress}
+                absolute(pageAddress,raw).takeIf{it.isNotBlank()}?.let{raw to pageAddress}
             }
-            if(dom)require(refs.size==selected.size&&refs.isNotEmpty()){"离线 DOM 仅允许已渲染的可见公开画页"}
             if(resolve!=null)require(refs.size==selected.size && refs.isNotEmpty()){"中间画页规则返回无效地址"}
             refs.also{SourceNetworkTrace.selection(selected.size,it.size,it.size)}
         }
