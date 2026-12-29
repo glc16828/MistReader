@@ -78,7 +78,11 @@ class SubscriptionTest {
         val first=planSubscriptionUpdate(listOf(a,b),listOf(a,b),address,null)
         val c=source("甲","/c?q=searchKey")
         val refresh=planSubscriptionUpdate(first.providers,listOf(c),address,first.subscription)
-        assertEquals(setOf(a.remoteIdentity,b.remoteIdentity,c.remoteIdentity),refresh.providers.map{it.id}.toSet())
+        // Existing providers retain their local legacy IDs; only the new variant receives a fingerprint ID.
+        assertEquals(setOf(a.id,b.id,c.remoteIdentity),refresh.providers.map{it.id}.toSet())
+        assertEquals(setOf(a.remoteIdentity,b.remoteIdentity,c.remoteIdentity),refresh.providers.map{it.remoteIdentity}.toSet())
+        assertEquals(a.rules,refresh.providers.first{it.id==a.id}.rules)
+        assertEquals(b.rules,refresh.providers.first{it.id==b.id}.rules)
         assertEquals(1,refresh.subscription.added)
         assertEquals(2,refresh.subscription.disappeared)
     }
