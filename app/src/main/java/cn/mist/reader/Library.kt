@@ -269,7 +269,6 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         private set
     var backupFailure by mutableStateOf("")
         private set
-        private set
     var wifiOnly by mutableStateOf(prefs.getBoolean("wifiOnly", false))
         private set
     var cacheLimitMb by mutableIntStateOf(prefs.getInt("cacheLimitMb",256).coerceIn(64,2048))
@@ -2276,7 +2275,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         if (!append) {
             sourceSearchPages.clear()
             val sampleIds=stories.map { it.id }.toSet()
-            results = (shelf+history.map { it.book }).distinctBy { it.id }
+            results = (shelf+(if(incognito)emptyList() else history.map { it.book })).distinctBy { it.sid to it.id }
                 .filter { it.id !in sampleIds && nativeResultAvailable(it) && displayComicText(it.title).contains(word,true) }
                 .mapNotNull(::normalizedComicBook)
         }
