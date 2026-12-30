@@ -52,8 +52,6 @@ class BackupReliability501DeviceTest {
             lateinit var oldShelf:List<Book>
             lateinit var oldHistory:List<Spot>
             lateinit var oldMarks:List<Spot>
-            lateinit var oldMetadata:Map<String,BookMeta>
-            lateinit var oldCats:List<String>
             lateinit var oldOffsets:Map<String,*>
             var oldAuto=false
             var oldSmartSwitch=true
@@ -62,7 +60,7 @@ class BackupReliability501DeviceTest {
             scenario.onActivity { activity->
                 lib=activity.lib
                 oldProviders=lib.providers;oldShelf=lib.shelf;oldHistory=lib.history
-                oldMarks=lib.marks;oldMetadata=lib.bookMeta;oldCats=lib.categories
+                oldMarks=lib.marks
                 oldOffsets=lib.prefs.all.toMap()
                 oldAuto=lib.autoBackup;oldSmartSwitch=lib.readerSmartSwitch
                 file=File(lib.files,"library-backup.json")
@@ -132,7 +130,7 @@ class BackupReliability501DeviceTest {
                 scenario.onActivity{
                     lib=it.lib
                     lib.changeAutoBackup(false)
-                    lib.shelf=oldShelf;lib.history=oldHistory;lib.marks=oldMarks;lib.bookMeta=oldMetadata;lib.categories=oldCats
+                    lib.shelf=oldShelf;lib.history=oldHistory;lib.marks=oldMarks
                     lib.persistSources(oldProviders)
                     lib.flushHistory()
                     val editor=lib.prefs.edit()

@@ -23,9 +23,17 @@ class LocalFavorite42Test {
         val book=Book(id,"本地测试","本地","/local/$id/0",listOf("/local/$id/0"),local=true)
         ui.runOnIdle {
             l.shelf=listOf(book)
+            assertTrue(l.prefs.edit().putString("shelf",gson.toJson(l.shelf)).commit())
+            assertFalse(l.shelfMutationBusy501)
+            assertFalse(l.importing)
             l.removeFavorites(setOf(id))
+            assertTrue("deletion must be accepted",l.cacheMutationBusy501||l.shelf.none{it.id==id})
         }
-        ui.waitUntil(5000){!l.cacheMutationBusy501&&l.shelf.none{it.id==id}}
+        ui.waitUntil(12000){
+            val live=ui.activity.lib
+            !live.cacheMutationBusy501&&live.shelf.none{it.id==id}&&
+                live.prefs.getString("retainedLocalBooks","").orEmpty().contains(id)
+        }
         ui.runOnIdle {
             assertFalse(l.shelf.any{it.id==id})
             assertTrue(l.localCopies.any{it.id==id})
