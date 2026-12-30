@@ -5,6 +5,7 @@ import android.view.View
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.platform.LocalView
 
 /** Feedback describes deliberate user events, not composition/animation frames.
@@ -34,12 +35,17 @@ internal fun haptic(view: View, enabled: Boolean, kind: MistHaptic = MistHaptic.
 internal fun haptic(l: Library, kind: MistHaptic = MistHaptic.Tap) =
     haptic(l.host.window.decorView, l.touch, kind)
 
+/** Keep optional feedback routing separate from Compose's platform LocalView:
+ * real app controls use the actual view, while a feedback-only fixture can
+ * observe events without replacing the window or Android Compose owner. */
+internal val LocalMistHapticTarget49=staticCompositionLocalOf<View?>{null}
+
 /** Stable callback for pointer handlers: a live setting change cannot leave a
  * long-lived gesture handler using stale enablement. No emission on recomposition.
  */
 @Composable
 internal fun rememberHaptic(kind: MistHaptic = MistHaptic.Tap): () -> Unit {
-    val view = rememberUpdatedState(LocalView.current)
+    val view = rememberUpdatedState(LocalMistHapticTarget49.current ?: LocalView.current)
     val enabled = rememberUpdatedState(FeedbackEnabled.current)
     val effect = rememberUpdatedState(kind)
     return remember { { haptic(view.value, enabled.value, effect.value) } }

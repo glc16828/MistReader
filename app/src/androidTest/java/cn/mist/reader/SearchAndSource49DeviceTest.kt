@@ -165,8 +165,8 @@ class SourceSearch49DeviceTest {
             list.performScrollToIndex(0)
             list.performTouchInput{swipeDown()}
             ui.onNodeWithTag("source-search").performClick().performTextInput("下拉搜索合成 13")
-            ui.onNodeWithText("下拉搜索合成 13").assertIsDisplayed()
-            ui.onNodeWithText("下拉搜索合成 14").assertDoesNotExist()
+            ui.onNodeWithTag("source-row:${providers[13].id}").assertIsDisplayed()
+            ui.onNodeWithTag("source-row:${providers[14].id}").assertDoesNotExist()
             list.performTouchInput{swipeUp()}
             ui.onNodeWithTag("source-search").assertIsDisplayed()
             ui.onNodeWithContentDescription("收起搜索").performClick()

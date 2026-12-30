@@ -280,13 +280,12 @@ fun LiquidSwitch(checked:Boolean, change:(Boolean)->Unit, enabled:Boolean=true, 
     var drag by remember{mutableStateOf<Float?>(null)}
     var x by remember{mutableFloatStateOf(if(checked)1f else 0f)}
     val target=if(checked)1f else 0f
-    val view=androidx.compose.ui.platform.LocalView.current
+    val feedback=rememberHaptic()
     val latestChange by rememberUpdatedState(change)
     val latestChecked by rememberUpdatedState(checked)
-    val feedback by rememberUpdatedState(FeedbackEnabled.current)
     val commit:(Boolean)->Unit={value->
         if(value!=latestChecked){
-            haptic(view,feedback)
+            feedback()
             latestChange(value)
         }
     }

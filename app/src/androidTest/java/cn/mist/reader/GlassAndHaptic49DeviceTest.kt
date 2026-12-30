@@ -23,7 +23,6 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toPixelMap
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -109,7 +108,7 @@ class GlassAndHaptic49DeviceTest {
         var clickCount=0
         ui.setContent {
             MaterialTheme {
-                CompositionLocalProvider(LocalView provides recordingView, FeedbackEnabled provides enabled,ReduceMotion provides true){
+                CompositionLocalProvider(LocalMistHapticTarget49 provides recordingView, FeedbackEnabled provides enabled,ReduceMotion provides true){
                     val confirm=rememberHaptic(MistHaptic.Confirm)
                     val warning=rememberHaptic(MistHaptic.Warning)
                     Column {
