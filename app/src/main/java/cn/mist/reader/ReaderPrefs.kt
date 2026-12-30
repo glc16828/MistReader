@@ -18,7 +18,7 @@ data class ReaderProfile(
     val flip: Boolean = true,
     val fit: Int = 0,
     val wide: Int = 0,
-    val crop: Boolean = true,
+    val crop: Boolean = false,
     val filter: Int = 0,
     val background: Int = 2,
     val tapZones: Int = 0,
@@ -272,11 +272,14 @@ fun clearReaderScrollHistory(l:Library){
 private fun scrollKey(cache: ReaderProgressCache, bookId: String, chapter: Chapter): String =
     cache.hash(bookId + '\u0000' + chapter.url.ifBlank { chapter.name })
 
-fun readerScrollFor(l: Library, chapter: Chapter, page: Int): Int {
+internal fun readerScrollForBook(l: Library,bookId:String,chapter: Chapter,page:Int):Int {
+    if(l.incognito)return 0
     val cache = progressCache(l)
-    return cache.scrolls[scrollKey(cache, l.current.id, chapter)]?.takeIf { it.page == page }
+    return cache.scrolls[scrollKey(cache,bookId,chapter)]?.takeIf { it.page == page }
         ?.offset?.coerceIn(0, 1_000_000) ?: 0
 }
+fun readerScrollFor(l: Library, chapter: Chapter, page: Int): Int =
+    readerScrollForBook(l,l.current.id,chapter,page)
 
 fun storeReaderScrollFor(l: Library, bookId: String, chapter: Chapter, page: Int, offset: Int) {
     if (l.incognito) return

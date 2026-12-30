@@ -94,45 +94,66 @@ internal fun parseStructuredSelection(raw:String):StructuredSelection {
 
 private const val MAX_EMBEDDED_JSON = 2_000_000
 /** Strict JSON reader with independent text/depth/node bounds. No lenient JS literals. */
-internal fun boundedStrictJson(text:String):JsonElement? {
-    if(text.length !in 2..MAX_EMBEDDED_JSON)return null
+internal fun boundedStrictJson(text:String):JsonElement? =
+    boundedJsonTree(text,MAX_EMBEDDED_JSON,50_000)
+
+/** Network JSON has the existing 12 MB byte limit; unlike arbitrary foreign
+ * snippets, its ordinary structured responses may need more than 2 MB. */
+internal fun boundedResponseJson(text:String):JsonElement? =
+    boundedJsonTree(text,12_000_000,160_000)
+
+private fun boundedJsonTree(text:String,maxChars:Int,maxNodes:Int):JsonElement? {
+    if(text.length !in 2..maxChars)return null
     val raw=text.trim()
     if(!raw.startsWith('{') && !raw.startsWith('['))return null
-    var quoted=false;var escaped=false;var depth=0
-    for(c in raw) {
-        if(quoted) {
-            if(escaped)escaped=false else if(c=='\\')escaped=true else if(c=='"')quoted=false
-        } else when(c) {
-            '"' -> quoted=true
-            '[','{' -> if(++depth>48)return null
-            ']','}' -> if(--depth<0)return null
-        }
-    }
-    if(quoted || depth!=0)return null
-    return runCatching {
-        val reader=JsonReader(StringReader(raw)).apply { strictness=Strictness.STRICT }
-        val parsed=JsonParser.parseReader(reader)
-        require(reader.peek()==JsonToken.END_DOCUMENT && (parsed.isJsonObject || parsed.isJsonArray))
-        val pending=ArrayDeque<JsonElement>();pending.add(parsed)
-        var visited=0
-        while(pending.isNotEmpty()) {
-            val next=pending.removeLast()
-            require(++visited <= 50_000)
-            when {
-                next.isJsonArray -> {
-                    val array=next.asJsonArray
-                    require(array.size()+pending.size+visited<=50_000)
-                    pending.addAll(array)
-                }
-                next.isJsonObject -> {
-                    val entries=next.asJsonObject.entrySet()
-                    require(entries.size+pending.size+visited<=50_000)
-                    pending.addAll(entries.map{it.value})
+    // Enforce limits *before* allocating the tree. Gson's ordinary parseReader
+    // allocates oversized node collections and overwrites duplicate object keys.
+    // Repeated visibility/auth state cannot silently replace an earlier flag.
+    return try {
+        JsonReader(StringReader(raw)).use{ reader->
+            reader.strictness=Strictness.STRICT
+            var visited=0
+            fun read(depth:Int):JsonElement {
+                if(++visited%512==0&&Thread.currentThread().isInterrupted)
+                    throw java.util.concurrent.CancellationException("JSON 已取消")
+                require(depth<=48&&visited<=maxNodes){"JSON 数据超出边界"}
+                return when(reader.peek()) {
+                    JsonToken.BEGIN_ARRAY -> {
+                        reader.beginArray()
+                        val result=JsonArray()
+                        while(reader.hasNext())result.add(read(depth+1))
+                        reader.endArray()
+                        result
+                    }
+                    JsonToken.BEGIN_OBJECT -> {
+                        reader.beginObject()
+                        val result=JsonObject()
+                        while(reader.hasNext()){
+                            val key=reader.nextName()
+                            require(!result.has(key)){"JSON 对象包含重复字段"}
+                            result.add(key,read(depth+1))
+                        }
+                        reader.endObject()
+                        result
+                    }
+                    JsonToken.STRING -> JsonPrimitive(reader.nextString())
+                    JsonToken.BOOLEAN -> JsonPrimitive(reader.nextBoolean())
+                    JsonToken.NULL -> {reader.nextNull();JsonNull.INSTANCE}
+                    JsonToken.NUMBER -> {
+                        val number=reader.nextString()
+                        require(number.length<=128){"JSON 数值过长"}
+                        val exponent=number.indexOfFirst{it=='e'||it=='E'}
+                        if(exponent>=0)require(number.substring(exponent+1).toIntOrNull()?.let{it in -1000..1000}==true){"JSON 指数超出限制"}
+                        JsonPrimitive(com.google.gson.internal.LazilyParsedNumber(number))
+                    }
+                    else -> error("JSON 值格式无效")
                 }
             }
+            if(Thread.currentThread().isInterrupted)throw java.util.concurrent.CancellationException("JSON 已取消")
+            read(1).also{require(reader.peek()==JsonToken.END_DOCUMENT&&(it.isJsonObject||it.isJsonArray))}
         }
-        parsed
-    }.getOrNull()
+    }catch(e:java.util.concurrent.CancellationException){throw e}
+    catch(_:Exception){null}
 }
 
 internal fun selectInertData(root:Any,rule:StructuredSelection):List<Any> {

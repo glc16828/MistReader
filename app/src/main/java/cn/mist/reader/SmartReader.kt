@@ -14,7 +14,9 @@ internal fun sourceIdentity(value: String): String =
 
 internal enum class AlternativeMatch { Confirmed, Unverified, Different }
 
-private val unknownAuthor = setOf("", "未知", "佚名", "匿名", "unknown", "anonymous", "-", "n/a")
+private val unknownAuthor = setOf("", "未知", "佚名", "匿名", "无", "不详", "未知作者", "作者未知",
+    "未注明", "暂缺", "unknown", "anonymous", "none", "null", "-", "n/a", "n.a.")
+internal fun knownSourceAuthor49(value:String):Boolean=sourceIdentity(value) !in unknownAuthor
 private fun candidateTitle(value:String):String =
     sourceIdentity(value).replace(Regex("""[\p{P}\p{Z}\s]"""),"")
 
@@ -33,14 +35,14 @@ internal fun alternativeMatch(original: Book, candidate: Book): AlternativeMatch
     val other = sourceIdentity(candidate.title)
     val a = sourceIdentity(original.author)
     val b = sourceIdentity(candidate.author)
-    if(title==other && a !in unknownAuthor && b !in unknownAuthor && a==b) return AlternativeMatch.Confirmed
+    if(title==other && knownSourceAuthor49(a) && knownSourceAuthor49(b) && a==b) return AlternativeMatch.Confirmed
     if(title==other) return AlternativeMatch.Unverified
     val x=candidateTitle(alternativeQuery(title)); val y=candidateTitle(alternativeQuery(other))
     if(x.isNotEmpty() && x==y) return AlternativeMatch.Unverified
     // Only a long contained title with same known author is a plausible alias.
     // Numeric edition/volume differences must not become an exact match.
     if(minOf(x.length,y.length)>=4 && (x.contains(y)||y.contains(x)) &&
-        a !in unknownAuthor && a==b) return AlternativeMatch.Unverified
+        knownSourceAuthor49(a) && a==b) return AlternativeMatch.Unverified
     return AlternativeMatch.Different
 }
 
@@ -64,8 +66,9 @@ internal fun chapterIdentity(name: String): String {
 /** Refuse ambiguous titles in either catalogue. Do not match by ordinal/index. */
 internal fun equivalentChapter(chapter: Chapter, from: List<Chapter>, to: List<Chapter>): Chapter? {
     val key = chapterIdentity(chapter.name)
-    if (key.isBlank() || from.count { chapterIdentity(it.name) == key } != 1) return null
-    return to.singleOrNull { chapterIdentity(it.name) == key }
+    if (chapter.syntheticName || key.isBlank() || from.count { chapterIdentity(it.name) == key } != 1 ||
+        from.none { !it.syntheticName && chapterIdentity(it.name) == key }) return null
+    return to.singleOrNull { chapterIdentity(it.name) == key }?.takeUnless { it.syntheticName }
 }
 
 internal data class ReaderPosition(val page: Int, val offset: Int)

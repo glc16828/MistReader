@@ -38,54 +38,53 @@ import kotlin.math.abs
 import kotlin.math.min
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * Conservative trim: only rows/columns consisting almost entirely of similar white
- * or black pixels, and never more than 12% of each edge. Decode sizes are bounded.
- * Rotation/splitting apply only to landscape artwork; neither modifies original files.
+ * Crop only fully opaque, almost-white edge lines (including all corners).
+ * A single dark/colored point stops that edge scan. Retain a safety margin;
+ * do not infer empty space from an average or remove black artwork borders.
  */
 internal class ReaderImageTransform(
     private val trim: Boolean,
     private val rotateWide: Boolean,
     private val half: Int,
 ) : Transformation {
-    override val cacheKey: String = "mist-page-transform-v2:$trim:$rotateWide:$half"
+    override val cacheKey: String = "mist-page-transform-v3:$trim:$rotateWide:$half"
 
     override suspend fun transform(input: Bitmap, size: Size): Bitmap {
         var image = input
         if (trim && input.width > 60 && input.height > 60) {
             val w = input.width; val h = input.height
-            fun pure(horizontal: Boolean, fixed: Int): Boolean {
-                val length = if (horizontal) w else h
-                val step = (length / 80).coerceAtLeast(1)
-                var white = 0; var black = 0; var samples = 0
-                // Ignore a small corner region; jpeg scans can have corner marks.
-                for (p in length / 50 until length - length / 50 step step) {
-                    val c = if (horizontal) input.getPixel(p, fixed) else input.getPixel(fixed, p)
-                    val r = c shr 16 and 255; val g = c shr 8 and 255; val b = c and 255
-                    val max = maxOf(r, g, b); val min = minOf(r, g, b)
-                    if (max - min <= 22) {
-                        if (min >= 237) white++
-                        if (max <= 18) black++
-                    }
-                    samples++
+            // Full edge lines, not sparse samples: thin text is still detected.
+            // At most 8% or 256 pixels on each edge (one reusable scan buffer).
+            val row=IntArray(maxOf(w,h))
+            fun pure(horizontal:Boolean,fixed:Int):Boolean{
+                val length=if(horizontal)w else h
+                if(horizontal)input.getPixels(row,0,w,0,fixed,w,1)
+                else input.getPixels(row,0,1,fixed,0,1,h)
+                for(i in 0 until length){
+                    val c=row[i];val a=c ushr 24;val r=c shr 16 and 255
+                    val g=c shr 8 and 255;val b=c and 255
+                    if(a!=255 || minOf(r,g,b)<245 || maxOf(r,g,b)-minOf(r,g,b)>10)return false
                 }
-                return samples > 0 && maxOf(white, black) >= samples * .985f
+                return true
             }
-            fun scan(length: Int, pred: (Int)->Boolean): Int {
-                val cap = min(length * 12 / 100, 480)
-                var amount = 0
-                while (amount < cap && pred(amount)) amount++
-                return amount.takeIf { it >= 2 } ?: 0
+            suspend fun scan(length:Int,pred:(Int)->Boolean):Int{
+                val cap=min(length*8/100,256)
+                var amount=0
+                while(amount<cap && pred(amount)){kotlinx.coroutines.currentCoroutineContext().ensureActive();amount++}
+                val safety=maxOf(3,min(24,length/100))
+                return (amount-safety).coerceAtLeast(0)
             }
-            val top = scan(h) { pure(true, it) }
-            val bottom = scan(h) { pure(true, h - it - 1) }
-            val left = scan(w) { pure(false, it) }
-            val right = scan(w) { pure(false, w - it - 1) }
-            if (left + top + right + bottom > 0)
-                image = Bitmap.createBitmap(input, left, top, w - left - right, h - top - bottom)
+            val top=scan(h){pure(true,it)}
+            val bottom=scan(h){pure(true,h-it-1)}
+            val left=scan(w){pure(false,it)}
+            val right=scan(w){pure(false,w-it-1)}
+            if(left+top+right+bottom>0)
+                image=Bitmap.createBitmap(input,left,top,w-left-right,h-top-bottom)
         }
         if (image.width > image.height * 1.15f) {
             if (rotateWide) {
@@ -222,6 +221,7 @@ internal fun ReaderPage(
     modifier: Modifier = Modifier, foreground: Boolean = true, forceRefresh: Boolean = false,
     onTap: (Float, Float) -> Unit, onPalette: (Color) -> Unit = {}, onFresh: () -> Unit = {},
     onSwitchSource: (() -> Unit)? = null, onEndSwipe: (() -> Unit)? = null,
+    onStartSwipe: (() -> Unit)? = null, activeChapter:Boolean=true,
     onBodyDrag: () -> Unit = {}, onDecode: (Boolean) -> Unit = {},
 ) {
     var ratio by remember(path, profile.crop, profile.wide) {
@@ -239,10 +239,11 @@ internal fun ReaderPage(
     val effect = remember(profile.filter) { pageFilter(profile.filter) }
     // A successful forced mount writes fresh cache data. Keep that mount's policy stable and let
     // a later mount use the newly warmed cache rather than repeatedly refetching the same page.
-    val freshMount = remember(path, l.requestId) { forceRefresh }
-    val mountedRequest=remember(path,l.requestId){l.requestId}
-    val mountedBook=remember(path,l.requestId){l.current.id}
-    val checkProof = remember(path,l.requestId) { l.readerSourceProofFor(path) }
+    val freshMount = remember(path, l.readerWindowRevision) { forceRefresh }
+    val mountedRevision=remember(path,l.readerWindowRevision){l.readerWindowRevision}
+    val mountedBook=remember(path,l.readerWindowRevision){l.current.id}
+    val checkProof = if(activeChapter) l.readerSourceProofFor(path) else null
+    val latestDecoded by rememberUpdatedState(onDecode)
     val model = remember(path, profile.crop, profile.wide, profile.background, paged, half, retry, l.incognito, l.offlineOnly, freshMount) {
         readerImageRequest(l, path, profile, paged, half, retry, forceRefresh = freshMount)
     }
@@ -260,15 +261,16 @@ internal fun ReaderPage(
             failed = false
         }
     }
-    LaunchedEffect(failed,pendingRetry,foreground,terminalError,mountedRequest,mountedBook,path) {
-        if(failed && !pendingRetry && foreground && onlinePage) {
-            terminalError?.let { l.readerPageTerminalFailure(mountedRequest,mountedBook,path,it) }
+    LaunchedEffect(failed,pendingRetry,foreground,terminalError,mountedRevision,mountedBook,path,activeChapter,l.requestId) {
+        if(failed && !pendingRetry && foreground && onlinePage && activeChapter && l.readerWindowRevision==mountedRevision) {
+            terminalError?.let { l.readerPageTerminalFailure(l.requestId,mountedBook,path,it) }
         }
     }
     val zoomMotion = remember(path) { arrayOfNulls<Job>(1) }
     val tap by rememberUpdatedState(onTap)
     val color by rememberUpdatedState(onPalette)
     val latestEndSwipe by rememberUpdatedState(onEndSwipe)
+    val latestStartSwipe by rememberUpdatedState(onStartSwipe)
     val latestBodyDrag by rememberUpdatedState(onBodyDrag)
     val density = LocalDensity.current
 
@@ -310,7 +312,7 @@ internal fun ReaderPage(
                 })
                 // Observe, never consume, a one-finger forward swipe at the final page.
                 // Let the actual pager/strip process motion and never turn a zoom/pan into a chapter change.
-                .pointerInput(path,paged,profile.mode,onEndSwipe!=null,w,h,vw,vh) {
+                .pointerInput(path,paged,profile.mode,onEndSwipe!=null,onStartSwipe!=null,w,h,vw,vh) {
                     
                     awaitEachGesture {
                         val down=awaitFirstDown(requireUnconsumed=false,pass=PointerEventPass.Initial)
@@ -328,9 +330,13 @@ internal fun ReaderPage(
                             readerBodyDrag(delta.x,delta.y,paged,profile.mode,viewConfiguration.touchSlop))
                             latestBodyDrag()
                         val threshold=((if(paged)size.width else size.height)*.16f).coerceAtMost(88.dp.toPx())
-                        if(!multiple && zoom<=1.01f && (!paged || w<=vw+1f) &&
-                            readerEndSwipe(delta.x,delta.y,paged,readerRtl(profile.mode),threshold.coerceAtLeast(32.dp.toPx())))
-                            latestEndSwipe?.invoke()
+                        if(!multiple && zoomAtStart<=1.01f && zoom<=1.01f && (!paged || w<=vw+1f)) {
+                            val limit=threshold.coerceAtLeast(32.dp.toPx())
+                            if(readerEndSwipe(delta.x,delta.y,paged,readerRtl(profile.mode),limit))
+                                latestEndSwipe?.invoke()
+                            else if(readerEndSwipe(-delta.x,-delta.y,paged,readerRtl(profile.mode),limit))
+                                latestStartSwipe?.invoke()
+                        }
                     }
                 }
                 .pointerInput(path, profile.doubleTap, l.reduce, w, h, vw, vh) {
@@ -395,11 +401,11 @@ internal fun ReaderPage(
                         },
                     contentScale = ContentScale.Fit,
                     colorFilter = effect,
-                    onLoading = { loading = true; onDecode(false) },
+                    onLoading = { loading = true; latestDecoded(false) },
                     onSuccess = {
                         loading = false
                         autoAttempt = 0
-                        if(l.screen==Screen.Reader && l.requestId==mountedRequest && l.current.id==mountedBook)onDecode(true)
+                        if(l.screen==Screen.Reader && l.readerWindowRevision==mountedRevision && l.current.id==mountedBook)latestDecoded(true)
                         checkProof?.let { (sourceId,fingerprint)->
                             l.markSourcePageDecoded(sourceId,fingerprint,
                                 fromNetwork=it.result.dataSource==coil.decode.DataSource.NETWORK,
@@ -417,7 +423,7 @@ internal fun ReaderPage(
                         }
                         averageEdge(d)?.let(color)
                     },
-                    onError = { onDecode(false); loading = false; terminalError=it.result.throwable; failed = true }
+                    onError = { latestDecoded(false); loading = false; terminalError=it.result.throwable; failed = true }
                 )
                 if (loading) CircularProgressIndicator(Modifier.size(28.dp),color=if(profile.background==1)Color.Black else Color.White)
             }

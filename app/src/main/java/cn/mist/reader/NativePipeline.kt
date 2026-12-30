@@ -2,6 +2,8 @@ package cn.mist.reader
 
 import com.google.gson.*
 import org.jsoup.nodes.Element
+import org.jsoup.Jsoup
+import org.jsoup.parser.Parser
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.net.URLEncoder
@@ -17,8 +19,8 @@ import java.util.zip.GZIPInputStream
 internal const val PIPELINE_PREFIX = "@pipe:"
 private const val PIPE_LIMIT = 4000
 private const val PIPE_TEXT_LIMIT = 2_000_000
-private const val PIPE_STEP_LIMIT = 12
-private const val PIPE_EVALUATION_LIMIT = 16_000
+private const val PIPE_STEP_LIMIT = 18
+private const val PIPE_EVALUATION_LIMIT = 24_000
 
 private fun pipeText(value:Any):String? = when(value) {
     is String -> value
@@ -28,6 +30,24 @@ private fun pipeText(value:Any):String? = when(value) {
 }
 private fun pipeCheckCancelled() {
     if(Thread.currentThread().isInterrupted)throw CancellationException("原生规则已取消")
+}
+private fun strictPercentDecode(input:String):String {
+    val out=StringBuilder(input.length)
+    var i=0
+    while(i<input.length) {
+        pipeCheckCancelled()
+        if(input[i]!='%'){out.append(input[i++]);continue}
+        val bytes=ByteArrayOutputStream()
+        while(i<input.length&&input[i]=='%'){
+            require(i+2<input.length){"URL 百分号编码不完整"}
+            fun hex(c:Char):Int=when(c){in '0'..'9'->c-'0';in 'a'..'f'->c-'a'+10;in 'A'..'F'->c-'A'+10;else->error("URL 百分号编码无效")}
+            val byte=hex(input[i+1])*16+hex(input[i+2])
+            require(byte in 0..255){"URL 百分号编码无效"}
+            bytes.write(byte);i+=3
+        }
+        out.append(boundedUtf8(bytes.toByteArray()))
+    }
+    return out.toString()
 }
 private fun boundedUtf8(bytes:ByteArray):String {
     require(bytes.size<=PIPE_TEXT_LIMIT){"转换结果超出限制"}
@@ -72,7 +92,7 @@ internal sealed interface PipeField {
 internal data class PipelineStage(val op:String,val config:JsonObject,val nested:NativeValueRule?=null,
     val fields:Map<String,PipeField> = emptyMap())
 internal data class NativePipeline(val select:String,val mode:String,val stages:List<PipelineStage>) {
-    fun apply(root:Any,list:Boolean,variables:Map<String,String>,pageUrl:String):List<Any> {
+    fun apply(root:Any,list:Boolean,variables:Map<String,String>,pageUrl:String,strict:Boolean=false):List<Any> {
         var evaluations=0
         fun touch() {
             pipeCheckCancelled()
@@ -83,7 +103,7 @@ internal data class NativePipeline(val select:String,val mode:String,val stages:
             return when(rule) {
                 "@root" -> listOf(node)
                 "@raw" -> listOfNotNull(Rules.pipelineRawText(node)).filter{it.length<=PIPE_TEXT_LIMIT}
-                else -> Rules.values(node,rule,mode=="nodes",variables,pageUrl)
+                else -> Rules.values(node,rule,mode=="nodes",variables,pageUrl,strict)
             }
         }
         fun value(node:Any,rule:String):String {
@@ -154,7 +174,9 @@ internal data class NativePipeline(val select:String,val mode:String,val stages:
             return result
         }
         var result=bounded(selectOne(root,select,mode))
-        for(stage in stages) {
+        for((stageIndex,stage) in stages.withIndex()) {
+            val inputCount=result.size
+            try {
             pipeCheckCancelled()
             val c=stage.config
             fun str(k:String,otherwise:String="")=c.get(k)?.asString ?: otherwise
@@ -165,7 +187,50 @@ internal data class NativePipeline(val select:String,val mode:String,val stages:
                     // Treat the script element as text only. No interpreter ever sees it.
                     listOfNotNull((node as? Element)?.takeIf{it.normalName()=="script"}?.data())
                 }
-                "decodeJson" -> mapBounded(result){node->listOfNotNull(pipeText(node)?.let{decodePublicJsonLiteral(it,str("mode","json"),str("name"))})}
+                "decodeJson" -> mapBounded(result){node->
+                    val json=pipeText(node)?.let{decodePublicJsonLiteral(it,str("mode","json"),str("name"))}
+                    if(json!=null)detectSourcePageRestriction(json)?.let{throw SourceAccessException(it)}
+                    else if(strict)error("公开 JSON 字面量无效")
+                    listOfNotNull(json)
+                }
+                "parseHtml" -> {
+                    require(result.size<=128){"HTML 片段数量超出限制"}
+                    var totalNodes=0
+                    var totalChars=0
+                    mapBounded(result){node->
+                    val text=pipeText(node) ?: return@mapBounded emptyList()
+                    // Jsoup parses inert fragments; it never loads resources or executes scripts.
+                    require(text.length<=250_000){"HTML 片段超出限制"}
+                    totalChars+=text.length
+                    require(totalChars<=PIPE_TEXT_LIMIT){"HTML 片段总大小超出限制"}
+                    val doc=Jsoup.parseBodyFragment(text,pageUrl)
+                    totalNodes+=doc.getAllElements().size
+                    require(totalNodes<=4000){"HTML 片段节点超出限制"}
+                    detectSourcePageRestriction(doc)?.let{throw SourceAccessException(it)}
+                    // Discard active DOM content; no resource or script execution.
+                    doc.select("script,style,iframe,object,embed,template,form").remove()
+                    listOf(doc)
+                    }
+                }
+                "decodeEntities","percentDecode","base64UrlUtf8","resolveUrl","imageCandidate" -> mapBounded(result){node->
+                    if(stage.op=="imageCandidate") {
+                        val attrs=c.getAsJsonArray("attributes").map{it.asString}
+                        // Fail incomplete image lists rather than dropping a page silently.
+                        listOf(requireNotNull(publicImageCandidate(node,attrs,pageUrl)){"图片节点没有安全公开地址"})
+                    }else{
+                        val input=pipeText(node) ?: return@mapBounded emptyList()
+                        require(input.length<=65536){"转换文本超出限制"}
+                        val output=when(stage.op){
+                            "decodeEntities" -> Parser.unescapeEntities(input,false)
+                            // Literal + is preserved; this is percent decoding, not form decoding.
+                            "percentDecode" -> strictPercentDecode(input)
+                            "base64UrlUtf8" -> boundedUtf8(Base64.getUrlDecoder().decode(input))
+                            "resolveUrl" -> requireNotNull(resolvePublicDataUrl(input,pageUrl)){"不是安全的公开 HTTPS 链接"}
+                            else->error("未知转换")
+                        }
+                        listOf(output)
+                    }
+                }
                 "base64Utf8","gzipBase64Utf8" -> mapBounded(result){node->
                     val input=pipeText(node) ?: return@mapBounded emptyList()
                     require(input.length<=PIPE_TEXT_LIMIT){"编码内容超出限制"}
@@ -185,6 +250,15 @@ internal data class NativePipeline(val select:String,val mode:String,val stages:
                         }
                     }
                     listOf(boundedUtf8(output))
+                }
+                "flatten" -> {
+                    var flattened=result
+                    repeat(c.get("depth").asInt){
+                        flattened=mapBounded(flattened){node->
+                            if(node is JsonArray)node.toList() else listOf(node)
+                        }
+                    }
+                    flattened
                 }
                 "object" -> mapBounded(result){node->
                     val objectNode=JsonObject()
@@ -269,10 +343,20 @@ internal data class NativePipeline(val select:String,val mode:String,val stages:
                 else -> error("未知原生步骤")
             }
             bounded(result)
+            SourceNetworkTrace.pipeline(stageIndex+1,stage.op,inputCount,result.size)
+            }catch(e:CancellationException){throw e}
+            catch(e:SourceAccessException){throw e}
+            catch(e:Exception){
+                SourceNetworkTrace.pipeline(stageIndex+1,stage.op,inputCount,-1)
+                throw e
+            }
         }
-        return if(list)result else result.mapNotNull { node->
+        if(list)return result
+        val final=result.mapNotNull { node->
             pipeText(node)?.trim()?.takeIf{it.isNotBlank() && it.length<=65536}
         }
+        if(strict)require(final.size==result.size){"原生流程输出存在空值或非标量"}
+        return final
     }
 }
 
@@ -359,13 +443,25 @@ internal fun parseNativePipeline(raw:String):NativePipeline {
         var mapping:Map<String,PipeField> = emptyMap()
         when(op) {
             "select" -> {keys(setOf("rule"),setOf("mode"));selector(c,"rule");mode(c)}
-            "scriptData","base64Utf8","gzipBase64Utf8","reverse","urlEncode" -> keys()
+            "scriptData","base64Utf8","gzipBase64Utf8","reverse","urlEncode",
+            "parseHtml","decodeEntities","percentDecode","base64UrlUtf8","resolveUrl" -> keys()
+            "imageCandidate" -> {
+                keys(setOf("attributes"))
+                val attrs=c.get("attributes").takeIf{it.isJsonArray}?.asJsonArray ?: error("图片属性必须是数组")
+                require(attrs.size() in 1..8 && attrs.all{it.isJsonPrimitive&&it.asJsonPrimitive.isString&&validImageCandidateAttribute(it.asString)} &&
+                    attrs.map{it.asString}.distinct().size==attrs.size()){"图片属性不安全或重复"}
+            }
             "decodeJson" -> {
                 keys(emptySet(),setOf("mode","name"))
                 val kind=string(c,"mode","json")
                 require(kind in setOf("json","assignment","jsonp")){"仅支持公开 JSON 数据包装"}
                 if(kind=="json")require(!c.has("name"))
                 else require(string(c,"name").matches(Regex("[A-Za-z_$][A-Za-z0-9_$]{0,63}(?:\\.[A-Za-z_$][A-Za-z0-9_$]{0,63}){0,4}"))){"公开 JSON 名称无效"}
+            }
+            "flatten" -> {
+                keys(setOf("depth"))
+                val depth=c.get("depth")
+                require(depth.isJsonPrimitive&&depth.asJsonPrimitive.isNumber&&depth.toString().matches(Regex("[1-4]"))){"展开层级须为 1–4"}
             }
             "object" -> {keys(setOf("fields"));mapping=fields(c,12)}
             "sequence" -> {

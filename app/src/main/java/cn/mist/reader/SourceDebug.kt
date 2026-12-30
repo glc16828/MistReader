@@ -2,7 +2,6 @@ package cn.mist.reader
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
@@ -31,38 +30,26 @@ internal class SourceDebugBackend(
 )
 
 /** The existing restricted Network layer is the only HTTP path. Cancel outstanding calls on dismissal. */
-internal suspend fun <T> sourceToolNetwork(operation: () -> T): T = withContext(Dispatchers.IO) {
+internal suspend fun <T> sourceToolNetwork(operation: () -> T): T {
     val trace=coroutineContext[SourceDebugTrace]?.record
-    suspendCancellableCoroutine { cont ->
-        val lock = Any()
-        val calls = mutableListOf<okhttp3.Call>()
-        cont.invokeOnCancellation { synchronized(lock) { calls.forEach { it.cancel() } } }
-        try {
-            val result = SourceNetworkTrace.track(trace) {
-                Network.trackCalls({ call ->
-                    synchronized(lock) { if(cont.isActive) calls += call else call.cancel() }
-                }, operation)
-            }
-            if(cont.isActive) cont.resumeWith(Result.success(result))
-        } catch(t: Throwable) {
-            if(cont.isActive) cont.resumeWith(Result.failure(t))
-        }
-    }
+    // Same bounded pool as automatic health checks; cancel network calls and
+    // interrupt parsing immediately when the user closes the debugger.
+    return boundedSourceHealthIO { SourceNetworkTrace.track(trace,operation) }
 }
 
 internal val nativeSourceDebug = SourceDebugBackend(
     search = { p, q -> sourceToolNetwork { SourceRouter.search(p.copy(active=true), q, 1) } },
-    image = { path -> sourceToolNetwork { Network.testImage(path) } },
+    image = { path -> sourceToolNetwork { decodeHealthProbeImage(Network.imageBytesForProbe(path));Unit } },
     catalog = { p, b -> sourceToolNetwork { SourceRouter.catalog(p.copy(active=true),b) } },
     pages = { p, b, c -> sourceToolNetwork { SourceRouter.pages(p.copy(active=true),b,c) } },
     discover = { p, feed -> sourceToolNetwork { SourceRouter.discover(p.copy(active=true),feed) } }
 )
 
 internal val sourceDebugStageFields = listOf(
-    "搜索" to "ruleSearchUrl / ruleSearchList / ruleSearchName / ruleSearchNoteUrl",
+    "搜索" to "ruleSearchUrl / ruleSearchList / ruleSearchName / ruleSearchNoteUrl / ruleSearchRequestSteps / ruleSearchPaging",
     "封面" to "ruleSearchCoverUrl",
-    "目录" to "ruleChapterUrl / ruleChapterList / ruleChapterName / ruleContentUrl",
-    "画页" to "ruleBookContent",
+    "目录" to "ruleChapterUrl / ruleChapterList / ruleChapterName / ruleContentUrl / ruleChapterRequestSteps / ruleChapterPaging",
+    "画页" to "ruleBookContent / ruleContentRequestSteps / ruleContentPaging / rulePageRender / ruleImageResolve",
     "推荐" to "ruleRecommendUrl / ruleRecommendList / ruleRecommendName / ruleRecommendNoteUrl"
 )
 
@@ -77,7 +64,7 @@ internal suspend fun debugSource(
     val traces=mutableMapOf<Int,MutableList<String>>()
     fun report(index:Int,outcome:DebugOutcome,detail:String) {
         val (stage,fields) = sourceDebugStageFields[index]
-        val trace=traces[index].orEmpty().take(12).joinToString("；")
+        val trace=traces[index].orEmpty().take(16).joinToString("；")
         emit(SourceDebugStage(stage, fields, outcome, if(trace.isBlank())detail else "$detail\n$trace"))
     }
     fun skipAfter(index:Int) {
@@ -87,7 +74,11 @@ internal suspend fun debugSource(
     suspend fun <T> attempt(index:Int, operation:suspend ()->T):T? =
         try {
             val trace=traces.getOrPut(index){mutableListOf()}
-            withContext(SourceDebugTrace { if(trace.size<12)trace+=it }) { operation() }
+            withContext(SourceDebugTrace {
+                // Keep early HTTP evidence and the most recent steps, including a late failure.
+                if(trace.size>=16)trace.removeAt(5)
+                trace+=it
+            }) { operation() }
         } catch(e:CancellationException) { throw e }
         catch (e:Exception) {
             val status=sourceFailureStatus(e.message)
@@ -139,7 +130,7 @@ internal suspend fun debugSource(
     if(book.cover.isBlank())
         report(1,DebugOutcome.Warning,"未提取到可访问封面地址（可选）")
     else if(attempt(1){backend.image(book.cover)}!=null)
-        report(1,DebugOutcome.Pass,"封面图片响应正常")
+        report(1,DebugOutcome.Pass,"封面图片实际解码正常")
     if(SourceCapability.CATALOG !in caps){
         report(2,DebugOutcome.Skipped,"未提供受支持的原生目录")
         report(3,DebugOutcome.Skipped,"未提供受支持的原生画页")
@@ -160,8 +151,11 @@ internal suspend fun debugSource(
     val pages=attempt(3){backend.pages(provider,catalog.first,chapter)}
     if(pages!=null){
         if(pages.isEmpty())report(3,DebugOutcome.Fail,"未提取到画页地址")
-        else if(attempt(3){backend.image(pages.first())}!=null)
-            report(3,DebugOutcome.Pass,"${pages.size} 页 · 首图图片响应正常")
+        else {
+            val sample=if(pages.size>1)listOf(pages.first(),pages.last()).distinct() else listOf(pages.first())
+            if(attempt(3){sample.forEach{backend.image(it)}}!=null)
+                report(3,DebugOutcome.Pass,"${pages.size} 个画页引用 · 已解码 ${sample.size} 张首/末样本（其余未验证）")
+        }
     }
     finishRecommendation()
 }

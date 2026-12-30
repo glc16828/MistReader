@@ -53,7 +53,7 @@ class ReaderProfileTest {
         }
         val p=gson.fromJson("{\"mode\":1}",ReaderProfile::class.java).normalized()
         assertTrue(p.chapterPreload)
-        assertTrue(p.crop)
+        assertFalse(p.crop)
         assertFalse(p.wifiPreload)
         assertFalse(p.doubleTap)
         assertFalse(p.showPage)
@@ -179,9 +179,26 @@ class ReaderImageTransformTest {
         b.eraseColor(Color.WHITE)
         for (x in 10 until 90) for (y in 10 until 90) b.setPixel(x,y,Color.RED)
         val trimmed = ReaderImageTransform(true,false,0).transform(b,Size.ORIGINAL)
-        assertEquals(80,trimmed.width)
-        assertEquals(80,trimmed.height)
-        assertEquals(Color.RED,trimmed.getPixel(0,0))
+        assertEquals(90,trimmed.width)
+        assertEquals(90,trimmed.height)
+        assertEquals(Color.WHITE,trimmed.getPixel(0,0))
+        assertEquals(Color.RED,trimmed.getPixel(5,5))
+    }
+    @Test fun preservesTinyCornerInkAndNearEdgeLettering() = runBlocking {
+        val b=Bitmap.createBitmap(200,200,Bitmap.Config.ARGB_8888)
+        b.eraseColor(Color.WHITE)
+        for(x in 20 until 180)for(y in 20 until 180)b.setPixel(x,y,Color.GRAY)
+        b.setPixel(0,0,Color.BLACK) // cannot be skipped as a corner artifact
+        b.setPixel(198,55,Color.BLACK) // isolated text stroke near right edge
+        val trimmed=ReaderImageTransform(true,false,0).transform(b,Size.ORIGINAL)
+        assertEquals(200,trimmed.width)
+        assertEquals(0xff000000.toInt(),trimmed.getPixel(0,0))
+        assertEquals(0xff000000.toInt(),trimmed.getPixel(198,55))
+    }
+    @Test fun blackArtworkBorderIsNotTreatedAsWhiteMargin() = runBlocking {
+        val b=Bitmap.createBitmap(100,100,Bitmap.Config.ARGB_8888)
+        b.eraseColor(Color.BLACK)
+        assertSame(b,ReaderImageTransform(true,false,0).transform(b,Size.ORIGINAL))
     }
     @Test fun rotateAndSplitWideArtwork() = runBlocking {
         val b = Bitmap.createBitmap(160,100,Bitmap.Config.ARGB_8888)

@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="mist_icon_classic_background">#FFFFFF</color>
     <color name="mist_icon_animal_background">#F9E7D5</color>
+    <color name="mist_icon_page_background">#F4E4C7</color>
+    <color name="mist_icon_dawn_background">#E5C5AC</color>
+    <color name="mist_icon_deer_background">#D7DCC8</color>
+    <color name="mist_icon_penguin_background">#C6D9E8</color>
 </resources>

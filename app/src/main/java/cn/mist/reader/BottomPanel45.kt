@@ -1,6 +1,5 @@
 package cn.mist.reader
 
-import android.view.HapticFeedbackConstants
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
@@ -186,7 +185,7 @@ private fun PanelLayer(request: PanelRequest, active: Boolean) {
     val closeFocus = remember { FocusRequester() }
     fun dismiss() {
         if (!active) return
-        if (feedback) view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        haptic(view,feedback)
         focus.clearFocus(force = true)
         keyboard?.hide()
         latestClose()
@@ -316,7 +315,7 @@ private fun PanelLayer(request: PanelRequest, active: Boolean) {
                                             fontWeight = FontWeight.Bold, maxLines = 1,
                                             overflow = TextOverflow.Ellipsis)
                                         Tool(Icons.Rounded.Close, "关闭",
-                                            mod = Modifier.focusRequester(closeFocus), action = ::dismiss)
+                                            mod = Modifier.focusRequester(closeFocus), feedback=false, action = ::dismiss)
                                     }
                                 }
                             },

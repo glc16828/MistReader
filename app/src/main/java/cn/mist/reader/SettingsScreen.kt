@@ -31,7 +31,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalView
-import android.view.HapticFeedbackConstants
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -75,7 +74,7 @@ private fun SettingsRow(title:String,icon:ImageVector,value:String?=null,sub:Str
     val view=LocalView.current
     val feedback=FeedbackEnabled.current
     Row(Modifier.fillMaxWidth().heightIn(min=56.dp)
-        .clip(RoundedCornerShape(14.dp)).clickable(enabled=enabled){if(feedback)view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);click()}
+        .clip(RoundedCornerShape(14.dp)).clickable(enabled=enabled){haptic(view,feedback);click()}
         .padding(horizontal=8.dp,vertical=7.dp),
         verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(11.dp)){
         SettingsIcon(icon)
@@ -99,7 +98,7 @@ private fun SettingsToggle(title:String,icon:ImageVector,checked:Boolean,sub:Str
     val feedback=FeedbackEnabled.current
     Row(Modifier.fillMaxWidth().heightIn(min=56.dp).clip(RoundedCornerShape(14.dp))
         .toggleable(checked,enabled=enabled,interactionSource=interaction,indication=null,role=Role.Switch,onValueChange={
-            if(feedback&&it!=checked)view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            if(it!=checked)haptic(view,feedback)
             change(it)
         })
         .padding(horizontal=8.dp,vertical=7.dp),verticalAlignment=Alignment.CenterVertically,
@@ -126,7 +125,7 @@ private fun ChoiceRow(title:String,icon:ImageVector,options:List<String>,selecte
                 if(index>0)SettingsDivider()
                 Row(Modifier.fillMaxWidth().heightIn(min=50.dp).clip(RoundedCornerShape(14.dp)).clickable{
                     open=false
-                    if(feedback&&index!=selected)view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    if(index!=selected)haptic(view,feedback,MistHaptic.Confirm)
                     choose(index)
                 }.padding(horizontal=12.dp,vertical=9.dp),verticalAlignment=Alignment.CenterVertically,
                     horizontalArrangement=Arrangement.spacedBy(10.dp)){
@@ -177,6 +176,14 @@ internal fun ReadingSettings43(l:Library) {
         SettingsGroup("阅读显示"){
             SettingsToggle("显示状态栏",Icons.Outlined.ViewDay,l.readerShowStatusBar,
                 change={l.changeReadingPreference("readerShowStatusBar",it)})
+            if(!l.readerShowStatusBar){
+                SettingsDivider()
+                SettingsToggle("显示时间",Icons.Outlined.Schedule,l.readerShowTime,
+                    "隐藏状态栏时在左下角显示当前时间",change={l.changeReadingPreference("readerShowTime",it)})
+                SettingsDivider()
+                SettingsToggle("显示页码",Icons.Outlined.Pin,l.readerShowPageNumber,
+                    "隐藏状态栏时在右下角显示本话页数",change={l.changeReadingPreference("readerShowPageNumber",it)})
+            }
             SettingsDivider()
             SettingsToggle("智能去白边",Icons.Outlined.Crop,l.readerAutoCrop,
                 "自动去除纯色页边，保留漫画内容",change={l.changeReadingPreference("readerAutoCrop",it)})

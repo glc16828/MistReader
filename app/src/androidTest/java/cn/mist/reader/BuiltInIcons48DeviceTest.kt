@@ -10,9 +10,10 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class BuiltInIcons48DeviceTest {
-    @Test fun allFourLauncherChoicesAreExclusiveAndPersist(){
+    @Test fun allSixLauncherChoicesAreExclusiveAndPersist(){
         val context=ApplicationProvider.getApplicationContext<android.content.Context>()
         val style=LauncherIcon48(context)
+        assertEquals(6, MistLauncherIcon.entries.size)
         val initial=style.current
         try{
             for (icon in MistLauncherIcon.entries){
@@ -27,5 +28,20 @@ class BuiltInIcons48DeviceTest {
                 assertTrue(result.single().loadIcon(context.packageManager) is android.graphics.drawable.AdaptiveIconDrawable)
             }
         }finally{assertTrue(style.select(initial))}
+    }
+    @Test fun duplicateLegacyAliasIsRepairedWithoutReplacingValidSelection(){
+        val context=ApplicationProvider.getApplicationContext<android.content.Context>()
+        val previous=LauncherIcon48(context).current
+        val legacy=ComponentName(context.packageName,"cn.mist.reader.IconAnimal")
+        val pm=context.packageManager
+        try{
+            assertTrue(LauncherIcon48(context).select(MistLauncherIcon.Cat))
+            pm.setComponentEnabledSetting(legacy,
+                android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                android.content.pm.PackageManager.DONT_KILL_APP)
+            assertEquals(MistLauncherIcon.Cat,LauncherIcon48(context).current)
+            assertEquals(android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                pm.getComponentEnabledSetting(legacy))
+        }finally{assertTrue(LauncherIcon48(context).select(previous))}
     }
 }

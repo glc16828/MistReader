@@ -15,8 +15,9 @@ import org.jsoup.nodes.Element
  * network, account state or browser API is executed. Unknown syntax fails the
  * entire chapter, so a partial interpretation cannot be advertised as readable.
  *
- * This is intentionally much narrower than a browser runtime. In particular the
- * "dom" render mode remains unsupported on this release.
+ * This is intentionally much narrower than a browser runtime. The hydration
+ * mode added in 4.9 extracts strict, already public JSON data without running
+ * code. A general "dom" browser render mode remains unsupported.
  */
 internal const val LITERAL_DOM_MODE = "literalDom"
 internal const val LITERAL_DOM_INPUT_LIMIT = 160_000
@@ -24,19 +25,24 @@ private val domMissingMarkers = setOf("", "\"\"", "''", "#", "-")
 
 internal fun isLiteralDom(p: Provider): Boolean = p["rulePageRender"].trim() == LITERAL_DOM_MODE
 
+internal fun isPublicDomProjection(p: Provider): Boolean =
+    p["rulePageRender"].trim() in setOf(LITERAL_DOM_MODE, HYDRATION_DOM_MODE)
+
 internal fun literalDomRuleIssue(p: Provider): String? {
     val mode = p["rulePageRender"].trim()
+    if (mode != HYDRATION_DOM_MODE && hydrationDeclarationKeys.any { p[it].isNotBlank() })
+        return "公开 JSON 装载字段必须显式使用 hydrationDom 模式"
     if (mode in domMissingMarkers) return null
-    if (mode != LITERAL_DOM_MODE) return "此版本未启用通用动态网页渲染；仅支持明确的离线公开字面 DOM 投影"
+    if (!isPublicDomProjection(p)) return "此版本不执行网页脚本；仅支持公开字面 DOM 或严格 JSON 装载"
     val origin = p.host.toHttpUrlOrNull()
     if (origin?.isHttps != true || origin.query != null || origin.fragment != null)
-        return "公开字面 DOM 仅支持无参数公网 HTTPS 图源"
+        return "公开 DOM 投影仅支持无参数公网 HTTPS 图源"
     if (p["ruleImageResolve"].trim() !in domMissingMarkers ||
         p["ruleContentNextUrl"].trim() !in domMissingMarkers ||
         p["ruleContentRequestSteps"].trim() !in domMissingMarkers ||
         p["ruleContentPaging"].trim() !in domMissingMarkers)
-        return "公开字面 DOM 仅支持单个直接章节，不支持组合后续请求或中间画页"
-    return null
+        return "公开 DOM 投影仅支持单个直接章节，不支持组合后续请求或中间画页"
+    return if (mode == HYDRATION_DOM_MODE) hydrationDomRuleIssue(p) else null
 }
 
 private object LiteralDomLimits {
@@ -53,15 +59,15 @@ private object LiteralDomLimits {
 // error. Do not cause a redundant network retry on an unsupported document.
 private fun domFail(reason: String): Nothing = throw IllegalStateException("公开字面 DOM：$reason")
 
-private val forbiddenNotice = Regex(
+internal val publicProjectionForbiddenNotice = Regex(
     "(?i)禁止.{0,24}(?:下[载載]|下載)|不得.{0,16}(?:下[载載]|下載)|no downloads?|downloading (?:is )?(?:prohibited|forbidden)|" +
         "验证码|驗證碼|访问验证|captcha|verify (?:you are|that you are) human|仅提供预览|本章(?:节)?仅供试读|this (?:chapter|episode) is preview.only|" +
         "登录后(?:阅读|观看|继续)|登入後(?:閱讀|觀看|繼續)|请先登录|請先登入|会员专享|會員專享|vip专享|vip專享|please log in|login required|subscriber.only"
 )
 
-private fun checkPublicNotices(doc: Document) {
+internal fun checkPublicProjectionNotices(doc: Document) {
     detectSourcePageRestriction(doc)?.let { throw SourceAccessException(it) }
-    if (forbiddenNotice.containsMatchIn(doc.body().text().take(LiteralDomLimits.INPUT_BYTES)))
+    if (publicProjectionForbiddenNotice.containsMatchIn(doc.body().text().take(LiteralDomLimits.INPUT_BYTES)))
         domFail("网站明确提示访问验证、预览或禁止下载，不支持投影")
 }
 
@@ -86,7 +92,7 @@ internal fun checkLiteralDomResponse(
 
 private val imageExtension = setOf("png", "jpeg", "jpg", "gif", "webp", "avif", "bmp", "heic", "heif")
 
-private fun imageLiteral(address: String, raw: String): String {
+internal fun publicProjectionImageAddress(address: String, raw: String): String {
     // Permit only the explicitly supplied ordinary same-origin HTTPS image
     // references. No token-bearing URLs, inferred endpoints or URL generators.
     if (raw.length !in 1..2048 || raw.any { it.isISOControl() || it.isWhitespace() } ||
@@ -191,7 +197,7 @@ private class AppendLiteralImages(
         val image = declarations[name] ?: unknown()
         if (name in appended || image.hasAttr(attr)) unknown()
         when (attr) {
-            "src" -> image.attr("src", imageLiteral(address, value))
+            "src" -> image.attr("src", publicProjectionImageAddress(address, value))
             "alt", "title" -> {
                 if (value.length > 256 || value.any { it == '<' || it == '>' }) unknown()
                 image.attr(attr, value)
@@ -281,21 +287,7 @@ private class AppendLiteralImages(
     }
 }
 
-/**
- * The exact extraction entry point used from Network.pages.
- * Input is an already fetched public document; this function performs no I/O.
- * Reference output must equal all generated IMG nodes in document order.
- */
-internal fun selectLiteralDomPageValues(
-    p: Provider,
-    node: Any,
-    pageAddress: String,
-    vars: Map<String, String> = emptyMap(),
-): List<Any> {
-    literalDomRuleIssue(p)?.let(::domFail)
-    if (!isLiteralDom(p)) domFail("未指定字面投影模式")
-    val base = checkLiteralDomAddress(p.host, pageAddress)
-    val original = node as? Document ?: domFail("章节响应不是 HTML")
+private fun checkProjectionDocumentBounds(original: Document) {
     val originalElements = original.allElements.toList()
     if (originalElements.size > LiteralDomLimits.NODES) domFail("章节响应节点超限")
     // Check depth before serialization; pretty-printing very deep HTML can
@@ -311,7 +303,26 @@ internal fun selectLiteralDomPageValues(
     }
     if (original.outerHtml().toByteArray(Charsets.UTF_8).size > LiteralDomLimits.INPUT_BYTES)
         domFail("章节响应尺寸超限")
-    checkPublicNotices(original)
+}
+
+/**
+ * The exact extraction entry point used from Network.pages.
+ * Input is an already fetched public document; this function performs no I/O.
+ * Reference output must equal all generated IMG nodes in document order.
+ */
+internal fun selectLiteralDomPageValues(
+    p: Provider,
+    node: Any,
+    pageAddress: String,
+    vars: Map<String, String> = emptyMap(),
+): List<Any> {
+    literalDomRuleIssue(p)?.let(::domFail)
+    if (!isPublicDomProjection(p)) domFail("未指定公开投影模式")
+    val base = checkLiteralDomAddress(p.host, pageAddress)
+    val original = node as? Document ?: domFail("章节响应不是 HTML")
+    checkProjectionDocumentBounds(original)
+    checkPublicProjectionNotices(original)
+    if (!isLiteralDom(p)) return selectHydrationDomPageValues(p, original, base)
 
     val doc = original.clone()
     val elements = doc.allElements.toList()
@@ -348,12 +359,12 @@ internal fun selectLiteralDomPageValues(
     if (generated.isEmpty()) domFail("未发现完整公开字面图片声明")
     // No script or hidden/template content is returned to the rule evaluator.
     doc.select("script, head, template, noscript, [hidden], [aria-hidden=true]").remove()
-    checkPublicNotices(doc)
+    checkPublicProjectionNotices(doc)
     val generatedSet = generated.toSet()
     val expected = doc.select("img[src]").toList().filter { it in generatedSet }.map { it.attr("src") }
     if (expected.size != generated.size) domFail("字面图片不可见或缺失")
     val selected = Rules.values(doc, p["ruleBookContent"], false, vars, base)
-        .map { imageLiteral(base, it.toString()) }
+        .map { publicProjectionImageAddress(base, it.toString()) }
     if (selected != expected) domFail("画页选择器没有按 DOM 顺序覆盖全部投影图片")
     return selected
 }

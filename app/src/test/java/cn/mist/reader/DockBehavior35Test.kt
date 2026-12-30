@@ -24,10 +24,13 @@ class DockBehavior35Test {
         val demo=stories.first()
         val real=demo.copy(id="real",local=true)
         val older=demo.copy(id="older",local=true)
-        assertNull(latestDockSpot(emptyList()))
-        assertNull(latestDockSpot(listOf(Spot(demo,Chapter("预览"),0,4,100L))))
+        fun activeSpot(history:List<Spot>)=sessionDockSpot(history,false,null){spot->
+            dockSpotEligible(spot,emptySet()){it.book.local}
+        }
+        assertNull(activeSpot(emptyList()))
+        assertNull(activeSpot(listOf(Spot(demo,Chapter("预览"),0,4,100L))))
         val recent=Spot(real,Chapter("第三话"),2,8,11L)
-        assertEquals(recent,latestDockSpot(listOf(
+        assertEquals(recent,activeSpot(listOf(
             Spot(older,Chapter("第一话"),0,4,10L),recent,Spot(demo,Chapter("预览"),0,4,100L))))
     }
 }

@@ -14,6 +14,11 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
 class RulesTest {
+    @Test fun native49CompoundSelectorAndPipelineFixture() {
+        val root=Rules.root("""{"rows":[{"label":"A","visible":true,"rank":1},{"label":"B","visible":false,"rank":3}]}""")
+        assertEquals("A",Rules.value(root,"$.rows[?(@.visible == true && @.rank >= 1)].label"))
+    }
+
     @Test fun nativePipelineLiteralData() {
         val parsed=Rules.root("""<script id="state">window.PUBLIC={"pages":["/a","/b"]};</script>""")
         val rule="""@pipe:{"select":"@css:script#state","steps":[{"op":"scriptData"},{"op":"decodeJson","mode":"assignment","name":"window.PUBLIC"},{"op":"select","rule":"$.pages[*]","mode":"values"}]}"""
@@ -105,9 +110,9 @@ class NativeTest {
         ui.onNodeWithText("已选 1/2").assertDoesNotExist()
         ui.onNodeWithContentDescription("原生规则待适配",useUnmergedTree=true).assertExists()
         ui.onNodeWithTag("source-search").assertDoesNotExist()
-        ui.onNodeWithContentDescription("搜索图源").performClick()
+        ui.onNodeWithTag("source-list").performTouchInput { swipeDown() }
         ui.onNodeWithTag("source-search").assertExists()
-        ui.onNodeWithTag("source-search").performTextInput("失败图源")
+        ui.onNodeWithTag("source-search").performClick().performTextInput("失败图源")
         ui.onNodeWithText("界面检测测试").assertDoesNotExist()
         ui.onNodeWithContentDescription("收起搜索").performClick()
         ui.onNodeWithTag("source-search").assertDoesNotExist()
@@ -249,6 +254,7 @@ class NativeTest {
         ui.onNodeWithText("图源").performClick()
         ui.runOnIdle { assertEquals(Screen.Sources,ui.activity.lib.screen) }
         ui.onNodeWithContentDescription("导入图源").performClick()
+        ui.onNodeWithText("链接导入").assertExists().performClick()
         ui.onNodeWithText("链接导入").assertExists()
         ui.onNodeWithContentDescription("关闭").performClick()
         ui.runOnIdle { ui.activity.lib.back() }
@@ -275,7 +281,9 @@ class NativeTest {
             assertFalse(ui.activity.lib.readerAlwaysOn)
             assertFalse(ui.activity.lib.incognito)
             assertTrue(ui.activity.lib.readerShowStatusBar)
-            assertTrue(ui.activity.lib.readerAutoCrop)
+            assertFalse(ui.activity.lib.readerAutoCrop)
+            assertFalse(ui.activity.lib.readerShowTime)
+            assertFalse(ui.activity.lib.readerShowPageNumber)
             assertFalse(ui.activity.lib.readerVolumePaging)
         }
         ui.onNodeWithText("外观设置").performClick()

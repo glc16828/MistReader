@@ -88,3 +88,14 @@ internal fun sourceSwipeShouldOpen(offset:Float,revealWidth:Float):Boolean =
 /** Already revealed rows close on a short forward drag instead of traversing the entire rail. */
 internal fun sourceSwipeSettlesOpen(wasOpen:Boolean,delta:Float,offset:Float,reveal:Float,closeThreshold:Float):Boolean =
     if(wasOpen) delta < minOf(closeThreshold,reveal*.25f) else sourceSwipeShouldOpen(offset,reveal)
+
+/** Lock direction once for a single gesture. A vertical-first motion or a
+ * closed-row right swipe never starts horizontal reveal (or triggers haptics). */
+internal enum class SourceSwipeIntent49 { Pending, Vertical, Horizontal }
+internal fun sourceSwipeIntent49(dx:Float,dy:Float,slop:Float,wasOpen:Boolean):SourceSwipeIntent49 {
+    val x=kotlin.math.abs(dx);val y=kotlin.math.abs(dy)
+    if(!wasOpen&&dx>=slop)return SourceSwipeIntent49.Vertical
+    if(y>=slop && y*1.5f>=x)return SourceSwipeIntent49.Vertical
+    if(x>=slop && x>=y*1.5f)return SourceSwipeIntent49.Horizontal
+    return SourceSwipeIntent49.Pending
+}

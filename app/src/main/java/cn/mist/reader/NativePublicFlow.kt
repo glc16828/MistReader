@@ -16,6 +16,7 @@ internal fun isPublicFlowJsonField(key:String,value:JsonElement):Boolean = publi
     (key.endsWith("Paging")&&value.isJsonObject||key.endsWith("RequestSteps")&&value.isJsonArray)
 private val publicFlowName=Regex("[A-Za-z_][A-Za-z0-9_]{0,31}")
 private val publicFlowInteger=Regex("[0-9]{1,7}")
+private const val PUBLIC_READ_STEP_LIMIT=5
 private val publicCursor=Regex("[A-Za-z0-9._~-]{1,96}")
 private val publicPagingKeys=setOf("page","p","pageno","pageindex","pagenum","currentpage","offset","start","cursor","after","nextcursor")
 private val sensitiveSelectorPart=Regex("(?i)(?:^|[^a-z0-9_])(?:authorization|cookie|password|passwd|sessionid|access[_-]?token|refresh[_-]?token|api[_-]?key|auth[_-]?token|token|secret|signature|sig|jwt)(?:$|[^a-z0-9_])")
@@ -78,11 +79,11 @@ internal data class PublicReadResponse(val node:Any,val address:String,val varia
 internal fun parsePublicReadSteps(raw:String):List<PublicReadStep> {
     require(raw.length in 1..4096){"公开请求步骤过长"}
     val rows=boundedStrictJson(raw)?.takeIf{it.isJsonArray}?.asJsonArray ?: error("公开请求步骤必须是严格 JSON 数组")
-    require(rows.size() in 1..3){"公开请求最多三步"}
+    require(rows.size() in 1..PUBLIC_READ_STEP_LIMIT){"公开请求最多五步（含变量绑定）"}
     return rows.map { row->
         val obj=row.takeIf{it.isJsonObject}?.asJsonObject ?: error("公开请求步骤必须是对象")
-        require(obj.keySet().all{it in setOf("select","bind")}&&obj.has("select")){"公开请求步骤包含未知字段"}
-        val select=publicFlowSelector(obj,"select")
+        require(obj.keySet().all{it in setOf("select","bind")}&&(obj.has("select")||obj.has("bind"))){"公开请求步骤包含未知字段"}
+        val select=publicFlowSelector(obj,"select",false)
         if(select.startsWith("http",true)){
             require(select.contains("@get:{",true)||select.contains("{\$")){"必须来自公开响应的链接或数据模板"}
         }
@@ -103,16 +104,16 @@ internal fun guardedFlowAddress(origin:String,raw:String):String? =
  * login/paid states, multiple or absent URLs and incomplete chains. */
 internal fun runPublicReadSteps(first:Pair<Any,String>,origin:String,steps:List<PublicReadStep>,
     inherited:Map<String,String> = emptyMap(),fetch:(String,String)->Pair<Any,String>):PublicReadResponse {
-    require(steps.size in 1..3)
+    require(steps.size in 1..PUBLIC_READ_STEP_LIMIT)
     var current=first
     val variables=inherited.filterKeys{publicFlowName.matches(it)&&!sensitivePipelineKey(it)}.filterValues{it.length<=512}.toMutableMap()
-    val seen=hashSetOf<String>()
+    val firstAddress=guardedFlowAddress(origin,first.second) ?: throw IOException("公开请求必须为同源 HTTPS")
+    val seen=hashSetOf(firstAddress)
     val deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(45)
-    for(step in steps){
+    for((stepIndex,step) in steps.withIndex()){
         publicFlowCheck(deadline)
         val (node,address)=current
-        val safe=guardedFlowAddress(origin,address) ?: throw IOException("公开请求必须为同源 HTTPS")
-        if(!seen.add(safe))throw IOException("公开请求循环")
+        guardedFlowAddress(origin,address) ?: throw IOException("公开请求必须为同源 HTTPS")
         detectSourcePageRestriction(node)?.let{throw SourceAccessException(it)}
         for((name,selector) in step.bind){
             val values=Rules.values(node,selector,false,variables,address).map{it.toString()}.distinct()
@@ -122,6 +123,12 @@ internal fun runPublicReadSteps(first:Pair<Any,String>,origin:String,steps:List<
             require(name in variables||variables.size<16){"公开变量数量超出限制"}
             variables[name]=value
         }
+        // A binding-only stage can extract values from the final response without
+        // synthesizing another request. It still consumes one of the bounded stages.
+        if(step.select.isBlank()){
+            SourceNetworkTrace.publicFlow(stepIndex+1,step.bind.size,false)
+            continue
+        }
         val candidates=Rules.values(node,step.select,false,variables,address).map{it.toString()}.distinct()
         require(candidates.size==1){"公开请求需要唯一有效链接"}
         val next=guardedFlowAddress(origin,absolute(address,candidates.single())) ?: throw IOException("公开请求地址无效或不安全")
@@ -129,7 +136,10 @@ internal fun runPublicReadSteps(first:Pair<Any,String>,origin:String,steps:List<
         current=fetch(next,address)
         val final=guardedFlowAddress(origin,current.second) ?: throw IOException("公开请求返回其他站点")
         if(final in seen)throw IOException("公开请求重定向循环")
+        seen+=next
+        seen+=final
         detectSourcePageRestriction(current.first)?.let{throw SourceAccessException(it)}
+        SourceNetworkTrace.publicFlow(stepIndex+1,step.bind.size,true)
         publicFlowCheck(deadline)
     }
     return PublicReadResponse(current.first,current.second,variables.toMap())
@@ -140,32 +150,56 @@ internal fun runPublicReadSteps(first:Pair<Any,String>,origin:String,steps:List<
  * new request types or unrelated parameters. */
 internal data class PublicPaging(
     val mode:String,val parameter:String,val currentRule:String="",val totalRule:String="",
-    val first:Int=1,val nextRule:String="",val hasMoreRule:String=""
+    val first:Int=1,val nextRule:String="",val hasMoreRule:String="",val pageSizeRule:String=""
 ) {
+    private fun scalar(node:Any,rule:String,vars:Map<String,String>,address:String):String {
+        val values=Rules.values(node,rule,false,vars,address).map{it.toString()}.distinct()
+        require(values.size<=1){"结构化分页字段存在多个不同值"}
+        return values.singleOrNull().orEmpty()
+    }
+    private fun count(node:Any,rule:String,label:String,vars:Map<String,String>,address:String):Int =
+        scalar(node,rule,vars,address).let{
+            require(publicFlowInteger.matches(it)){"结构化分页缺少有效$label"}
+            it.toInt()
+        }
+    internal fun declaredTotal(node:Any,address:String,vars:Map<String,String>):Int? =
+        if(mode=="page"||mode=="offset")count(node,totalRule,"总数量",vars,address)else null
+    internal data class OffsetEvidence(val offset:Int,val total:Int,val size:Int) {
+        val expectedCount:Int get()=minOf(size,total-offset)
+    }
+    internal fun offsetEvidence(node:Any,address:String,vars:Map<String,String>):OffsetEvidence? {
+        if(mode!="offset")return null
+        val offset=count(node,currentRule,"当前偏移",vars,address)
+        val total=count(node,totalRule,"总条数",vars,address)
+        val size=count(node,pageSizeRule,"页大小",vars,address)
+        require(offset in 0..total&&total<=1_000_000&&size in 1..4000){"公开偏移分页字段无效"}
+        return OffsetEvidence(offset,total,size)
+    }
     fun next(node:Any,address:String,origin:String,vars:Map<String,String>):String? {
         val safe=guardedFlowAddress(origin,address)?.toHttpUrlOrNull() ?: throw IOException("结构化分页必须为同源 HTTPS")
-        fun scalar(rule:String):String {
-            val values=Rules.values(node,rule,false,vars,address).map{it.toString()}.distinct()
-            require(values.size<=1){"结构化分页字段存在多个不同值"}
-            return values.singleOrNull().orEmpty()
-        }
+        fun scalar(rule:String):String=scalar(node,rule,vars,address)
         val previous=safe.queryParameterValues(parameter)
         require(previous.size<=1){"结构化分页参数重复"}
+        fun number(rule:String,label:String)=count(node,rule,label,vars,address)
         val next=when(mode) {
             "page" -> {
-                fun number(rule:String,label:String):Int=scalar(rule).let{
-                    require(publicFlowInteger.matches(it)){"结构化分页缺少有效$label"}
-                    it.toInt()
-                }
                 val current=number(currentRule,"当前页")
                 val total=number(totalRule,"总页数")
                 require(current>=first&&total<=1_000_000){"结构化分页数值无效"}
                 // A first empty page is legitimate; no further request.
+                require(previous.singleOrNull()==current.toString()){"当前页参数与公开响应不一致"}
                 if(total==0&&current==first)return null
                 val last=first.toLong()+total-1
-                require(current<=last&&previous.singleOrNull()==current.toString()){"当前页参数与公开响应不一致"}
+                require(current<=last){"当前页超过总页数"}
                 if(current.toLong()==last)return null
                 (current+1).toString()
+            }
+            "offset" -> {
+                val (offset,total,size)=requireNotNull(offsetEvidence(node,address,vars))
+                require(previous.singleOrNull()==offset.toString()){"偏移分页与当前公开响应不一致"}
+                val following=offset.toLong()+size
+                if(following>=total)return null
+                following.toString()
             }
             "cursor" -> {
                 if(hasMoreRule.isNotBlank()){
@@ -208,12 +242,18 @@ internal fun parsePublicPaging(raw:String):PublicPaging {
             val first=obj.get("first")?.let{require(it.isJsonPrimitive&&it.asJsonPrimitive.isNumber&&it.toString() in setOf("0","1"));it.asInt}?:1
             PublicPaging(mode,param,publicFlowSelector(obj,"currentRule"),publicFlowSelector(obj,"totalRule"),first)
         }
+        "offset"->{
+            require(obj.keySet().all{it in setOf("mode","parameter","currentRule","totalRule","pageSizeRule")}){"偏移分页包含未知字段"}
+            require(param.lowercase() in setOf("offset","start")){"偏移分页只能使用 offset 或 start"}
+            PublicPaging(mode,param,publicFlowSelector(obj,"currentRule"),publicFlowSelector(obj,"totalRule"),
+                first=0,pageSizeRule=publicFlowSelector(obj,"pageSizeRule"))
+        }
         "cursor"->{
             require(obj.keySet().all{it in setOf("mode","parameter","nextRule","hasMoreRule")}){"游标分页包含未知字段"}
             require(param.lowercase() in setOf("cursor","after","nextcursor","offset","start")){"游标分页需使用游标字段"}
             PublicPaging(mode,param,nextRule=publicFlowSelector(obj,"nextRule"),hasMoreRule=publicFlowSelector(obj,"hasMoreRule",false))
         }
-        else->error("结构化分页模式仅支持 page/cursor")
+        else->error("结构化分页模式仅支持 page/cursor/offset")
     }
 }
 
@@ -226,19 +266,32 @@ internal fun <T> publicStructuredPages(first:Pair<Any,String>,origin:String,pagi
     var current=first
     val seen=hashSetOf<String>()
     val out=mutableListOf<T>()
+    var expectedParameter:String?=null
+    var totalEvidence:Int?=null
     val deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(55)
     repeat(limit){index->
         publicFlowCheck(deadline)
         val (node,address)=current
         val safe=guardedFlowAddress(origin,address) ?: throw IOException("分页返回其他站点")
         if(!seen.add(safe))throw IOException("结构化分页循环")
+        if(index>0)require(safe.toHttpUrlOrNull()?.queryParameter(paging.parameter)==expectedParameter){"分页重定向改变了声明页码或游标"}
         detectSourcePageRestriction(node)?.let{throw SourceAccessException(it)}
+        val total=paging.declaredTotal(node,address,vars)
+        if(index==0)totalEvidence=total
+        else require(totalEvidence==total){"公开分页总数量在读取期间发生变化"}
         val parsed=parse(node,address)
+        val offset=paging.offsetEvidence(node,address,vars)
+        if(offset!=null)require(parsed.size==offset.expectedCount){"公开偏移分页条目数量不完整"}
         require(out.size+parsed.size<=4000){"分页结果数量超出限制"}
         out+=parsed
-        val next=paging.next(node,address,origin,vars) ?: return out
+        val next=paging.next(node,address,origin,vars)
+        if(next==null){
+            if(paging.mode=="offset")require(out.size==totalEvidence){"公开偏移分页结果尚未完整"}
+            return out
+        }
         require(next !in seen){"结构化分页循环"}
         require(index<limit-1){"结构化分页超过上限，目录或画页尚未完整"}
+        expectedParameter=next.toHttpUrlOrNull()?.queryParameter(paging.parameter)
         current=fetch(next,address)
     }
     return out

@@ -10,10 +10,12 @@ import androidx.compose.runtime.setValue
 /** Existing enabled IconClassic keeps its component identity (4.7 fox).
  * Avoid launcher duplicates and app restarts when changing the built-in art. */
 internal enum class MistLauncherIcon(val title:String,val alias:String,val resource:Int){
-    Page("雾页","IconPage",R.mipmap.ic_launcher_page),
-    Dawn("晨雾","IconDawn",R.mipmap.ic_launcher_dawn),
+    Page("雾兔","IconPage",R.mipmap.ic_launcher_page),
+    Dawn("杏熊","IconDawn",R.mipmap.ic_launcher_dawn),
     Fox("雾狐","IconClassic",R.mipmap.ic_launcher),
-    Cat("梦猫","IconCat",R.mipmap.ic_launcher_cat);
+    Cat("梦猫","IconCat",R.mipmap.ic_launcher_cat),
+    Deer("森鹿","IconDeer",R.mipmap.ic_launcher_deer),
+    Penguin("蓝企鹅","IconPenguin",R.mipmap.ic_launcher_penguin);
     fun component(context:Context)=ComponentName(context.packageName,"cn.mist.reader.$alias")
 }
 internal class LauncherIcon48(private val context:Context){
@@ -29,6 +31,12 @@ internal class LauncherIcon48(private val context:Context){
         ?: MistLauncherIcon.Fox
     var current by mutableStateOf(readCurrent())
         private set
+    init {
+        // Older previews could leave the deprecated alias enabled. Repair only
+        // invalid states; a valid user's selected alias remains unchanged.
+        if(MistLauncherIcon.entries.count{enabled(it.component(context),it==MistLauncherIcon.Fox)}!=1 ||
+            enabled(legacy,false)) select(current)
+    }
     fun select(icon:MistLauncherIcon):Boolean {
         return runCatching {
             val options=MistLauncherIcon.entries.map { item->

@@ -6,7 +6,18 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.unit.Velocity
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import kotlin.math.abs
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
@@ -31,11 +42,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -109,10 +116,11 @@ private fun conditionColor(condition:SourceCondition,health:SourceHealth?=null):
 
 private val LocalSourceHaptics=staticCompositionLocalOf{false}
 @Composable
-private fun sourceHaptic():()->Unit {
-    val enabled=LocalSourceHaptics.current
-    val view=androidx.compose.ui.platform.LocalView.current
-    return { if(enabled)view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK) }
+private fun sourceHaptic(kind:MistHaptic=MistHaptic.Tap):()->Unit {
+    val enabled=rememberUpdatedState(LocalSourceHaptics.current)
+    val view=rememberUpdatedState(androidx.compose.ui.platform.LocalView.current)
+    val effect=rememberUpdatedState(kind)
+    return remember { { haptic(view.value,enabled.value,effect.value) } }
 }
 
 /** Tap to browse. Management only appears after a deliberate long press.
@@ -139,7 +147,16 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
     val groupCounts=remember(providers){providers.asSequence().flatMap{sourceGroups(it).asSequence()}.groupingBy{it}.eachCount()}
     val groups=remember(groupCounts){groupCounts.keys.sortedWith(String.CASE_INSENSITIVE_ORDER)}
     var searchExpanded by rememberSaveable{mutableStateOf(false)}
+    var searchFocused by remember{mutableStateOf(false)}
+    val focusManager=LocalFocusManager.current
+    val listState=rememberLazyListState()
+    val density=LocalDensity.current
+    val revealThreshold=with(density){44.dp.toPx()}
+    val currentSearchExpanded by rememberUpdatedState(searchExpanded)
+
     var filter by rememberSaveable{mutableStateOf("")}
+    val currentFilter by rememberUpdatedState(filter)
+    val currentSearchFocused by rememberUpdatedState(searchFocused)
     var statusFilter by rememberSaveable{mutableStateOf<SourceHealthTone?>(null)}
     var groupFilter by rememberSaveable{mutableStateOf<String?>(null)}
     var selecting by remember{mutableStateOf(false)}
@@ -151,7 +168,6 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
     var deleteConfirm by remember{mutableStateOf<Set<String>?>(null)}
     var showImport by remember{mutableStateOf(false)}
     var showSubscriptions by remember{mutableStateOf(false)}
-    var showCategories by remember{mutableStateOf(false)}
     var showBatch by remember{mutableStateOf(false)}
     var showProgress by remember{mutableStateOf(false)}
     var manualCheckIds by remember{mutableStateOf<Set<String>?>(null)}
@@ -175,11 +191,14 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
         selection=sourceVisibleSelection(selection,visibleIds)
         if(swipeId?.let{it !in visibleIds}==true)swipeId=null
     }
+    LaunchedEffect(filter,statusFilter,groupFilter){
+        if(view.isNotEmpty())listState.scrollToItem(0)
+    }
     val mutableSources=!l.importing&&l.ready&&!l.sourcesSaving
     val detail=providers.firstOrNull{it.id==detailId}
     val editing=providers.firstOrNull{it.id==editingId}
     val anyModal=detail!=null||editing!=null||deleteConfirm!=null||showImport||showSubscriptions||
-        showCategories||showBatch||showProgress||manualCheckIds!=null||showAi||groupAction!=null||l.previewImportReport!=null
+        showBatch||showProgress||manualCheckIds!=null||showAi||groupAction!=null||l.previewImportReport!=null
     LaunchedEffect(l.sourceTestCompletion) {
         if(l.sourceTestCompletion!=seenCompletion) {
             seenCompletion=l.sourceTestCompletion
@@ -195,14 +214,41 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
     val updateDock=rememberUpdatedState(onSelectionModeChanged)
     SideEffect{updateDock.value(selecting||anyModal)}
     DisposableEffect(Unit){onDispose{updateDock.value(false)}}
-    val haptic=LocalHapticFeedback.current
     val feedback=sourceHaptic()
     val scope=rememberCoroutineScope()
     val ctx=LocalContext.current
     fun clearSelection(){feedback();selection=emptySet();selecting=false;swipeId=null}
+    fun closeSearch(){
+        focusManager.clearFocus(force=true)
+        searchExpanded=false;searchFocused=false;filter=""
+    }
+    val currentSelecting by rememberUpdatedState(selecting)
+    val currentCollapse by rememberUpdatedState<()->Unit>({ if(filter.isBlank()&&!searchFocused) searchExpanded=false })
+    // Positive finger motion at the list's top, not overscroll/fling or a horizontal row swipe,
+    // reveals the field. Once a query/focus exists it cannot disappear while the user searches.
+    val searchReveal=remember(listState,revealThreshold){
+        object:NestedScrollConnection{
+            private var amount=0f
+            override fun onPreScroll(available:Offset,source:NestedScrollSource):Offset{
+                if(source!=NestedScrollSource.UserInput||currentSelecting||
+                    abs(available.x)>abs(available.y)){amount=0f;return Offset.Zero}
+                val atTop=!listState.canScrollBackward
+                amount=when{
+                    !currentSearchExpanded&&atTop&&available.y>0f -> (amount.coerceAtLeast(0f)+available.y)
+                    currentSearchExpanded&&currentFilter.isBlank()&&!currentSearchFocused&&available.y<0f -> (amount.coerceAtMost(0f)+available.y)
+                    else -> 0f
+                }
+                if(amount>=revealThreshold){searchExpanded=true;amount=0f}
+                else if(amount<=-revealThreshold){currentCollapse();amount=0f}
+                return Offset.Zero
+            }
+            override suspend fun onPreFling(available:Velocity):Velocity{amount=0f;return Velocity.Zero}
+            override suspend fun onPostFling(consumed:Velocity,available:Velocity):Velocity{amount=0f;return Velocity.Zero}
+        }
+    }
     fun toggle(id:String){
         if(id !in visibleIds)return
-        if(l.touch)haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        haptic(l,MistHaptic.Confirm)
         manualFollowup=false;selecting=true;swipeId=null
         selection=if(id in selected)selected-id else selected+id
     }
@@ -210,7 +256,7 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
     fun requestValidation(ids:Set<String>){if(ids.isNotEmpty()&&l.ready)manualCheckIds=ids}
 
     fun chooseCategory(tone:SourceHealthTone?,group:String?){
-        manualFollowup=false;selection=emptySet();selecting=false;statusFilter=tone;groupFilter=group;swipeId=null;showCategories=false
+        manualFollowup=false;selection=emptySet();selecting=false;statusFilter=tone;groupFilter=group;swipeId=null
     }
     val pick=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){uri->
         uri?.let{l.prepareSourceImport(it)}
@@ -227,7 +273,7 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
         when{
             selecting -> clearSelection()
             swipeId!=null -> swipeId=null
-            searchExpanded -> {searchExpanded=false;filter=""}
+            searchExpanded -> closeSearch()
         }
     }
 
@@ -237,23 +283,36 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
             Column(Modifier.weight(1f)){
                 Text(if(selecting)"已选 ${selected.size}/${visibleIds.size}" else "图源",
                     fontSize=if(selecting)19.sp else 26.sp,fontWeight=FontWeight.Bold,maxLines=1,overflow=TextOverflow.Ellipsis)
-                if(!selecting)Text(groupFilter?:statusFilter?.let(::toneTitle)?: "全部",color=mute,fontSize=12.sp,maxLines=1)
             }
             if(selecting){
-                Tool(Icons.Rounded.Close,"退出选择"){clearSelection()}
+                Tool(Icons.Rounded.Close,"退出选择",feedback=false){clearSelection()}
             }else{
-                TextButton(onClick={feedback();manualFollowup=false;swipeId=null;showCategories=true},contentPadding=PaddingValues(horizontal=5.dp)){
-                    Icon(Icons.Rounded.FilterList,null,modifier=Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp));Text("分类",fontSize=13.sp)
+                val label=groupFilter?:statusFilter?.let(::toneTitle)?: "全部"
+                HeaderMenu49(Icons.Rounded.ExpandMore,"分类，当前：$label",display=label,
+                    tag="source-category-list"){
+                    sourceCategoryActions49(allIds.size,counts,groups,groupCounts,statusFilter,groupFilter,::chooseCategory)
                 }
-                Tool(Icons.Rounded.Search,if(searchExpanded)"收起搜索" else "搜索图源"){
-                    manualFollowup=false;swipeId=null;searchExpanded=!searchExpanded
-                    if(!searchExpanded)filter=""
+                HeaderMenu49(Icons.Rounded.Add,"导入图源"){
+                    buildList{
+                        if(mutableSources){
+                            add(GlassMenuAction("链接导入",Icons.Rounded.Link){
+                                manualFollowup=false;swipeId=null;showImport=true
+                            })
+                            add(GlassMenuAction("文件导入",Icons.Rounded.FolderOpen){
+                                manualFollowup=false;swipeId=null;pick.launch(arrayOf("*/*"))
+                            })
+                        }
+                        add(GlassMenuAction("图源订阅",Icons.Rounded.Layers){showSubscriptions=true})
+                        add(GlassMenuAction("AI 制源",Icons.Rounded.AutoAwesome){showAi=true})
+                    }
                 }
-                Tool(Icons.Rounded.Add,"导入图源"){manualFollowup=false;swipeId=null;showImport=true}
             }
         }
-        if(searchExpanded&&!selecting)SourceSearchField(filter,Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=5.dp),autofocus=true){manualFollowup=false;filter=it}
+        if(searchExpanded&&!selecting)Row(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=5.dp),
+            verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(5.dp)){
+            SourceSearchField(filter,Modifier.weight(1f),onFocus={searchFocused=it}){manualFollowup=false;filter=it}
+            Tool(Icons.Rounded.Close,"收起搜索"){closeSearch()}
+        }
         if(l.importing||l.sourcesSaving||l.testingSources){
             Column(Modifier.fillMaxWidth().padding(horizontal=17.dp,vertical=3.dp)){
                 if(l.testingSources){
@@ -294,9 +353,14 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
                 }
             }
         } else{
-            val listState=rememberLazyListState()
             LaunchedEffect(listState.isScrollInProgress){if(listState.isScrollInProgress){swipeId=null;manualFollowup=false}}
-            LazyColumn(Modifier.weight(1f).fillMaxWidth(),state=listState,
+            LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("source-list").nestedScroll(searchReveal)
+                .semantics{
+                    customActions=listOf(CustomAccessibilityAction(if(searchExpanded)"收起图源搜索" else "展开图源搜索"){
+                        if(searchExpanded)closeSearch() else searchExpanded=true
+                        true
+                    })
+                },state=listState,
                 contentPadding=PaddingValues(start=15.dp,end=15.dp,top=3.dp,bottom=if(selecting)5.dp else 108.dp),
                 verticalArrangement=Arrangement.spacedBy(5.dp)){
                 items(view,key={it.id}){p->
@@ -308,7 +372,7 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
                         }},
                         onLongPress={toggle(p.id)},
                         swipeOpen=swipeId==p.id,
-                        onSwipe={open->if(!selecting){feedback();swipeId=if(open)p.id else null}},
+                        onSwipe={open->if(!selecting){haptic(l,if(open)MistHaptic.Confirm else MistHaptic.Tap);swipeId=if(open)p.id else null}},
                         canManage=mutableSources,
                         pinned=sourceIsPinned(p),
                         onBeginSwipe={manualFollowup=false;if(swipeId!=p.id)swipeId=null},
@@ -325,8 +389,8 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
                     val allSelected=visibleIds.isNotEmpty()&&selected.size==visibleIds.size
                     SourceAction(if(allSelected)Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
                         if(allSelected)"取消全选" else "全选",Modifier.weight(1f),
-                        enabled=visibleIds.isNotEmpty()){selection=sourceSelectAll(selected,visibleIds)}
-                    SourceAction(Icons.Rounded.RadioButtonUnchecked,"反选",Modifier.weight(1f),enabled=visibleIds.isNotEmpty(),invertIcon=true){
+                        enabled=visibleIds.isNotEmpty(),kind=MistHaptic.Confirm){selection=sourceSelectAll(selected,visibleIds)}
+                    SourceAction(Icons.Rounded.RadioButtonUnchecked,"反选",Modifier.weight(1f),enabled=visibleIds.isNotEmpty(),invertIcon=true,kind=MistHaptic.Confirm){
                         selection=sourceInvertSelection(selected,visibleIds)
                     }
                     SourceAction(Icons.Rounded.DeleteOutline,"删除",Modifier.weight(1f),enabled=mutableSources&&selected.isNotEmpty(),
@@ -337,24 +401,16 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
         }
     }
 
-    if(showImport)Panel("导入图源",{showImport=false}){
+    if(showImport)Panel("链接导入",{showImport=false}){
         Text("支持雾漫原生 JSON。保存后默认启用。"+if(l.smartSourceValidation)"新增图源会自动后台校验。" else "智能校验已关闭，可手动校验。",color=mute,fontSize=12.sp,modifier=Modifier.padding(bottom=7.dp))
         Field(l.sourceText,"粘贴图源链接"){l.sourceText=it}
-        Row(Modifier.fillMaxWidth().padding(top=6.dp),horizontalArrangement=Arrangement.spacedBy(8.dp)){
-            Button(onClick={showImport=false;l.prepareSourceImport()},modifier=Modifier.weight(1f),
-                enabled=mutableSources&&l.sourceText.isNotBlank()){Text("链接导入")}
-            OutlinedButton(onClick={showImport=false;pick.launch(arrayOf("*/*"))},modifier=Modifier.weight(1f),
-                enabled=mutableSources){Text("文件导入")}
-        }
-        ListMenuRow("图源订阅"){showImport=false;showSubscriptions=true}
-        ListMenuRow("AI 制源"){showImport=false;showAi=true}
+        Button(onClick={showImport=false;l.prepareSourceImport()},modifier=Modifier.fillMaxWidth(),
+            enabled=mutableSources&&l.sourceText.isNotBlank()){Text("导入")}
     }
     if(showAi)NativeSourceAiPanel(l){showAi=false}
     if(showSubscriptions)Panel("图源订阅",{showSubscriptions=false}){
         SourceSubscriptionManagement(l)
     }
-    if(showCategories)SourceCategoriesPanel(allIds.size,counts,groups,groupCounts,statusFilter,groupFilter,
-        close={showCategories=false},choose=::chooseCategory)
     if(showBatch)Panel("所选图源 · ${selected.size}",{showBatch=false}){
         Column(verticalArrangement=Arrangement.spacedBy(3.dp)){
             ListMenuRow("校验所选",enabled=l.ready&&selected.isNotEmpty()){
@@ -433,7 +489,7 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
                 OutlinedButton(onClick={deleteConfirm=null},modifier=Modifier.weight(1f)){Text("取消")}
                 Button(onClick={
-                    l.deleteSources(removing);deleteConfirm=null;detailId=null;filter="";searchExpanded=false
+                    haptic(l,MistHaptic.Warning);l.deleteSources(removing);deleteConfirm=null;detailId=null;filter="";searchExpanded=false
                     manualFollowup=false;chooseCategory(null,null)
                 },modifier=Modifier.weight(1f),enabled=removing.isNotEmpty()&&mutableSources,
                     colors=ButtonDefaults.buttonColors(containerColor=MaterialTheme.colorScheme.error)){Text("确认删除")}
@@ -482,41 +538,17 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
     }
 }
 
-/** Actual source category selector, retained as one bounded lazy list. */
-@Composable
-internal fun SourceCategoriesPanel(
+/** A selected category is a neutral check, not a cover-palette tint. */
+internal fun sourceCategoryActions49(
     allCount:Int,counts:Map<SourceHealthTone,Int>,groups:List<String>,groupCounts:Map<String,Int>,
-    statusFilter:SourceHealthTone?,groupFilter:String?,close:()->Unit,choose:(SourceHealthTone?,String?)->Unit
-){
-    Panel("分类",close,scrollBody=false){
-        LazyColumn(Modifier.fillMaxWidth().testTag("source-category-list"),verticalArrangement=Arrangement.spacedBy(3.dp)){
-            item(key="all"){CategoryMenuRow("全部",allCount,statusFilter==null&&groupFilter==null){choose(null,null)}}
-            items(listOf(SourceHealthTone.Green,SourceHealthTone.Yellow,SourceHealthTone.Red,SourceHealthTone.Gray),key={it.name}){tone->
-                CategoryMenuRow(toneTitle(tone),counts[tone]?:0,statusFilter==tone){choose(tone,null)}
-            }
-            if(groups.isNotEmpty()){
-                item(key="custom-groups-heading"){
-                    HorizontalDivider(Modifier.padding(vertical=5.dp),color=MaterialTheme.colorScheme.outlineVariant.copy(.4f))
-                    Text("自定义分组",fontSize=12.sp,color=mute,modifier=Modifier.padding(horizontal=6.dp,vertical=3.dp))
-                }
-                items(groups,key={"group:$it"}){group->
-                    CategoryMenuRow(group,groupCounts[group]?:0,groupFilter==group){choose(null,group)}
-                }
-            }
-        }
+    statusFilter:SourceHealthTone?,groupFilter:String?,choose:(SourceHealthTone?,String?)->Unit
+):List<GlassMenuAction> = buildList {
+    add(GlassMenuAction("全部",Icons.Rounded.Layers,allCount.toString(),statusFilter==null&&groupFilter==null){choose(null,null)})
+    listOf(SourceHealthTone.Green,SourceHealthTone.Yellow,SourceHealthTone.Red,SourceHealthTone.Gray).forEach{tone->
+        add(GlassMenuAction(toneTitle(tone),Icons.Rounded.FilterList,(counts[tone]?:0).toString(),statusFilter==tone){choose(tone,null)})
     }
-}
-
-@Composable
-private fun CategoryMenuRow(label:String,count:Int,checked:Boolean,onClick:()->Unit){
-    val feedback=sourceHaptic()
-    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).clickable(role=Role.Button){feedback();onClick()}
-        .heightIn(min=44.dp).padding(horizontal=9.dp,vertical=8.dp),verticalAlignment=Alignment.CenterVertically){
-        Text(label,modifier=Modifier.weight(1f),fontSize=14.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
-        Text(count.toString(),color=mute,fontSize=12.sp)
-        Spacer(Modifier.width(10.dp))
-        if(checked)Icon(Icons.Rounded.Check,"已选分类",tint=accent,modifier=Modifier.size(19.dp))
-        else Spacer(Modifier.size(19.dp))
+    groups.forEach{group->
+        add(GlassMenuAction(group,Icons.Rounded.FolderOpen,(groupCounts[group]?:0).toString(),groupFilter==group){choose(null,group)})
     }
 }
 
@@ -733,8 +765,8 @@ private fun HealthAuditDetails(health:SourceHealth){
 
 @Composable
 private fun SourceAction(icon:androidx.compose.ui.graphics.vector.ImageVector,label:String,modifier:Modifier,
-                         enabled:Boolean=true,tint:Color=LocalContentColor.current,invertIcon:Boolean=false,action:()->Unit){
-    val feedback=sourceHaptic()
+                         enabled:Boolean=true,tint:Color=LocalContentColor.current,invertIcon:Boolean=false,kind:MistHaptic=MistHaptic.Tap,action:()->Unit){
+    val feedback=sourceHaptic(kind)
     val ink=if(enabled)tint else mute.copy(.6f)
     Column(modifier.clip(RoundedCornerShape(14.dp)).clickable(enabled=enabled,role=Role.Button,onClick={feedback();action()})
         .padding(vertical=9.dp),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(3.dp)){
@@ -748,13 +780,12 @@ private fun SourceAction(icon:androidx.compose.ui.graphics.vector.ImageVector,la
 }
 
 @Composable
-private fun SourceSearchField(value:String,modifier:Modifier=Modifier,autofocus:Boolean=false,changed:(String)->Unit){
+private fun SourceSearchField(value:String,modifier:Modifier=Modifier,onFocus:(Boolean)->Unit={},changed:(String)->Unit){
     val focus=LocalFocusManager.current
-    val focusRequester=remember{FocusRequester()}
     val textColor=MaterialTheme.colorScheme.onSurface
-    LaunchedEffect(autofocus){if(autofocus)focusRequester.requestFocus()}
+    val feedback=sourceHaptic()
     BasicTextField(value,changed,modifier=modifier.height(46.dp).clip(RoundedCornerShape(16.dp))
-        .background(card.copy(.85f)).focusRequester(focusRequester).testTag("source-search"),singleLine=true,
+        .background(card.copy(.85f)).onFocusChanged{onFocus(it.isFocused)}.testTag("source-search"),singleLine=true,
         textStyle=TextStyle(color=textColor,fontSize=14.sp),cursorBrush=SolidColor(accent),
         keyboardOptions=KeyboardOptions(imeAction=ImeAction.Search),
         keyboardActions=KeyboardActions(onSearch={focus.clearFocus()}),
@@ -766,7 +797,7 @@ private fun SourceSearchField(value:String,modifier:Modifier=Modifier,autofocus:
                     if(value.isEmpty())Text("搜索图源",color=mute,fontSize=13.sp,maxLines=1)
                     innerTextField()
                 }
-                if(value.isNotEmpty())IconButton(onClick={changed("")},modifier=Modifier.size(35.dp)){
+                if(value.isNotEmpty())IconButton(onClick={feedback();changed("")},modifier=Modifier.size(35.dp)){
                     Icon(Icons.Rounded.Close,"清除搜索",tint=mute,modifier=Modifier.size(17.dp))
                 }
             }
@@ -823,34 +854,51 @@ internal fun SourceListRow(
             if(reduced||dragging||selecting)snap() else spring(.88f,560f),label="图源左滑")
         val latestOffset=rememberUpdatedState(translated)
         val wasOpen=rememberUpdatedState(swipeOpen)
-        var beganOpen by remember(p.id){mutableStateOf(false)}
-        var gestureDelta by remember(p.id){mutableFloatStateOf(0f)}
         val closeThreshold=with(LocalDensity.current){48.dp.toPx()}
         val gesture=if(interactive&&!selecting)Modifier.pointerInput(p.id,revealPx){
-            val velocity=VelocityTracker()
-            detectHorizontalDragGestures(
-                onDragStart={
-                    velocity.resetTracking()
-                    dragOffset=latestOffset.value.coerceIn(-revealPx,0f)
-                    beganOpen=wasOpen.value
-                    gestureDelta=0f
-                    dragging=true
-                    latestBegin.value()
-                },
-                onHorizontalDrag={change,amount->
-                    change.consume()
-                    velocity.addPosition(change.uptimeMillis,change.position)
-                    gestureDelta+=amount
-                    dragOffset=(dragOffset+amount).coerceIn(-revealPx,0f)
-                },
-                onDragEnd={
-                    val fastClose=beganOpen && gestureDelta>8.dp.toPx() && velocity.calculateVelocity().x>450.dp.toPx()
-                    val open=!fastClose && sourceSwipeSettlesOpen(beganOpen,gestureDelta,dragOffset,revealPx,closeThreshold)
-                    latestSwipe.value(open)
-                    dragging=false
-                },
-                onDragCancel={dragging=false}
-            )
+            awaitEachGesture {
+                val down=awaitFirstDown(requireUnconsumed=false)
+                val velocity=VelocityTracker()
+                velocity.addPosition(down.uptimeMillis,down.position)
+                var delta=Offset.Zero
+                var locked=false
+                val beganOpen=wasOpen.value
+                try {
+                    while(true){
+                        val event=awaitPointerEvent(PointerEventPass.Main)
+                        val change=event.changes.firstOrNull{it.id==down.id}?:break
+                        if(event.changes.count{it.pressed}>1 || change.isConsumed)break
+                        if(!change.pressed){
+                            if(locked){
+                                val fastClose=beganOpen && delta.x>8.dp.toPx() && velocity.calculateVelocity().x>450.dp.toPx()
+                                val open=!fastClose && sourceSwipeSettlesOpen(beganOpen,delta.x,dragOffset,revealPx,closeThreshold)
+                                if(open!=beganOpen)latestSwipe.value(open)
+                            }
+                            break
+                        }
+                        val movement=change.position-change.previousPosition
+                        delta+=movement
+                        velocity.addPosition(change.uptimeMillis,change.position)
+                        if(!locked){
+                            when(sourceSwipeIntent49(delta.x,delta.y,viewConfiguration.touchSlop,beganOpen)){
+                                SourceSwipeIntent49.Vertical -> break
+                                SourceSwipeIntent49.Pending -> {
+                                    // Parent LazyColumn can consume vertical movement in the final pass.
+                                    val final=awaitPointerEvent(PointerEventPass.Final)
+                                    if(final.changes.any{it.isConsumed})break
+                                    continue
+                                }
+                                SourceSwipeIntent49.Horizontal -> {
+                                    locked=true;dragging=true
+                                    dragOffset=(latestOffset.value+delta.x).coerceIn(-revealPx,0f)
+                                    latestBegin.value()
+                                }
+                            }
+                        }else dragOffset=(dragOffset+movement.x).coerceIn(-revealPx,0f)
+                        change.consume()
+                    }
+                }finally{dragging=false}
+            }
         }else Modifier
         Box(Modifier.fillMaxWidth().then(gesture)) {
         if(!selecting&&(swipeOpen||dragging||translated<-.5f)){
@@ -999,7 +1047,7 @@ private fun SourceBrowse(l:Library,p:Provider,close:()->Unit,details:()->Unit,op
             if(p.searchUsable){
                 Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
                     Field(search,"在此图源内搜索",Modifier.weight(1f),onEnter={submit()}){search=it.take(120)}
-                    Tool(Icons.Rounded.Search,"搜索此图源"){submit()}
+                    Tool(Icons.Rounded.Search,"搜索此图源",feedback=false){submit()}
                 }
                 if(submitted.isNotEmpty())ListMenuRow("返回栏目"){submitted="";search="";page=1}
             }

@@ -29,6 +29,18 @@ class SourceDebugTest {
         }
     }
 
+    @Test fun debuggerChecksFirstAndLastActualSampleWithoutClaimingAllPages()=runBlocking {
+        val decoded=mutableListOf<String>()
+        val results=mutableListOf<SourceDebugStage>()
+        debugSource(provider,"虚构",SourceDebugBackend(
+            search=backend.search,image={decoded+=it},catalog=backend.catalog,
+            pages={_,_,_->listOf("first","middle","last")})){results+=it}
+        assertEquals(listOf(book.cover,"first","last"),decoded)
+        val stage=results.first{it.label=="画页"}
+        assertEquals(DebugOutcome.Pass,stage.outcome)
+        assertTrue(stage.detail.contains("其余未验证"))
+    }
+
     @Test fun noSearchResultIsUncertainAndSkipsFurtherRequests(){
         runBlocking {
             var nextCalled=false

@@ -1,14 +1,12 @@
 package cn.mist.reader
 
 import android.os.Build
-import android.view.HapticFeedbackConstants
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.*
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
-import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.*
@@ -52,17 +50,30 @@ fun sceneBrush(): Brush {
 }
 
 @Composable
-fun Layered(l: Library, capture:Boolean=true, body: @Composable () -> Unit, overlay: @Composable () -> Unit) {
+fun Layered(l: Library, capture:Boolean=true, inMotion:Boolean=false, sceneKey:Any=Unit,
+            body: @Composable () -> Unit, overlay: @Composable () -> Unit) {
+    LayeredScene49(l.host.appearance.quality,l.lens,capture,inMotion,sceneKey,body,overlay)
+}
+
+@Composable
+internal fun LayeredScene49(requestedQuality:Int,lens:Boolean,capture:Boolean,inMotion:Boolean,sceneKey:Any,
+                            body:@Composable ()->Unit,overlay:@Composable ()->Unit){
     val layer=rememberGraphicsLayer()
-    // Existing reader layers keep the optical glass. The top-level dock can
-    // suspend backdrop recording during rapid list movement and morphing.
-    val quality=if(capture)l.host.appearance.quality else 2
+    val cadence=remember(sceneKey){GlassCaptureCadence49()}
+    // Never switch a live optical Dock to static frost just because its
+    // background is scrolling. Only reduce display-list recording frequency.
+    // Reader and overlay visibility retain their existing capture policies.
+    val hardware=androidx.compose.ui.platform.LocalView.current.isHardwareAccelerated
+    val quality=effectiveGlassQuality49(requestedQuality,capture&&hardware)
     val brush=sceneBrush()
     Box(Modifier.fillMaxSize()) {
         Box(Modifier.fillMaxSize().drawWithContent {
-            // Record exactly one content RenderNode for floating glass. Static page
-            // surfaces have no nested RenderEffect, since the page base is flat.
-            if(quality!=2&&drawContext.canvas.nativeCanvas.isHardwareAccelerated){
+            // Record at most one display list for every permitted sample. On
+            // intervening motion frames the actual body is still drawn live,
+            // not the previous recorded list. Never read back pixels on CPU.
+            val available=quality!=2&&drawContext.canvas.nativeCanvas.isHardwareAccelerated
+            if(cadence.shouldRecord(available,inMotion,android.os.SystemClock.uptimeMillis(),
+                    size.width.roundToInt(),size.height.roundToInt())){
                 layer.record {
                     drawRect(brush)
                     this@drawWithContent.drawContent()
@@ -74,12 +85,13 @@ fun Layered(l: Library, capture:Boolean=true, body: @Composable () -> Unit, over
             }
         }){
             // Body controls have no live backdrop. Keep their material locals
-            // constant while capture toggles; only overlay glass is resampled.
+            // constant across both static and motion sampling; the overlay reuses
+            // the one GPU layer without nested screen-sized effects.
             CompositionLocalProvider(Backdrop provides null,Crystal provides false,Quality provides 2){body()}
         }
         CompositionLocalProvider(
             Backdrop provides if(quality==2)null else layer,
-            Crystal provides (l.lens&&quality==0),
+            Crystal provides (lens&&quality==0),
             Quality provides quality
         ){overlay()}
     }
@@ -135,28 +147,33 @@ private const val OPTIC = """
 """
 
 @android.annotation.TargetApi(33)
-private fun frost(w: Float, h: Float, r: Float, strength: Float,
+private fun gaussianBlur49(strength: Float): android.graphics.RenderEffect? = runCatching {
+    android.graphics.RenderEffect.createBlurEffect(
+        strength.coerceAtLeast(0.1f),strength.coerceAtLeast(0.1f),
+        android.graphics.Shader.TileMode.CLAMP,
+    )
+}.getOrNull()
+
+private data class GlassRender49(val effect:RenderEffect,val optical:Boolean)
+
+@android.annotation.TargetApi(33)
+private fun frost(w: Float, h: Float, r: Float,
+                  blur:android.graphics.RenderEffect,
                   shader:android.graphics.RuntimeShader?,
-                  dark: Boolean, reader: Boolean, lifted: Boolean): RenderEffect? =
-    runCatching {
-        val blur = android.graphics.RenderEffect.createBlurEffect(
-            strength.coerceAtLeast(0.1f), strength.coerceAtLeast(0.1f),
-            android.graphics.Shader.TileMode.CLAMP,
-        )
-        if (shader==null) blur.asComposeRenderEffect()
-        else {
-            val radius = min(r, min(w,h)/2).coerceAtLeast(1f)
-            shader.setFloatUniform("extent", w/2,h/2)
-            shader.setFloatUniform("radius", radius)
-            shader.setFloatUniform("optical", radius*(if(lifted) .70f else .43f))
-            shader.setFloatUniform("shade", if(reader) .78f else if(dark) .48f else 0f)
-            shader.setFloatUniform("clarity", if(reader || lifted) 1f else .65f)
-            android.graphics.RenderEffect.createChainEffect(
-                android.graphics.RenderEffect.createRuntimeShaderEffect(shader, "backdrop"),
-                blur,
-            ).asComposeRenderEffect()
-        }
-    }.getOrNull()
+                  dark: Boolean, reader: Boolean, lifted: Boolean): GlassRender49 =
+    if (shader==null) GlassRender49(blur.asComposeRenderEffect(),false)
+    else runCatching {
+        val radius = min(r, min(w,h)/2).coerceAtLeast(1f)
+        shader.setFloatUniform("extent", w/2,h/2)
+        shader.setFloatUniform("radius", radius)
+        shader.setFloatUniform("optical", radius*(if(lifted) .70f else .43f))
+        shader.setFloatUniform("shade", if(reader) .78f else if(dark) .48f else 0f)
+        shader.setFloatUniform("clarity", if(reader || lifted) 1f else .65f)
+        GlassRender49(android.graphics.RenderEffect.createChainEffect(
+            android.graphics.RenderEffect.createRuntimeShaderEffect(shader, "backdrop"),
+            blur,
+        ).asComposeRenderEffect(),true)
+    }.getOrElse { GlassRender49(blur.asComposeRenderEffect(),false) }
 
 @Composable
 fun Glass(
@@ -177,19 +194,22 @@ fun Glass(
         runCatching{android.graphics.RuntimeShader(OPTIC)}.getOrNull() else null}
     var origin by remember { mutableStateOf(Offset.Zero) }
     var bounds by remember { mutableStateOf(IntSize.Zero) }
-    val effect =
-        remember(bounds, lens, reader, density, radius, dark, lifted, layer, quality,panel) {
-            if (!panel && layer != null && quality != 2 && Build.VERSION.SDK_INT >= 33 && bounds.width > 0 && bounds.height > 0)
-                frost(
-                    bounds.width.toFloat(), bounds.height.toFloat(), density * radius.value,
-                    density * (if(panel) 2.6f else if (lifted) 1.4f else if (reader) 3.6f else 5.2f),
-                    shader, dark, reader, lifted,
-                )
-            else null
-        }
+    // A Dock capsule's dimensions vary through its spring; the Gaussian
+    // component is independent of geometry and can be reused for the whole
+    // motion rather than rebuilding the blur effect whenever width changes.
+    val strength=density * (if(lifted) 1.4f else if(reader) 3.6f else 5.2f)
+    val blur=remember(layer,quality,panel,strength){
+        if(!panel&&layer!=null&&quality!=2&&Build.VERSION.SDK_INT>=33)gaussianBlur49(strength) else null
+    }
+    val effect = remember(bounds, shader, blur, reader, density, radius, dark, lifted) {
+        if (blur!=null&&bounds.width>1&&bounds.height>1)
+            frost(bounds.width.toFloat(),bounds.height.toFloat(),density*radius.value,
+                blur,shader,dark,reader,lifted)
+        else null
+    }
     val colors=MaterialTheme.colorScheme
     val tint =
-        if (reader) Color(0xff111017).copy(alpha = if (effect == null) .78f else if(shader==null) .56f else .25f)
+        if (reader) Color(0xff111017).copy(alpha = if (effect == null) .78f else if(!effect.optical) .56f else .25f)
         else (if(panel) colors.surface else if(dark) colors.surfaceVariant else colors.surface).copy(
             alpha=if(panel) .91f else if(effect==null) .88f else if(lifted) .35f else if(dark) .46f else .65f
         )
@@ -204,7 +224,7 @@ fun Glass(
         if (layer != null && effect != null)
             Box(
                 Modifier.matchParentSize()
-                    .graphicsLayer { renderEffect=effect; clip=true }
+                    .graphicsLayer { renderEffect=effect.effect; clip=true }
                     .drawBehind {
                         if (drawContext.canvas.nativeCanvas.isHardwareAccelerated)
                             translate(-origin.x,-origin.y) { drawLayer(layer) }
@@ -223,27 +243,21 @@ fun Glass(
     }
 }
 
-/** A lightweight edge fade avoids a second full-backdrop blur during scrolling. */
-@Composable
-fun ProgressiveEdgeVeil(modifier:Modifier,progress:Float){
-    val background=MaterialTheme.colorScheme.background
-    val alpha=progress.coerceIn(0f,1f)
-    Box(modifier.background(Brush.verticalGradient(listOf(background.copy(.82f*alpha),Color.Transparent))))
-}
-
 @Composable
 fun Tool(
     icon: ImageVector,
     title: String,
     mod: Modifier = Modifier,
     color: Color = LocalContentColor.current,
+    feedback: Boolean = true,
     action: () -> Unit,
 ) {
+    val tap=rememberHaptic()
     val source = remember { MutableInteractionSource() }
     val pressed by source.collectIsPressedAsState()
     val reduced=ReduceMotion.current
     val scale by animateFloatAsState(if(pressed&&!reduced) .88f else 1f, if(reduced)snap()else spring(.92f,550f), label="控件按压")
-    IconButton(onClick = action, modifier = mod.size(44.dp).graphicsLayer { scaleX=scale;scaleY=scale },
+    IconButton(onClick = {if(feedback)tap();action()}, modifier = mod.size(44.dp).graphicsLayer { scaleX=scale;scaleY=scale },
         interactionSource=source) {
         Icon(icon,title,tint=color,modifier=Modifier.size(23.dp))
     }
@@ -272,7 +286,7 @@ fun LiquidSwitch(checked:Boolean, change:(Boolean)->Unit, enabled:Boolean=true, 
     val feedback by rememberUpdatedState(FeedbackEnabled.current)
     val commit:(Boolean)->Unit={value->
         if(value!=latestChecked){
-            if(feedback)view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            haptic(view,feedback)
             latestChange(value)
         }
     }
@@ -321,31 +335,6 @@ fun LiquidSwitch(checked:Boolean, change:(Boolean)->Unit, enabled:Boolean=true, 
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun LiquidSlider(
-    value:Float,
-    onValueChange:(Float)->Unit,
-    modifier:Modifier=Modifier,
-    enabled:Boolean=true,
-    valueRange:ClosedFloatingPointRange<Float> = 0f..1f,
-    onValueChangeFinished:(()->Unit)?=null,
-) {
-    val interaction=remember{MutableInteractionSource()}
-    val pressed by interaction.collectIsPressedAsState()
-    val dragged by interaction.collectIsDraggedAsState()
-    val reduced=ReduceMotion.current
-    val scale by animateFloatAsState(if(!reduced&&(pressed||dragged))1.19f else 1f,
-        if(reduced)snap()else spring(.94f,520f),label="滑块弹性")
-    Slider(value=value,onValueChange=onValueChange,modifier=modifier,enabled=enabled,
-        valueRange=valueRange,onValueChangeFinished=onValueChangeFinished,interactionSource=interaction,
-        thumb={
-            Glass(Modifier.size(30.dp,25.dp).graphicsLayer{scaleX=scale;scaleY=scale},radius=14.dp,lifted=pressed||dragged){
-                Box(Modifier.matchParentSize().background(Color.White.copy(if(enabled).74f else .42f)))
-            }
-        })
-}
-
 val rootTabs = listOf(Screen.Home, Screen.Shelf, Screen.Sources, Screen.Settings)
 
 /**
@@ -376,12 +365,6 @@ private fun GearGlyph(color:Color,modifier:Modifier=Modifier){
     }
 }
 
-/** The latest real spot drives the middle capsule. Legacy bundled demo
- * entries are not advertised on the Home dock. */
-internal fun latestDockSpot(history:List<Spot>):Spot? =
-    history.filter { it.book.id !in setOf("s0","s1","s2") || it.book.local || it.book.sid.isNotBlank() }
-        .maxByOrNull { it.time }
-
 /** User-input distance hysteresis, not animation state. The target only
  * changes after sustained opposite-direction motion, so a tiny finger jitter
  * cannot expand/collapse repeatedly and a fling cannot reset the dock. */
@@ -408,82 +391,75 @@ fun Dock(l: Library, mod: Modifier, compaction: Float = 0f) {
     val merged=l.host.appearance.mergedSearch
     val color=MaterialTheme.colorScheme.primary
     val p=compact.coerceIn(0f,1f)
-    val moving=abs(p-target)>.005f
-    val liveLayer=Backdrop.current
-    val optics=Crystal.current
-    // Geometry changes while the spring is in flight. Sample glass only once
-    // settled; static tint and the same border remain visible during motion.
-    CompositionLocalProvider(Backdrop provides if(moving)null else liveLayer,
-        Crystal provides (!moving&&optics)) {
-        BoxWithConstraints(
-            mod.widthIn(max=530.dp).fillMaxWidth().navigationBarsPadding().padding(horizontal=13.dp,vertical=9.dp)
-                .height(64.dp)
-        ) {
-            val button=minOf(58.dp,maxWidth*.23f)
-            val gap=minOf(9.dp,maxWidth*.025f)
-            val expandedWidth=if(merged)maxWidth else maxWidth-button-gap
-            val leftWidth=expandedWidth+(button-expandedWidth)*p
-            val rightWidth=if(merged)button*p else button
-            val firstGap=gap*p
-            val lastGap=if(merged)gap*p else gap
-            val middleWidth=(maxWidth-leftWidth-rightWidth-firstGap-lastGap).coerceAtLeast(0.dp)
-            Glass(Modifier.align(Alignment.CenterStart).width(leftWidth).height(64.dp+(button-64.dp)*p),radius=34.dp){
-                if(p<.38f){
-                    // Do not squeeze Chinese labels into shrinking tab cells.
-                    // Keep expanded geometry, fade and clip as the outer capsule shrinks.
-                    Box(Modifier.wrapContentWidth(Alignment.Start,unbounded=true)
-                        .requiredWidth(expandedWidth).fillMaxHeight()
-                        .graphicsLayer{alpha=(1f-p/.38f).coerceIn(0f,1f)}){
-                        ExpandedDockTabs(l,merged)
-                    }
-                }else{
-                    Tool(Icons.Rounded.AutoAwesome,"推荐",Modifier.align(Alignment.Center)
-                        .graphicsLayer{alpha=((p-.38f)/.40f).coerceIn(0f,1f)},
-                        color=if(l.screen==Screen.Home)color else MaterialTheme.colorScheme.onBackground){
-                        if(l.touch&&l.screen!=Screen.Home)l.host.window.decorView.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
-                        l.go(Screen.Home)
-                    }
+    // Keep the exact same glass shader/tint while the capsules morph.
+    // The parent scene's capture cadence bounds scroll work independently.
+    BoxWithConstraints(
+        mod.widthIn(max=530.dp).fillMaxWidth().navigationBarsPadding().padding(horizontal=13.dp,vertical=9.dp)
+            .height(64.dp)
+    ) {
+        val button=minOf(58.dp,maxWidth*.23f)
+        val gap=minOf(9.dp,maxWidth*.025f)
+        val expandedWidth=if(merged)maxWidth else maxWidth-button-gap
+        val leftWidth=expandedWidth+(button-expandedWidth)*p
+        val rightWidth=if(merged)button*p else button
+        val firstGap=gap*p
+        val lastGap=if(merged)gap*p else gap
+        val middleWidth=(maxWidth-leftWidth-rightWidth-firstGap-lastGap).coerceAtLeast(0.dp)
+        Glass(Modifier.align(Alignment.CenterStart).width(leftWidth).height(64.dp+(button-64.dp)*p),radius=34.dp){
+            if(p<.38f){
+                // Do not squeeze Chinese labels into shrinking tab cells.
+                // Keep expanded geometry, fade and clip as the outer capsule shrinks.
+                Box(Modifier.wrapContentWidth(Alignment.Start,unbounded=true)
+                    .requiredWidth(expandedWidth).fillMaxHeight()
+                    .graphicsLayer{alpha=(1f-p/.38f).coerceIn(0f,1f)}){
+                    ExpandedDockTabs(l,merged)
+                }
+            }else{
+                Tool(Icons.Rounded.AutoAwesome,"推荐",Modifier.align(Alignment.Center)
+                    .graphicsLayer{alpha=((p-.38f)/.40f).coerceIn(0f,1f)},
+                    color=if(l.screen==Screen.Home)color else MaterialTheme.colorScheme.onBackground,
+                    feedback=l.screen!=Screen.Home){
+                    l.go(Screen.Home)
                 }
             }
-            if(middleWidth>1.dp){
-                val spot=l.dockSpot
-                Glass(Modifier.align(Alignment.CenterStart).offset(x=leftWidth+firstGap)
-                    .width(middleWidth).height(button),radius=31.dp){
-                    // Clip the small transitional shell; don't compose text
-                    // into a narrow width or expose duplicate actionable nodes.
-                    if(p>.48f&&middleWidth>=64.dp){
-                        Row(Modifier.fillMaxSize().graphicsLayer{alpha=((p-.48f)/.42f).coerceIn(0f,1f)}
-                            .clip(CircleShape).clickable{
-                                if(l.touch)l.host.window.decorView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                                if(spot==null)l.go(Screen.Shelf)
-                                else l.openFromSpot(spot)
-                            }.padding(horizontal=10.dp),
-                            horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically){
-                            if(spot==null){
-                                Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center){
-                                    Text("下一段故事",fontSize=14.sp,fontWeight=FontWeight.Medium,color=mute,maxLines=1,
-                                        overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-                                }
-                            }else{
-                                if(l.incognito)Icon(Icons.Rounded.AutoStories,"无痕阅读",modifier=Modifier.size(29.dp),tint=accent)
-                                else Cover(l,spot.book,Modifier.size(29.dp,39.dp).clip(RoundedCornerShape(7.dp)))
-                                Column(Modifier.weight(1f)){
-                                    Text("正在阅读",color=accent,fontSize=10.sp,lineHeight=13.sp,maxLines=1)
-                                    Text(spot.book.title,fontSize=13.sp,fontWeight=FontWeight.SemiBold,maxLines=1,
-                                        overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-                                    Text(spot.chapter.name,color=mute,fontSize=10.sp,lineHeight=12.sp,maxLines=1,
-                                        overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-                                }
+        }
+        if(middleWidth>1.dp){
+            val spot=l.dockSpot
+            Glass(Modifier.align(Alignment.CenterStart).offset(x=leftWidth+firstGap)
+                .width(middleWidth).height(button),radius=31.dp){
+                // Clip the small transitional shell; don't compose text
+                // into a narrow width or expose duplicate actionable nodes.
+                if(p>.48f&&middleWidth>=64.dp){
+                    Row(Modifier.fillMaxSize().graphicsLayer{alpha=((p-.48f)/.42f).coerceIn(0f,1f)}
+                        .clip(CircleShape).clickable{
+                            haptic(l)
+                            if(spot==null)l.go(Screen.Shelf)
+                            else l.openFromSpot(spot)
+                        }.padding(horizontal=10.dp),
+                        horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically){
+                        if(spot==null){
+                            Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center){
+                                Text("下一段故事",fontSize=14.sp,fontWeight=FontWeight.Medium,color=mute,maxLines=1,
+                                    overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                            }
+                        }else{
+                            if(l.incognito)Icon(Icons.Rounded.AutoStories,"无痕阅读",modifier=Modifier.size(29.dp),tint=accent)
+                            else Cover(l,spot.book,Modifier.size(29.dp,39.dp).clip(RoundedCornerShape(7.dp)))
+                            Column(Modifier.weight(1f)){
+                                Text("正在阅读",color=accent,fontSize=10.sp,lineHeight=13.sp,maxLines=1)
+                                Text(spot.book.title,fontSize=13.sp,fontWeight=FontWeight.SemiBold,maxLines=1,
+                                    overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                                Text(spot.chapter.name,color=mute,fontSize=10.sp,lineHeight=12.sp,maxLines=1,
+                                    overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                             }
                         }
                     }
                 }
             }
-            if(rightWidth>1.dp)Glass(Modifier.align(Alignment.CenterEnd).width(rightWidth).height(button),radius=31.dp){
-                if(rightWidth>=44.dp)Tool(Icons.Rounded.Search,"搜索",Modifier.align(Alignment.Center)){
-                    if(l.touch)l.host.window.decorView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                    l.go(Screen.Search)
-                }
+        }
+        if(rightWidth>1.dp)Glass(Modifier.align(Alignment.CenterEnd).width(rightWidth).height(button),radius=31.dp){
+            if(rightWidth>=44.dp)Tool(Icons.Rounded.Search,"搜索",Modifier.align(Alignment.Center)){
+                l.go(Screen.Search)
             }
         }
     }
@@ -509,7 +485,7 @@ private fun ExpandedDockTabs(l:Library,merged:Boolean){
         if(l.reduce) snap() else spring(.96f,570f),label="选项抬升")
     val color=MaterialTheme.colorScheme.primary
     fun choose(i:Int) {
-        if(l.touch && i!=slot) l.host.window.decorView.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+        if(i!=slot)haptic(l)
         if(i==4)l.go(Screen.Search) else l.go(rootTabs[i])
     }
     BoxWithConstraints(Modifier.fillMaxSize().padding(5.dp).pointerInput(count){

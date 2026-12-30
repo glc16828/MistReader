@@ -277,11 +277,11 @@ class RecommendationBackendTest {
         val unrelated=item(b,"3","合成漫画 & 续篇","另一位")
         val junk=item(a,"4","下一页","")
         assertNull(normalizedComicBook(junk))
-        val groups=searchGroups(listOf(original,original,alternative,unrelated,junk))
+        val groups=searchCards49(listOf(original,original,alternative,unrelated,junk),listOf(a,b),emptyMap(),emptyList())
         assertEquals(2,groups.size)
-        assertEquals(2,groups.first().size)
-        assertEquals("合成漫画 & 续篇",groups.first().first().title)
-        assertEquals("另一位",groups.last().single().author)
+        assertEquals(2,groups.first().confirmed.size)
+        assertEquals("合成漫画 & 续篇",groups.first().representative.title)
+        assertEquals("另一位",groups.last().representative.author)
     }
 
     @Test fun localizedTransportFailuresAndRuleFailureRemainDistinct(){

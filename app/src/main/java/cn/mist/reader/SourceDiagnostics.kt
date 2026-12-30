@@ -48,6 +48,14 @@ internal object SourceNetworkTrace {
         sink.get()?.invoke(category)
     }
     fun body(bytes:Int,json:Boolean){sink.get()?.invoke("响应 ${bytes} B · 解析为 "+ (if(json) "JSON" else "HTML"))}
+    fun pipeline(step:Int,operation:String,input:Int,output:Int) {
+        // The parser only accepts a closed vocabulary; never emit rule text or data.
+        sink.get()?.invoke("原生流程 第 $step 步 $operation · " +
+            if(output<0) "失败（输入 $input）" else "$input → $output")
+    }
+    fun publicFlow(step:Int,bound:Int,requested:Boolean) {
+        sink.get()?.invoke("公开请求 第 $step 步 · 绑定 $bound 项 · " + if(requested) "读取响应" else "仅绑定")
+    }
     fun selection(matched:Int,valid:Int,returned:Int) {
         sink.get()?.invoke("选择器匹配 $matched 项 · 有效 $valid 项 · 返回 $returned 项")
     }
@@ -88,6 +96,11 @@ internal fun detectSourcePageRestriction(node:Any):SourcePageResult? {
         // A designated top-level access state or error message, not arbitrary
         // synopsis/descriptions, is suitable evidence.
         val obj=node.asJsonObject
+        // Only explicit response-scoped requirements; a VIP badge or paid
+        // field is not itself evidence of denial. A paid item might be entitled.
+        fun required(key:String)=obj.get(key)?.let{it.isJsonPrimitive&&it.asJsonPrimitive.isBoolean&&it.asBoolean}==true
+        if(listOf("requiresLogin","loginRequired","mustLogin","requiresSignIn").any(::required))return SourcePageResult.AccountRequired
+        if(listOf("requiresPurchase","purchaseRequired","requiresPayment","isLocked","isPaywalled").any(::required))return SourcePageResult.Locked
         for(key in listOf("message","msg","errorMessage","error","notice","chapterNotice")){
             val v=obj.get(key) ?: continue
             if(v.isJsonPrimitive && v.asJsonPrimitive.isString)classify(v.asString)?.let{return it}

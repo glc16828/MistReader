@@ -36,5 +36,17 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity-alias>
+        <activity-alias android:name="cn.mist.reader.IconDeer" android:targetActivity="cn.mist.reader.Main" android:enabled="false" android:exported="true" android:icon="@mipmap/ic_launcher_deer" android:label="雾漫">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name="cn.mist.reader.IconPenguin" android:targetActivity="cn.mist.reader.Main" android:enabled="false" android:exported="true" android:icon="@mipmap/ic_launcher_penguin" android:label="雾漫">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
     </application>
 </manifest>

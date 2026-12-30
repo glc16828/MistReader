@@ -151,18 +151,6 @@ internal fun normalizedComicBook(book:Book):Book? {
     return canonicalOwnedBook(book).copy(title=title,author=displayComicText(book.author),intro=displayComicText(book.intro),
         cover=book.cover.takeUnless(::hasUnresolvedTemplate).orEmpty())
 }
-internal fun searchGroups(input:List<Book>):List<List<Book>> {
-    val groups=linkedMapOf<String,MutableList<Book>>()
-    val seen=mutableSetOf<Pair<String,String>>()
-    for(raw in input) {
-        val b=normalizedComicBook(raw) ?: continue
-        val identity=b.sid to b.url.ifBlank{b.id}
-        if(!seen.add(identity))continue
-        val key=searchGroupKey(b)
-        groups.getOrPut(key){mutableListOf()}.add(b)
-    }
-    return groups.values.map { books->books.sortedByDescending{it.cover.isNotBlank()} }
-}
 private fun canonicalWorkField(s:String)=normalizedMetadata(s).trim().replace(Regex("""\s+""")," ").lowercase(java.util.Locale.ROOT)
 private fun exactWorkKey(book:Book):String? {
     val title=canonicalWorkField(book.title)

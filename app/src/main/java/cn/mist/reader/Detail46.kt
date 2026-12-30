@@ -17,7 +17,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.*
 import androidx.compose.ui.graphics.*
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -35,9 +34,7 @@ fun Detail(l:Library){
     val chapters=l.chapters
     val downloads=remember(l.saved,b.id,b.sid){l.saved.asSequence().filter{sameOwnedBook(it.book,b)}.map{chapterKey(it.chapter)}.toSet()}
     val currentKey=history?.chapter?.let(::chapterKey)
-    val view=LocalView.current
-    fun feedback(long:Boolean=false){if(l.touch)view.performHapticFeedback(
-        if(long)android.view.HapticFeedbackConstants.LONG_PRESS else android.view.HapticFeedbackConstants.CLOCK_TICK)}
+    fun feedback(long:Boolean=false){haptic(l,if(long)MistHaptic.Confirm else MistHaptic.Tap)}
     var reverse by rememberSaveable(b.id){mutableStateOf(false)}
     var searching by rememberSaveable(b.id){mutableStateOf(false)}
     var term by rememberSaveable(b.id){mutableStateOf("")}
@@ -94,7 +91,7 @@ fun Detail(l:Library){
                             Text(if(currentKey!=null&&chapters.any{chapterKey(it)==currentKey})"继续阅读" else "开始阅读",
                                 fontSize=15.sp,fontWeight=FontWeight.SemiBold,maxLines=1)
                         }
-                        DetailHeart(favorite){feedback();l.favorite()}
+                        DetailHeart(favorite){feedback(true);l.favorite()}
                     }
                     if(b.sid.isNotBlank()||b.source.isNotBlank()){
                         Row(Modifier.fillMaxWidth().heightIn(min=42.dp),verticalAlignment=Alignment.CenterVertically){
