@@ -40,16 +40,23 @@ for label in ("Update","Install","更新","安装"):
         continue
 else:raise AssertionError("System installer confirmation not found")
 wait_version()
-# 5.x can change the enabled launcher alias according to the configured icon.
-# Launch the currently registered MAIN/LAUNCHER intent, not a hard-coded alias.
-print(shell("cmd","package","resolve-activity","--brief","-a","android.intent.action.MAIN","-c","android.intent.category.LAUNCHER",PKG).decode())
-shell("am","force-stop",PKG)
-print(shell("am","start","-W","-a","android.intent.action.MAIN","-c","android.intent.category.LAUNCHER","-p",PKG).decode())
-time.sleep(5)
+# PackageInstaller can still be finishing a replacing install. Wait for it
+# to release the app, then launch using the device's normal launcher.
+time.sleep(12)
+shell("input","keyevent","KEYCODE_HOME")
+time.sleep(2)
+resolved=shell("cmd","package","resolve-activity","--brief","-a","android.intent.action.MAIN","-c","android.intent.category.LAUNCHER",PKG).decode().strip().splitlines()[-1]
+assert resolved.startswith(PKG+"/"),resolved
+print("Resolved",resolved)
 try:
+    started=subprocess.run(["adb","shell","am","start","-W","-n",resolved],capture_output=True,text=True,timeout=60)
+    print("Activity launch result",started.returncode,started.stdout,started.stderr)
+    assert started.returncode==0,started.stdout+started.stderr
+    time.sleep(5)
     assert shell("pidof",PKG).strip()
     ui.wait_label("推荐",True,20)
 except Exception:
-    print(shell("logcat","-d","-t","120").decode(errors="replace"))
+    print(shell("logcat","-d","-b","crash").decode(errors="replace"))
+    print(shell("logcat","-d","-t","250").decode(errors="replace"))
     raise
 print("PASS real public in-app update and startup via registered launcher")
