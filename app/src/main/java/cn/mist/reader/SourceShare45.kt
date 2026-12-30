@@ -10,8 +10,9 @@ import java.io.File
 
 /** The chooser is opened only by the user's share action. No automatic sharing
  * or internet upload. The provider exposes only the generated cache subfolder. */
-internal suspend fun shareNativeSourcePack(context:Context, providers:List<Provider>):Int {
+internal suspend fun shareNativeSourcePack(context:Context, providers:List<Provider>,onReport:(NativeSourcePackExport)->Unit={}):Int {
     val result=withContext(Dispatchers.Default){exportNativeSourcePackReport(providers.map{it.copy(rules=it.rules.filterKeys{key->key !in localSourcePresentationKeys})})}
+    onReport(result)
     if(result.exported==0)return 0
     val file=withContext(Dispatchers.IO){
         val dir=File(context.cacheDir,"source_share").apply{mkdirs()}

@@ -137,21 +137,29 @@ internal fun suspectedSourceKey(p:Provider):String = stableRulesFingerprint(
     })
 private val sensitiveKeyName=Regex("(?i)(?:login|password|passwd|token|cookie|authorization|credential|secret|signature|session|api[_-]?key|jslib|proxy)")
 private fun sensitiveKey(key:String)=sensitiveKeyName.containsMatchIn(key)
-private fun nativeWrapper(p:Provider):JsonObject? {
-    if(!p.usable || isRetiredPlugin(p)) return null
+private data class NativeWrapperResult502(val wrapper:JsonObject?,val reason:String="")
+private fun nativeWrapper(p:Provider):NativeWrapperResult502 {
+    fun blocked(reason:String)=NativeWrapperResult502(null,reason)
+    if(isRetiredPlugin(p))return blocked("旧插件格式")
+    if(!p.usable)return blocked("没有完整可用原生声明")
     val rules=p.rules.filterKeys{it !in setOf("sourceImportFormat","sourceImportNote")}
-    if(rules.size !in 1..256 || rules.any{(key,value)->key.length !in 1..100 ||
-        (key !in portableRuleFields && !portableDiscoveryRule.matches(key)) || sensitiveKey(key) || !safeDeclaration(value) ||
-        (key in portableLegacyMetadata502 && (value.length>256 || !portableText(value)))})return null
+    if(rules.size !in 1..256 || rules.keys.any{it.length !in 1..100})return blocked("字段数量或名称超限")
+    if(rules.any{(key,value)->sensitiveKey(key)||!safeDeclaration(value)||
+        (key in portableLegacyMetadata502&&(value.length>256||!portableText(value)))})
+        return blocked("敏感、外部脚本或超长声明")
+    if(rules.keys.any{it !in portableRuleFields && !portableDiscoveryRule.matches(it)})
+        return blocked("含未定义可移植性的声明字段")
     val wrapper=JsonObject().apply {
         addProperty("format","mist-source");addProperty("version",2)
         add("rules",JsonObject().apply{rules.forEach{(key,value)->addProperty(key,value)}})
     }
-    val roundtrip=importSourceBatch(wrapper.toString()).accepted.singleOrNull() ?: return null
+    val roundtrip=importSourceBatch(wrapper.toString()).accepted.singleOrNull()
+        ?:return blocked("原生往返导入校验失败")
     if(roundtrip.remoteIdentity!=p.remoteIdentity || !roundtrip.usable ||
         roundtrip.searchUsable!=p.searchUsable || roundtrip.discoveryUsable!=p.discoveryUsable ||
-        roundtrip.catalogUsable!=p.catalogUsable || roundtrip.readUsable!=p.readUsable)return null
-    return wrapper
+        roundtrip.catalogUsable!=p.catalogUsable || roundtrip.readUsable!=p.readUsable)
+        return blocked("往返导入后身份或能力改变")
+    return NativeWrapperResult502(wrapper)
 }
 
 /** Local prompt only. User selects what to send to an AI; no source inputs are transmitted. */
@@ -262,20 +270,31 @@ internal fun sanitizeImportedProvider(p:Provider,memo:SourceDeclarationSafetyMem
     return p.copy(rules=fields)
 }
 
+data class NativeExportIssue502(val index:Int,val name:String,val reason:String,val duplicate:Boolean=false)
 data class NativeSourcePackExport(val json:String,val exported:Int,val skipped:Int,
-    val duplicates:Int=0,val incompatible:Int=0)
+    val duplicates:Int=0,val incompatible:Int=0,val issues:List<NativeExportIssue502> = emptyList())
 /** Export eligible static original declarations only; unsupported old records and
  * unresolved/sensitive rules are retained in local backup, never in portable pack. */
 fun exportNativeSourcePackReport(items:List<Provider>):NativeSourcePackExport {
     require(items.size<=12_000){"图源条目超过限制"}
     val sources=JsonArray()
-    val distinct=items.distinctBy{it.remoteIdentity}
-    distinct.forEach{p->
+    val seen=hashSetOf<String>()
+    val issues=mutableListOf<NativeExportIssue502>()
+    items.forEachIndexed{index,p->
         if(Thread.currentThread().isInterrupted)throw java.util.concurrent.CancellationException("已取消转换")
-        nativeWrapper(p)?.let(sources::add)
+        val name=auditText(p.name,100).takeIf(::portableText).orEmpty()
+        if(!seen.add(p.remoteIdentity)){
+            issues+=NativeExportIssue502(index+1,name,"相同完整规则身份",duplicate=true)
+        }else{
+            val result=nativeWrapper(p)
+            val wrapper=result.wrapper
+            if(wrapper==null)issues+=NativeExportIssue502(index+1,name,result.reason)
+            else sources.add(wrapper)
+        }
     }
     val pack=JsonObject().apply{addProperty("format","mist-source-pack");addProperty("version",2);add("sources",sources)}
-    return NativeSourcePackExport(pack.toString(),sources.size(),items.size-sources.size(),items.size-distinct.size,distinct.size-sources.size())
+    return NativeSourcePackExport(pack.toString(),sources.size(),issues.size,issues.count{it.duplicate},
+        issues.count{!it.duplicate},issues)
 }
 fun exportNativeSourcePack(items:List<Provider>):String=exportNativeSourcePackReport(items).json
 

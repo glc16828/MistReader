@@ -22,6 +22,7 @@ class Maintenance502Test {
         assertEquals(30,exported.exported)
         assertEquals(1,exported.skipped)
         assertEquals(1,exported.duplicates)
+        assertTrue(exported.issues.single().duplicate)
         assertEquals(0,exported.incompatible)
         val imported=importSourceBatch(exported.json)
         assertEquals(30,imported.accepted.size)
@@ -35,6 +36,7 @@ class Maintenance502Test {
         assertEquals(1,result.exported)
         assertEquals(2,result.incompatible)
         assertFalse(result.json.contains("example-secret"))
+        assertEquals(setOf("敏感、外部脚本或超长声明","含未定义可移植性的声明字段"),result.issues.map{it.reason}.toSet())
     }
 
     @Test fun localKnownUnreadWinsAndIncomingNewChaptersAreMerged(){

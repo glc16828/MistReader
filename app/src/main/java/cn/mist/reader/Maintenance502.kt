@@ -56,3 +56,11 @@ internal fun commitLocalCopyIndex502(before:Map<String,String>,after:Map<String,
 
 internal fun automaticCheckDue502(now:Long,last:Long):Boolean =
     now>0L && (last<=0L || last>now || now-last>=24L*60*60*1000)
+
+/** Deterministic public-response fixture only; production always uses null and the bounded network path. */
+internal data class SmartReaderFixture502(
+    val search:(Provider,String)->List<Book>,
+    val catalog:(Provider,Book)->Pair<Book,List<Chapter>>,
+    val pages:(Provider,Book,Chapter)->List<String>,
+    val image:(String)->ByteArray
+)

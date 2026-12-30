@@ -2703,6 +2703,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     /** A smart switch verifies the destination, but never treats one decoded sample
      * as a full-chapter guarantee. Old shelf/history/downloads stay intact. The new
      * request records progress only when the actual Reader view decodes a page. */
+    internal var smartReaderFixture502:SmartReaderFixture502?=null
     private data class SmartReaderTarget(
         val provider:Provider,val book:Book,val chapters:List<Chapter>,val chapter:Chapter,
         val pages:List<String>,val position:ReaderPosition,val destinationBefore:Spot?,val preserveDestination:Boolean
@@ -2741,7 +2742,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 if(!providerCurrent(provider))continue
                 checked++
                 val hits=try {
-                    withTimeoutOrNull(5_000L){boundedSourceHealthIO{SourceRouter.search(provider,original.title.take(160),1)}}
+                    withTimeoutOrNull(5_000L){smartReaderFixture502?.search?.invoke(provider,original.title.take(160)) ?: boundedSourceHealthIO{SourceRouter.search(provider,original.title.take(160),1)}}
                         .orEmpty().mapNotNull(::normalizedComicBook)
                         .filter{it.sid==provider.id && it.url.isNotBlank()}.take(30)
                 }catch(e:CancellationException){throw e}
@@ -2750,7 +2751,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                     possible[hit.sid to hit.url]=hit
                 val candidate=uniqueConfirmedAlternative(original,hits,provider.id) ?: continue
                 try {
-                    val data=withTimeoutOrNull(5_000L){boundedSourceHealthIO{SourceRouter.catalog(provider,candidate)}} ?: continue
+                    val data=withTimeoutOrNull(5_000L){smartReaderFixture502?.catalog?.invoke(provider,candidate) ?: boundedSourceHealthIO{SourceRouter.catalog(provider,candidate)}} ?: continue
                     if(data.first.id!=candidate.id || data.first.sid!=provider.id ||
                         alternativeMatch(original,data.first)!=AlternativeMatch.Confirmed)continue
                     val equivalent=equivalentChapter(failedChapter,oldChapters,data.second) ?: continue
@@ -2763,7 +2764,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                         matchedDestinationChapter501(destination,data.second) ?: continue
                         else equivalent
                     if(!stillCurrent() || !providerCurrent(provider))return@withTimeoutOrNull null
-                    val items=withTimeoutOrNull(6_000L){boundedSourceHealthIO{SourceRouter.pages(provider,data.first,chapter)}} ?: continue
+                    val items=withTimeoutOrNull(6_000L){smartReaderFixture502?.pages?.invoke(provider,data.first,chapter) ?: boundedSourceHealthIO{SourceRouter.pages(provider,data.first,chapter)}} ?: continue
                     val unique=items.distinct()
                     if(items.isEmpty() || items.any{!it.startsWith("/img?")})continue
                     val position=if(destination!=null) switchedReaderPosition(destination.page,
@@ -2771,7 +2772,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                         else switchedReaderPosition(requestedPage,requestedOffset,oldCount,items.size)
                     val path=items[position.page]
                     val evidence=withTimeoutOrNull(6_000L){boundedSourceHealthIO{
-                        decodeHealthProbeImage(Network.imageBytesForProbe(path))
+                        decodeHealthProbeImage(smartReaderFixture502?.image?.invoke(path) ?: Network.imageBytesForProbe(path))
                     }} ?: continue
                     if(!evidence.isSubstantive(unique.size==1))continue
                     if(!stillCurrent() || !providerCurrent(provider))return@withTimeoutOrNull null
@@ -2852,7 +2853,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 // challenge page. Inspect only one original public image prefix;
                 // an ambiguous non-image response is manual-only, never bypassed.
                 val technicalFailure=try {
-                    withTimeoutOrNull(6_000L){boundedSourceHealthIO{Network.testImage(path);true}} ?: true
+                    withTimeoutOrNull(6_000L){if(smartReaderFixture502!=null)true else boundedSourceHealthIO{Network.testImage(path);true}} ?: true
                 }catch(e:CancellationException){throw e}
                 catch(e:Exception){smartSwitchFailureAllowed(e) && e.message!="响应不是图片"}
                 if(technicalFailure)tryAutomaticReaderSwitch(original,oldChapters,chapter,page,offset,count,generation,visiblePart,requireNoDecoded=true)
@@ -3257,8 +3258,15 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         installImportAudit(audit)
     }
 
+    private var lastNativeExportIssues502:List<NativeExportIssue502> = emptyList()
+    internal fun noteNativeExport502(report:NativeSourcePackExport){
+        // Diagnostics hold only redacted names and fixed reason categories,
+        // never copied rules, URLs or payloads. Remain local until user exports.
+        lastNativeExportIssues502=report.issues
+    }
     fun exportSourceAudit(uri:Uri) {
         val imports=sourceImportAudit
+        val nativeExportIssues=lastNativeExportIssues502
         // Both live and removed checks are sanitized snapshots. No rule payload,
         // book metadata, image URL, raw source ID or fingerprint leaves the app.
         fun exportCheck(name:String,h:SourceHealth):Map<String,Any> {
@@ -3277,7 +3285,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
             try {
                 withContext(Dispatchers.IO) {
                     requireNotNull(host.contentResolver.openOutputStream(uri,"wt")) { "无法创建报告文件" }.use {
-                        it.writer().use { w->gson.toJson(mapOf("imports" to imports,"checks" to checks,"archivedChecks" to archivedChecks,"recommendations" to recommendationChecks),w) }
+                        it.writer().use { w->gson.toJson(mapOf("imports" to imports,"checks" to checks,"archivedChecks" to archivedChecks,"recommendations" to recommendationChecks,"lastNativeExportIssues" to nativeExportIssues),w) }
                     }
                 }
                 notify("已导出图源诊断报告")
@@ -3459,9 +3467,10 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                         it.writer().use { w -> w.write(result.json) }
                     }
                 }
+                noteNativeExport502(result)
                 notify("已导出 ${result.exported} 条原生图源"+
                     (if(result.duplicates>0)" · 重复 ${result.duplicates} 条" else "")+
-                    (if(result.incompatible>0)" · 不可安全移植 ${result.incompatible} 条" else ""))
+                    (if(result.incompatible>0)" · 不可安全移植 ${result.incompatible} 条（见图源诊断）" else ""))
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { notify("导出失败，请检查文件与存储空间") }
         }

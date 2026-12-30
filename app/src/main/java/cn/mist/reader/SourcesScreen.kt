@@ -416,7 +416,7 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
                             add(GlassMenuAction("导出所选",Icons.Rounded.FileDownload){exportIds=ids;export.launch("雾漫所选图源.json")})
                             add(GlassMenuAction("分享所选",Icons.Rounded.Share){
                                 scope.launch{
-                                    try{if(shareNativeSourcePack(ctx,l.providers.filter{it.id in ids})==0)l.notify("没有可安全分享的原生图源")}
+                                    try{if(shareNativeSourcePack(ctx,l.providers.filter{it.id in ids},l::noteNativeExport502)==0)l.notify("没有可安全分享的原生图源")}
                                     catch(e:CancellationException){throw e}
                                     catch(_:Exception){l.notify("分享失败，请尝试导出文件")}
                                 }
@@ -1014,7 +1014,7 @@ private fun SourceBrowse(l:Library,p:Provider){
                     add(GlassMenuAction("编辑图源",Icons.Rounded.Edit){editing=true})
                     add(GlassMenuAction("分享图源",Icons.Rounded.Share){
                         scope.launch{
-                            try{if(shareNativeSourcePack(ctx,listOf(p))==0)l.notify("没有可安全分享的原生图源")}
+                            try{if(shareNativeSourcePack(ctx,listOf(p),l::noteNativeExport502)==0)l.notify("没有可安全分享的原生图源")}
                             catch(e:CancellationException){throw e}
                             catch(_:Exception){l.notify("分享失败，请尝试导出文件")}
                         }
