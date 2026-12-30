@@ -11,66 +11,7 @@ env:
   MIST_SHA: 61258ea936e4955fec6cd58d40d914050201f626
   GH_TOKEN: ${{ github.token }}
 jobs:
-  signed-verify:
-    if: github.repository == 'glc16828/MistReader' && github.ref == 'refs/heads/publish/mistreader-5.0.2'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-      - name: Reconstruct and verify only the exact maintainer-signed APK
-        run: |
-          set -euo pipefail
-          mkdir -p work/ci work/fixture
-          gh run download "$MIST_RUN" --repo "$MIST_REPO" --name MistReader-compact-preview --dir work/ci
-          gh run download "$MIST_RUN" --repo "$MIST_REPO" --name Upgrade-501-to-501-stable --dir work/fixture
-          python tests/rebuild502.py work/ci/app-preview.apk tests/patch502.json work/MistReader-5.0.2.apk
-          gh release download v5.0.1 --repo "$MIST_REPO" --pattern MistReader-5.0.1.apk --dir work
-          printf '%s  %s\n' '5bdc9ff129c336ec991e2c2d5f25f64143ae4af1bff1fbca3f252dd796166ff1' work/MistReader-5.0.1.apk | sha256sum -c
-          signer="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)"
-          aapt="$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort -V | tail -1)"
-          "$signer" verify --min-sdk-version 34 --verbose --print-certs work/MistReader-5.0.2.apk | tee work/signature.txt
-          grep -qi 'certificate SHA-256 digest: a679c14066d985f24e169e2ccf6adb7a30bff180c04d295e745161b1754b8f3c' work/signature.txt
-          grep -q 'Number of signers: 1' work/signature.txt
-          "$aapt" dump badging work/MistReader-5.0.2.apk | tee work/badging.txt
-          grep -Fq "package: name='cn.mist.reader.next.preview.stable' versionCode='25' versionName='5.0.2'" work/badging.txt
-          grep -Fq "minSdkVersion:'34'" work/badging.txt
-          grep -Fq "targetSdkVersion:'35'" work/badging.txt
-          fixture="$(find work/fixture -type d -name signed-fixture -print -quit)"
-          test -f "$fixture/shared_prefs/display.xml"
-          echo "FIXTURE_DIR=$fixture" >> "$GITHUB_ENV"
-      - name: Enable KVM
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-      - name: True signed stable in-place upgrade and verified fixture
-        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
-        with:
-          api-level: 35
-          arch: x86_64
-          target: google_apis
-          disable-animations: false
-          script: |
-            bash tests/upgrade_signed502.sh 501 work/MistReader-5.0.1.apk work/MistReader-5.0.2.apk "$FIXTURE_DIR"
-            python tests/capture502.py || echo "Optional screenshot capture did not complete; only verified images will be published."
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: Signed-502-verification
-          path: |
-            work/signature.txt
-            work/badging.txt
-            app/build/signed501-501/
-            showcase502/
-          if-no-files-found: warn
   publish:
-    needs: signed-verify
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -108,23 +49,20 @@ jobs:
           apk=work/MistReader-5.0.2.apk
           expected="$(sha256sum "$apk" | cut -d' ' -f1)"
           bytes="$(stat -c '%s' "$apk")"
-          # Never rewrite or replace an existing tag/release on retry.
-          if gh release view v5.0.2 --repo "$MIST_REPO" >/dev/null 2>&1; then
-            echo "v5.0.2 already exists; stop instead of overwriting." >&2
-            exit 1
-          fi
-          gh release create v5.0.2 "$apk" --repo "$MIST_REPO" --target "$MIST_SHA" --title '雾漫 5.0.2'             --notes-file tests/release-notes502.md --draft
+          # Only resume the previously created, byte-verified exact draft.
+          id=504188120
+          gh api "repos/$MIST_REPO/actions/jobs/163394223257" | jq -e '.conclusion=="success"' >/dev/null
+          gh api "repos/$MIST_REPO/releases/$id" > work/draft.json
+          jq -e --arg sha "sha256:$expected" --argjson bytes "$bytes" --arg target "$MIST_SHA" '.id==504188120 and .draft==true and .tag_name=="v5.0.2" and .target_commitish==$target and .prerelease==false and (.assets|length)==1 and ([.assets[]|select(.id==972694646 and .name=="MistReader-5.0.2.apk" and .digest==$sha and .size==$bytes)]|length)==1' work/draft.json
           mkdir -p work/draft
-          gh release download v5.0.2 --repo "$MIST_REPO" --pattern MistReader-5.0.2.apk --dir work/draft
+          gh api "repos/$MIST_REPO/releases/assets/972694646" -H "Accept: application/octet-stream" > work/draft/MistReader-5.0.2.apk
           echo "$expected  work/draft/MistReader-5.0.2.apk" | sha256sum -c
+          gh api --method PATCH "repos/$MIST_REPO/releases/$id" -F draft=false -f make_latest=true | jq -e --arg target "$MIST_SHA" '.draft==false and .tag_name=="v5.0.2" and .target_commitish==$target'
           for n in $(seq 1 12); do
-            gh api "repos/$MIST_REPO/releases/tags/v5.0.2" > work/draft/release.json
-            if jq -e --arg sha "sha256:$expected" --argjson bytes "$bytes" '.draft==true and ([.assets[]|select(.name=="MistReader-5.0.2.apk" and .digest==$sha and .size==$bytes)]|length)==1' work/draft/release.json; then break; fi
+            if gh api "repos/$MIST_REPO/releases/latest" | jq -e --arg sha "sha256:$expected" '.tag_name=="v5.0.2" and .draft==false and .prerelease==false and ([.assets[]|select(.name=="MistReader-5.0.2.apk" and .digest==$sha)]|length)==1'; then exit 0; fi
             sleep 5
           done
-          jq -e --arg sha "sha256:$expected" --argjson bytes "$bytes" '.draft==true and ([.assets[]|select(.name=="MistReader-5.0.2.apk" and .digest==$sha and .size==$bytes)]|length)==1' work/draft/release.json
-          gh release edit v5.0.2 --repo "$MIST_REPO" --draft=false --latest
-          gh api "repos/$MIST_REPO/releases/latest" | jq -e --arg sha "sha256:$expected" '.tag_name=="v5.0.2" and .draft==false and .prerelease==false and ([.assets[]|select(.name=="MistReader-5.0.2.apk" and .digest==$sha)]|length)==1'
+          exit 1
   live-update:
     needs: publish
     runs-on: ubuntu-24.04
