@@ -3,7 +3,7 @@ on:
   push:
     branches: ["publish/mistreader-5.0.2"]
 permissions:
-  contents: write
+  contents: read
   actions: read
 env:
   MIST_REPO: glc16828/MistReader
@@ -11,60 +11,7 @@ env:
   MIST_SHA: 61258ea936e4955fec6cd58d40d914050201f626
   GH_TOKEN: ${{ github.token }}
 jobs:
-  publish:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Wait for the exact candidate CI and main branch
-        run: |
-          set -euo pipefail
-          for n in $(seq 1 90); do
-            state="$(gh api "repos/$MIST_REPO/actions/runs/$MIST_RUN")"
-            head="$(gh api "repos/$MIST_REPO/git/ref/heads/main" --jq .object.sha)"
-            if echo "$state" | jq -e --arg sha "$MIST_SHA" '.head_sha==$sha and .status=="completed" and .conclusion=="success"' >/dev/null && [ "$head" = "$MIST_SHA" ]; then
-              echo "Final exact candidate CI successful; main is pinned to tested source"; exit 0
-            fi
-            if echo "$state" | jq -e '.status=="completed" and .conclusion!="success"' >/dev/null; then
-              echo "Final candidate CI failed; no release" >&2; exit 1
-            fi
-            sleep 10
-          done
-          echo "Candidate precondition unavailable: no release" >&2; exit 1
-      - name: Reconstruct the same verified APK after final gate
-        run: |
-          set -euo pipefail
-          mkdir -p work/ci
-          gh run download "$MIST_RUN" --repo "$MIST_REPO" --name MistReader-compact-preview --dir work/ci
-          python tests/rebuild502.py work/ci/app-preview.apk tests/patch502.json work/MistReader-5.0.2.apk
-          signer="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)"
-          "$signer" verify --min-sdk-version 34 --verbose --print-certs work/MistReader-5.0.2.apk | tee work/signature.txt
-          grep -qi 'certificate SHA-256 digest: a679c14066d985f24e169e2ccf6adb7a30bff180c04d295e745161b1754b8f3c' work/signature.txt
-          grep -q 'Number of signers: 1' work/signature.txt
-      - name: Publish original signed attachment only after migration passes
-        run: |
-          set -euo pipefail
-          apk=work/MistReader-5.0.2.apk
-          expected="$(sha256sum "$apk" | cut -d' ' -f1)"
-          bytes="$(stat -c '%s' "$apk")"
-          # Only resume the previously created, byte-verified exact draft.
-          id=504188120
-          gh api "repos/$MIST_REPO/actions/jobs/163394223257" | jq -e '.conclusion=="success"' >/dev/null
-          gh api "repos/$MIST_REPO/releases/$id" > work/draft.json
-          jq -e --arg sha "sha256:$expected" --argjson bytes "$bytes" --arg target "$MIST_SHA" '.id==504188120 and .draft==true and .tag_name=="v5.0.2" and .target_commitish==$target and .prerelease==false and (.assets|length)==1 and ([.assets[]|select(.id==972694646 and .name=="MistReader-5.0.2.apk" and .digest==$sha and .size==$bytes)]|length)==1' work/draft.json
-          mkdir -p work/draft
-          gh api "repos/$MIST_REPO/releases/assets/972694646" -H "Accept: application/octet-stream" > work/draft/MistReader-5.0.2.apk
-          echo "$expected  work/draft/MistReader-5.0.2.apk" | sha256sum -c
-          gh api --method PATCH "repos/$MIST_REPO/releases/$id" -F draft=false -f make_latest=true | jq -e --arg target "$MIST_SHA" '.draft==false and .tag_name=="v5.0.2" and .target_commitish==$target'
-          for n in $(seq 1 12); do
-            if gh api "repos/$MIST_REPO/releases/latest" | jq -e --arg sha "sha256:$expected" '.tag_name=="v5.0.2" and .draft==false and .prerelease==false and ([.assets[]|select(.name=="MistReader-5.0.2.apk" and .digest==$sha)]|length)==1'; then exit 0; fi
-            sleep 5
-          done
-          exit 1
   live-update:
-    needs: publish
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

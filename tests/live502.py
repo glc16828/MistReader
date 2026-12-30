@@ -40,7 +40,16 @@ for label in ("Update","Install","更新","安装"):
         continue
 else:raise AssertionError("System installer confirmation not found")
 wait_version()
-shell("am","start","-W","-n",PKG+"/cn.mist.reader.IconClassic")
+# 5.x can change the enabled launcher alias according to the configured icon.
+# Launch the currently registered MAIN/LAUNCHER intent, not a hard-coded alias.
+print(shell("cmd","package","resolve-activity","--brief","-a","android.intent.action.MAIN","-c","android.intent.category.LAUNCHER",PKG).decode())
+shell("am","force-stop",PKG)
+print(shell("am","start","-W","-a","android.intent.action.MAIN","-c","android.intent.category.LAUNCHER","-p",PKG).decode())
 time.sleep(5)
-assert shell("pidof",PKG).strip()
-print("PASS real public in-app update and startup")
+try:
+    assert shell("pidof",PKG).strip()
+    ui.wait_label("推荐",True,20)
+except Exception:
+    print(shell("logcat","-d","-t","120").decode(errors="replace"))
+    raise
+print("PASS real public in-app update and startup via registered launcher")
