@@ -88,7 +88,7 @@ class ReaderContinuity49DeviceTest {
         ui.runOnIdle{assertEquals(1,ui.activity.lib.pos)}
     }
 
-    @Test fun quietTimeAndPageCountersAreIndependentAndDirectHistorySkipsDetails(){
+    @Test fun quietTimeAndPageCountersAreIndependentAndDirectResumeSkipsDetails(){
         ui.waitUntil(30_000){ui.activity.lib.ready}
         ui.runOnIdle{
             val l=ui.activity.lib
@@ -98,20 +98,20 @@ class ReaderContinuity49DeviceTest {
             l.changeReadingPreference("readerShowPageNumber",true)
             changeReaderProfile(l){it.copy(mode=1)}
             val spot=Spot(fixture,Chapter("全一话"),0,2)
-            l.go(Screen.History)
+            l.go(Screen.Shelf)
             l.openFromSpot(spot)
             assertEquals(Screen.Reader,l.screen)
-            assertEquals(Screen.History,l.backPreview)
+            assertEquals(Screen.Shelf,l.backPreview)
         }
         ui.waitUntil(30_000){val l=ui.activity.lib;l.screen==Screen.Reader&&!l.busy&&l.pages.size==2}
         ui.onNodeWithTag("reader-artwork").performTouchInput{click(center)}
         ui.onNodeWithTag("reader-quiet-time").assertExists()
-        ui.onNodeWithTag("reader-quiet-page").assertTextEquals("1 / 2")
+        ui.onNodeWithTag("reader-quiet-page").assertTextEquals("1/2")
         ui.runOnIdle{ui.activity.lib.changeReadingPreference("readerShowTime",false)}
         ui.onNodeWithTag("reader-quiet-time").assertDoesNotExist()
         ui.onNodeWithTag("reader-quiet-page").assertExists()
         ui.runOnIdle{ui.activity.lib.changeReadingPreference("readerShowStatusBar",true)}
         ui.onNodeWithTag("reader-quiet-page").assertDoesNotExist()
-        ui.runOnIdle{ui.activity.lib.back();assertEquals(Screen.History,ui.activity.lib.screen)}
+        ui.runOnIdle{ui.activity.lib.back();assertEquals(Screen.Shelf,ui.activity.lib.screen)}
     }
 }

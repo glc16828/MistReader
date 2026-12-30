@@ -81,13 +81,14 @@ private fun readerChromeScheme() = remember {
 
 @Composable
 private fun ReaderPanel(l:Library,title:String,close:()->Unit,scrollBody:Boolean=true,
+    heightFraction:Float?=null,
     body:@Composable ColumnScope.()->Unit) {
     if (l.screen != Screen.Reader) {
-        Panel(title,close,scrollBody=scrollBody,body=body)
+        Panel(title,close,scrollBody=scrollBody,heightFraction=heightFraction,body=body)
         return
     }
     Panel(title,close,containerColor=ReaderChromeSurface.copy(alpha=if(l.lens).90f else 1f),
-        contentColor=ReaderChromeInk,colorScheme=readerChromeScheme(),scrollBody=scrollBody,body=body)
+        contentColor=ReaderChromeInk,colorScheme=readerChromeScheme(),scrollBody=scrollBody,heightFraction=heightFraction,body=body)
 }
 
 @Composable
@@ -142,7 +143,7 @@ fun ReaderDialogs(l: Library) {
     val dismiss = { l.sheet = "" }
     val b = l.current
     when (l.sheet) {
-        "reader", "reader-mode", "reading-settings" -> ReaderPanel(l,"阅读设置", dismiss) {
+        "reader", "reader-mode", "reading-settings" -> ReaderPanel(l,"阅读设置", dismiss,heightFraction=.60f) {
             ReadingSettings43(l)
         }
         "chapters" -> ReaderChapterSheet(l, dismiss)
@@ -309,60 +310,8 @@ fun ReaderDialogs(l: Library) {
                 }
             }
         "download" ->
-            ReaderPanel(l,"离线阅读", dismiss,scrollBody=false) {
-                val available =
-                    l.chapters.indices.filter { i ->
-                        val key = chapterKey(l.chapters[i])
-                        l.saved.none { sameOwnedBook(it.book,b) && chapterKey(it.chapter) == key } &&
-                            l.queue.none { sameOwnedBook(it.book,b) && chapterKey(it.chapter) == key }
-                    }
-                val current = if(l.screen==Screen.Reader)l.part else
-                    l.chapters.indexOfFirst { c ->
-                        c.url == l.history.find { sameOwnedBook(it.book,b) }?.chapter?.url
-                    }
-                var chosen by remember {
-                    mutableStateOf(
-                        setOfNotNull(current.takeIf { it in available } ?: available.firstOrNull())
-                    )
-                }
-                if (l.progress.isNotEmpty()) {
-                    Small(l.progress)
-                    Link("暂停队列") { l.pauseDownloads() }
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Link("已下载") { l.go(Screen.Downloads) }
-                    Link(if (chosen.size == available.size) "全不选" else "全选") {
-                        chosen =
-                            if (chosen.size == available.size) emptySet() else available.toSet()
-                    }
-                    Button(
-                        onClick = {
-                            l.download(chosen.sorted())
-                            dismiss()
-                        },
-                        enabled = chosen.isNotEmpty(),
-                    ) {
-                        Text("下载 ${chosen.size} 话")
-                    }
-                }
-                Small("仅下载有权保存的内容，请保持应用开启")
-                LazyColumn {
-                    items(l.chapters.size) { i ->
-                        Row(
-                            Modifier.fillMaxWidth()
-                                .clickable(enabled = i in available) {
-                                    readerFeedback(l)
-                                    chosen = if (i in chosen) chosen - i else chosen + i
-                                }
-                                .padding(vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Box(Modifier.weight(1f)) { Line(l.chapters[i].name) }
-                            if (i in available) Checkbox(i in chosen, null)
-                            else Small(if (l.queue.any { sameOwnedBook(it.book,b) && chapterKey(it.chapter) == chapterKey(l.chapters[i]) }) "已加入队列" else "已保存")
-                        }
-                    }
-                }
+            ReaderPanel(l,"缓存章节", dismiss,scrollBody=false,heightFraction=.60f) {
+                ChapterCacheContent50(l,Modifier.fillMaxSize())
             }
     }
 }
@@ -380,6 +329,7 @@ private fun ReaderChapterSheet(l: Library, dismiss: () -> Unit) {
     var term by rememberSaveable(book.id) { mutableStateOf("") }
     var reverse by rememberSaveable(book.id) { mutableStateOf(false) }
     var downloadedOnly by rememberSaveable(book.id) { mutableStateOf(false) }
+    var searching by rememberSaveable(book.id) { mutableStateOf(false) }
     val indices = remember(chapters, term, reverse, downloadedOnly, downloaded) {
         chapters.indices.filter { i ->
             chapters[i].name.contains(term.trim(), ignoreCase = true) &&
@@ -389,46 +339,37 @@ private fun ReaderChapterSheet(l: Library, dismiss: () -> Unit) {
     val state = rememberLazyListState(indices.indexOf(current).coerceAtLeast(0))
     var reposition by remember { mutableIntStateOf(0) }
 
-    ReaderPanel(l,"章节列表 · ${chapters.size}", dismiss,scrollBody=false) {
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(
-                Modifier.fillMaxWidth().clip(rounded)
-                    .background(accent.copy(alpha = .1f)).padding(horizontal = 13.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(Icons.Rounded.AutoStories, null, tint = accent, modifier = Modifier.size(23.dp))
-                Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f)) {
-                    Text("正在阅读 · ${(current + 1).coerceAtMost(chapters.size)} / ${chapters.size}",
-                        color = accent, fontSize = 12.sp)
-                    Text(chapters.getOrNull(current)?.name.orEmpty(), fontSize = 16.sp,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+    ReaderPanel(l,"章节列表 · ${chapters.size}", dismiss,scrollBody=false,heightFraction=.60f) {
+        Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Row(Modifier.fillMaxWidth().heightIn(min=44.dp),verticalAlignment=Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)){
+                    Text(chapters.getOrNull(current)?.name.orEmpty(),fontSize=14.sp,fontWeight=FontWeight.SemiBold,
+                        maxLines=1,overflow=TextOverflow.Ellipsis,color=ReaderChromeInk)
+                    Text("当前 · ${(current+1).coerceAtMost(chapters.size)}/${chapters.size}",fontSize=11.sp,color=ReaderChromeMuted)
+                }
+                Tool(if(searching)Icons.Rounded.Close else Icons.Rounded.Search,
+                    if(searching)"收起搜索" else "搜索章节"){searching=!searching;if(!searching)term=""}
+                TextButton(onClick={readerFeedback(l);reverse=!reverse;reposition++}){
+                    Text(if(reverse)"正序" else "倒序",fontSize=12.sp)
                 }
             }
-            if (chapters.size > 4) Field(term, "搜索章节名称") { term = it }
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Link(if (reverse) "倒序" else "正序") {
-                    reverse = !reverse
-                    reposition++
+            if(searching)Field(term,"搜索章节名称"){term=it}
+            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                TextButton(onClick={readerFeedback(l);downloadedOnly=!downloadedOnly}){
+                    Text(if(downloadedOnly)"全部章节" else "已缓存",fontSize=12.sp)
                 }
-                Link(if (downloadedOnly) "全部章节" else "已下载") {
-                    downloadedOnly = !downloadedOnly
-                }
-                Spacer(Modifier.weight(1f))
-                Link("定位当前") {
-                    term = ""
-                    downloadedOnly = false
-                    reposition++
+                Text("${indices.size} 话",fontSize=11.sp,color=ReaderChromeMuted,modifier=Modifier.weight(1f))
+                TextButton(onClick={readerFeedback(l);searching=false;term="";downloadedOnly=false;reposition++}){
+                    Text("定位当前",fontSize=12.sp)
                 }
             }
-            Small("${indices.size} 话 · 已下载 ${downloaded.size} 话")
             if (indices.isEmpty()) {
                 Box(Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) {
                     Small("没有符合条件的章节")
                 }
             } else {
                 LazyColumn(
-                    modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),
+                    modifier = Modifier.fillMaxWidth().weight(1f),
                     state = state,
                     verticalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
@@ -461,7 +402,7 @@ private fun ReaderChapterSheet(l: Library, dismiss: () -> Unit) {
                                 color = if (selected) accent else LocalContentColor.current.copy(
                                     alpha = if (!accessible) .42f else if (done) .66f else 1f),
                                 fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            if (saved) Icon(Icons.Rounded.OfflinePin, "已下载", Modifier.size(17.dp), tint = accent)
+                            if (saved) Icon(Icons.Rounded.OfflinePin, "已缓存", Modifier.size(17.dp), tint = accent)
                             if (selected) Icon(Icons.Rounded.Check, "当前章节", Modifier.size(20.dp), tint = accent)
                             else if (done && !saved) Icon(Icons.Rounded.Check, "已读", Modifier.size(16.dp))
                         }
@@ -506,11 +447,11 @@ fun Reader(l: Library) {
             LaunchedEffect(l.busy){delay(180L);visible=true}
             if(visible){
                 val ink=if(profile.background==1)Color.Black else Color.White
-                Column(Modifier.align(Alignment.BottomCenter).windowInsetsPadding(WindowInsets.safeDrawing)
+                Column(Modifier.align(Alignment.Center).windowInsetsPadding(WindowInsets.safeDrawing)
                     .padding(16.dp),horizontalAlignment=Alignment.CenterHorizontally){
-                    Text("正在读取画页…",color=ink.copy(.85f),fontSize=12.sp)
+                    Text("正在加载…",color=ink.copy(.85f),fontSize=13.sp,fontWeight=FontWeight.Medium)
                     Spacer(Modifier.height(6.dp))
-                    LinearProgressIndicator(Modifier.width(100.dp),color=ink,trackColor=Color.Transparent)
+                    LinearProgressIndicator(Modifier.width(100.dp).height(2.dp),color=ink,trackColor=ink.copy(.14f))
                 }
             }
         }
@@ -1024,8 +965,8 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean,tools:Boo
                                         color = Color.White.copy(.84f),
                                     )
                                 }
-                                ReaderTopAction(Icons.Rounded.Download, "下载",
-                                    enabled=l.current.sid.isNotBlank()&&!l.offlineOnly&&!l.busy){
+                                ReaderTopAction(Icons.Rounded.Download, "缓存",
+                                    enabled=l.current.sid.isNotBlank()&&!l.busy){
                                         readerFeedback(l);captureVisiblePosition();l.sheet="download"
                                 }
                                 ReaderTopAction(Icons.Rounded.SwapHoriz, "换源",
@@ -1112,7 +1053,7 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean,tools:Boo
                             }
                         }
                     }
-                    if(!tools&&!l.readerShowStatusBar&&(l.readerShowTime||l.readerShowPageNumber))
+                    if(!tools&&l.sheet.isEmpty()&&!l.readerShowStatusBar&&(l.readerShowTime||l.readerShowPageNumber))
                         ReaderQuietIndicators(l,foreground,l.pos+1,images.size,fadeText,Modifier.align(Alignment.BottomCenter))
                 }
             }
@@ -1134,13 +1075,17 @@ private fun ReaderQuietIndicators(l:Library,foreground:Boolean,page:Int,total:In
             }
         }
     }
-    val shadow=Shadow(if(ink==Color.Black)Color.White.copy(.85f)else Color.Black.copy(.85f),Offset(0f,1f),3f)
-    val style=androidx.compose.ui.text.TextStyle(color=ink,fontSize=11.sp,shadow=shadow)
-    Row(modifier.fillMaxWidth().padding(horizontal=4.dp,vertical=2.dp),verticalAlignment=Alignment.CenterVertically){
-        Box(Modifier.weight(1f)){
-            if(l.readerShowTime&&time.isNotBlank())Text(time,style=style,modifier=Modifier.testTag("reader-quiet-time"))
-        }
-        if(l.readerShowPageNumber)Text("$page / $total",style=style,modifier=Modifier.testTag("reader-quiet-page"))
+    val chipBackground=if(ink==Color.Black)Color.White.copy(.16f)else Color.Black.copy(.16f)
+    val shadow=Shadow(if(ink==Color.Black)Color.White.copy(.75f)else Color.Black.copy(.75f),Offset(0f,1f),2f)
+    val style=androidx.compose.ui.text.TextStyle(color=ink,fontSize=12.sp,fontWeight=FontWeight.Medium,shadow=shadow)
+    val timeVisible=l.readerShowTime&&time.isNotBlank()
+    val pageVisible=l.readerShowPageNumber
+    Row(modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=10.dp),
+        horizontalArrangement=if(timeVisible&&pageVisible)Arrangement.SpaceBetween else Arrangement.Center,
+        verticalAlignment=Alignment.CenterVertically){
+        val chip=Modifier.clip(RoundedCornerShape(6.dp)).background(chipBackground).padding(horizontal=5.dp,vertical=2.dp)
+        if(timeVisible)Text(time,style=style,modifier=chip.testTag("reader-quiet-time"))
+        if(pageVisible)Text("$page/$total",style=style,modifier=chip.testTag("reader-quiet-page"))
     }
 }
 

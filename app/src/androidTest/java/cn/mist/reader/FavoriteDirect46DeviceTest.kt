@@ -20,7 +20,7 @@ class FavoriteDirect46DeviceTest{
         }while(System.currentTimeMillis()<until)
         fail("等待收藏续读状态超时")
     }
-    @Test fun favoriteWithHistoryOpensReaderDirectlyAndBackReturnsToShelf(){
+    @Test fun favoriteWithProgressOpensReaderDirectlyAndBackReturnsToShelf(){
         val book=stories.first().copy(id="favorite-direct-${System.currentTimeMillis()}",title="本地续读回归",local=true)
         val fresh=book.copy(id=book.id+"-fresh",title="未读回归")
         ActivityScenario.launch(Main::class.java).use{activity->
@@ -47,7 +47,8 @@ class FavoriteDirect46DeviceTest{
             activity.onActivity{h->
                 h.lib.back()
                 h.lib.removeFavorites(setOf(book.id,fresh.id))
-                h.lib.removeHistory(setOf(book.id,fresh.id))
+                h.lib.history=h.lib.history.filterNot{it.book.id in setOf(book.id,fresh.id)}
+                h.lib.flushHistory()
                 h.lib.changeReadingPreference("remindFavorite",true)
             }
         }

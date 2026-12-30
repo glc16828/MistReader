@@ -122,15 +122,17 @@ internal fun cleanSectionTitle(title:String):String =
     displayComicText(title).replace(Regex("^[○◯〇●◎◉•·]+\\s*"), "").trim()
 private val unresolvedTemplate = Regex("""\{\{[^{}]{1,128}\}\}|%7b%7b[^?#]{1,256}%7d%7d""",RegexOption.IGNORE_CASE)
 private fun hasUnresolvedTemplate(value:String)=unresolvedTemplate.containsMatchIn(value)
-internal fun homeSafeSectionLabel(title:String):Boolean=
+internal fun homeDisplayableSection50(title:String,allowMarked:Boolean=false):Boolean=
     cleanSectionTitle(title).isNotBlank() && !hasUnresolvedTemplate(title) &&
-        !adultLabel.containsMatchIn(normalizedMetadata(title))
+        (allowMarked||!adultLabel.containsMatchIn(normalizedMetadata(title)))
+internal fun homeSafeSectionLabel(title:String):Boolean=homeDisplayableSection50(title)
 internal fun homeSafeSource(p:Provider):Boolean = !adultLabel.containsMatchIn(normalizedMetadata(
     listOf(p.name,p["bookSourceGroup"],p["bookSourceType"],p["sourceRemark"]).joinToString(" ")))
 internal fun homeSafeBook(book:Book):Boolean = normalizedComicBook(book)?.let(::homeSafeNormalizedBook)==true
-internal fun homeSafeNormalizedBook(book:Book):Boolean =
+internal fun homeDisplayableBook50(book:Book,allowMarked:Boolean=false):Boolean =
     book.url.isNotBlank() && book.sid.isNotBlank() && book.id !in setOf("s0","s1","s2") &&
-        !adultLabel.containsMatchIn(normalizedMetadata(listOf(book.title,book.source,book.intro).joinToString(" ")))
+        (allowMarked||!adultLabel.containsMatchIn(normalizedMetadata(listOf(book.title,book.source,book.intro).joinToString(" "))))
+internal fun homeSafeNormalizedBook(book:Book):Boolean=homeDisplayableBook50(book)
 
 internal data class HomeFeedBook(val key:String, val book:Book, val alternatives:List<Book>, val kind:DiscoveryKind, val searchFallback:Boolean=false, val localCatalog:Boolean=false)
 
@@ -169,16 +171,16 @@ private fun kindPriority(kind:DiscoveryKind)=when(kind){
 
 /** Stable, conservative identity. Same URL is a duplicate; cross-source works merge
  * only when nonempty normalized title AND author agree. No fuzzy same-title matching. */
-internal fun aggregateHomeBooks(sections:List<DiscoverySection>):List<HomeFeedBook>{
+internal fun aggregateHomeBooks(sections:List<DiscoverySection>,allowMarked:Boolean=false):List<HomeFeedBook>{
     data class Cluster(val key:String,val books:MutableList<Book>,var kind:DiscoveryKind,var searchFallback:Boolean,var localCatalog:Boolean)
     val byWork=mutableMapOf<String,Cluster>()
     val byUrl=mutableMapOf<Pair<String,String>,Cluster>()
     val ordered=mutableListOf<Cluster>()
     for(section in sections) {
-        if(section.loading || section.error!=null || (section.searchFallback && !section.title.startsWith("搜索发现 · ")) || adultLabel.containsMatchIn(normalizedMetadata(section.title)))continue
+        if(section.loading || section.error!=null || (section.searchFallback && !section.title.startsWith("搜索发现 · ")) || !homeDisplayableSection50(section.title,allowMarked))continue
         for(raw in section.books) {
             val book=normalizedComicBook(raw) ?: continue
-            if(book.sid!=section.providerId || !homeSafeNormalizedBook(book))continue
+            if(book.sid!=section.providerId || !homeDisplayableBook50(book,allowMarked))continue
             val urlKey=book.sid to book.url
             val workKey=exactWorkKey(book)
             val existing=byUrl[urlKey] ?: workKey?.let{byWork[it]}
@@ -219,14 +221,14 @@ internal data class HomePresentation(
     val hero:Book?=null,
 )
 internal fun buildHomePresentation(sourceId:String,sections:List<DiscoverySection>,previousHero:Book?,
-    previousRows:List<HomePresentationRow> = emptyList()):HomePresentation {
-    val selected=sections.filter{it.providerId==sourceId&&!it.loading&&it.error==null&&!it.searchFallback}
+    previousRows:List<HomePresentationRow> = emptyList(),allowMarked:Boolean=false):HomePresentation {
+    val selected=sections.filter{it.providerId==sourceId&&!it.loading&&it.error==null&&!it.searchFallback&&homeDisplayableSection50(it.title,allowMarked)}
     val previous=previousRows.associateBy{it.section.id}
     val rows=selected.mapNotNull{section->
         // Append-page or category refresh only rebuilds changed rows.
-        previous[section.id]?.takeIf{it.section==section}?.let{return@mapNotNull it}
+        previous[section.id]?.takeIf{it.section==section&&it.section.books.all{b->homeDisplayableBook50(b,allowMarked)}}?.let{return@mapNotNull it}
         val books=section.books.asSequence().mapNotNull(::normalizedComicBook)
-            .filter{it.sid==sourceId&&homeSafeNormalizedBook(it)}.distinctBy{it.url}.toList()
+            .filter{it.sid==sourceId&&homeDisplayableBook50(it,allowMarked)}.distinctBy{it.url}.toList()
         if(books.isEmpty())null else {
             val entries=books.map{b->HomeFeedBook(section.id+"|"+b.url,b,emptyList(),section.kind)}
             HomePresentationRow(section.copy(books=books),entries,entries.chunked(3))
@@ -238,7 +240,7 @@ internal fun buildHomePresentation(sourceId:String,sections:List<DiscoverySectio
         val books=row.section.books.asSequence().filter{it.cover.isNotBlank()}.take(20).toList()
         row.section.copy(books=books).takeIf{books.isNotEmpty()}
     }.take(8)
-    val featureCandidates=aggregateHomeBooks(featureInput).filter{it.book.cover.isNotBlank()}.sortedBy{kindPriority(it.kind)}
+    val featureCandidates=aggregateHomeBooks(featureInput,allowMarked).filter{it.book.cover.isNotBlank()}.sortedBy{kindPriority(it.kind)}
     val hero=previousHero?.takeIf{old->rows.any{row->row.section.books.any{it.id==old.id&&it.cover==old.cover&&it.sid==sourceId}}}
         ?:featureCandidates.firstOrNull()?.book
     return HomePresentation(sourceId,rows,featureCandidates.take(5),hero)

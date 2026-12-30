@@ -1,10 +1,14 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
     <application android:label="雾漫" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:theme="@android:style/Theme.Material.Light.NoActionBar" android:allowBackup="false" android:usesCleartextTraffic="true">
         <activity android:name="cn.mist.reader.Main" android:windowSoftInputMode="adjustResize" android:configChanges="orientation|screenSize|keyboardHidden|uiMode" android:exported="true"/>
         <provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.source_share" android:exported="false" android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/source_share_paths"/>
+        </provider>
+        <provider android:name="cn.mist.reader.ReleaseFileProvider50" android:authorities="${applicationId}.app_updates" android:exported="false" android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/app_update_paths"/>
         </provider>
         <activity-alias android:name="cn.mist.reader.IconClassic" android:targetActivity="cn.mist.reader.Main" android:enabled="true" android:exported="true" android:icon="@mipmap/ic_launcher" android:label="雾漫">
             <intent-filter>
@@ -43,6 +47,18 @@
             </intent-filter>
         </activity-alias>
         <activity-alias android:name="cn.mist.reader.IconPenguin" android:targetActivity="cn.mist.reader.Main" android:enabled="false" android:exported="true" android:icon="@mipmap/ic_launcher_penguin" android:label="雾漫">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name="cn.mist.reader.IconWolf" android:targetActivity="cn.mist.reader.Main" android:enabled="false" android:exported="true" android:icon="@mipmap/ic_launcher_wolf" android:label="雾漫">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name="cn.mist.reader.IconSeal" android:targetActivity="cn.mist.reader.Main" android:enabled="false" android:exported="true" android:icon="@mipmap/ic_launcher_seal" android:label="雾漫">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>

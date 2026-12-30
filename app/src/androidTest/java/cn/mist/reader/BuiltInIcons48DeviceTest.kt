@@ -10,10 +10,10 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class BuiltInIcons48DeviceTest {
-    @Test fun allSixLauncherChoicesAreExclusiveAndPersist(){
+    @Test fun allEightLauncherChoicesAreExclusiveAndPersist(){
         val context=ApplicationProvider.getApplicationContext<android.content.Context>()
         val style=LauncherIcon48(context)
-        assertEquals(6, MistLauncherIcon.entries.size)
+        assertEquals(8, MistLauncherIcon.entries.size)
         val initial=style.current
         try{
             for (icon in MistLauncherIcon.entries){

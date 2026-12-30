@@ -243,10 +243,12 @@ internal suspend fun probeSourceHealth(source:Provider, word:String, backend:Sou
                 val rows=retry("发现"){backend.discover(p,feed)}.mapNotNull(::normalizedComicBook)
                     .filter{it.sid==p.id && it.url.isNotBlank()}
                 collect(rows)
-                val valid=rows.filter{it.sid==p.id && homeSafeBook(it)}
-                stage("发现",if(valid.isNotEmpty())"通过" else "未确认","获取 ${valid.size} 部有效漫画 · 有封面 ${valid.count{it.cover.isNotBlank()}} 部")
-                // The same books as search are still independent proof of discovery.
-                if(valid.isNotEmpty())break
+                val valid=rows.distinctBy{it.url}
+                val defaultCount=if(homeSafeSource(p)&&homeSafeSectionLabel(feed.title))valid.count(::homeSafeNormalizedBook)else 0
+                stage("发现",if(valid.isNotEmpty())"通过" else "未确认","获取 ${valid.size} 部有效漫画 · 有封面 ${valid.count{it.cover.isNotBlank()}} 部 · 默认可展示 $defaultCount 部")
+                // Discovery evidence is independent of the home display preference.
+                // Try another declared feed if this sample had no default cards.
+                if(defaultCount>0)break
             }catch(e:CancellationException){throw e}
             catch(e:Exception){uncertain=true;failure("发现",e)}
         }

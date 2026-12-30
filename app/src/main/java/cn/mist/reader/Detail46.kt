@@ -2,8 +2,6 @@
 
 package cn.mist.reader
 
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -39,15 +37,7 @@ fun Detail(l:Library){
     var searching by rememberSaveable(b.id){mutableStateOf(false)}
     var term by rememberSaveable(b.id){mutableStateOf("")}
     var introExpanded by rememberSaveable(b.id){mutableStateOf(false)}
-    var more by remember(b.id){mutableStateOf(false)}
     var chapterMenu by remember(b.id){mutableStateOf<String?>(null)}
-    // Bind the system document picker to the work that requested it; a late
-    // picker completion must never apply to a newly opened Detail.
-    var coverTarget by remember(b.id){mutableStateOf<Book?>(null)}
-    val pickCover=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){uri->
-        val target=coverTarget;coverTarget=null
-        if(target!=null&&uri!=null&&target.id==b.id)changeShelfCover(l,target,uri)
-    }
     val indices=remember(chapters,searching,term,reverse){
         detailChapterIndices(chapters,if(searching)term else "",reverse)
     }
@@ -61,7 +51,10 @@ fun Detail(l:Library){
             verticalAlignment=Alignment.CenterVertically){
             Bubble(Icons.Rounded.ArrowBack,"返回"){l.back()}
             Spacer(Modifier.weight(1f))
-            Bubble(Icons.Rounded.MoreHoriz,"更多"){more=true}
+            if(b.sid.isNotBlank())Bubble(Icons.Rounded.Download,"缓存章节"){
+                if(!l.busy)l.go(Screen.Cache)
+            }
+            if(b.local)Bubble(Icons.Rounded.DeleteOutline,"删除本地副本"){l.sheet="local"}
         }
         LazyColumn(Modifier.weight(1f),state=state,contentPadding=PaddingValues(start=19.dp,end=19.dp,bottom=38.dp),
             verticalArrangement=Arrangement.spacedBy(6.dp)){
@@ -161,38 +154,23 @@ fun Detail(l:Library){
                             lineHeight=19.sp,maxLines=2,overflow=TextOverflow.Ellipsis)
                         if(current&&history!=null)Text("读至第 ${history.page+1} 页",fontSize=11.sp,color=accent.copy(alpha=.80f))
                     }
-                    if(saved)Icon(Icons.Rounded.OfflinePin,"已下载",tint=accent,modifier=Modifier.size(18.dp))
+                    if(saved)Icon(Icons.Rounded.OfflinePin,"已缓存",tint=accent,modifier=Modifier.size(18.dp))
                     if(current)Icon(Icons.Rounded.PlayArrow,"当前阅读",tint=accent,modifier=Modifier.size(18.dp))
                     else if(finished)Icon(Icons.Rounded.Check,"已读",tint=mute.copy(alpha=.60f),modifier=Modifier.size(16.dp))
                 }
             }
         }
     }
-    if(more&&!preview)Panel("更多",{more=false}){
-        if(b.sid.isNotBlank())TileRow("下载章节","选择需要离线保存的章节",Icons.Rounded.Download){
-            more=false;if(l.offlineOnly)l.go(Screen.Downloads) else l.sheet="download"
-        }
-        if(favorite){
-            TileRow("更换封面","仅在本机替换封面图片",Icons.Rounded.Image){
-                more=false;coverTarget=b;pickCover.launch(arrayOf("image/*"))
-            }
-            if(customCoverFile(l,b.id)!=null)TileRow("恢复原封面","移除自定义封面",Icons.Rounded.Restore){
-                resetShelfCover(l,b.id);more=false
-            }
-        }
-        if(b.local)TileRow("删除本地副本","原文件不受影响",Icons.Rounded.DeleteOutline){more=false;l.sheet="local"}
-        if(!favorite&&b.sid.isBlank()&&!b.local)Hint("暂无其他操作")
-    }
     selectedChapter?.takeUnless{preview}?.let{index->
         val c=chapters[index]
         val key=chapterKey(c)
-        Panel(c.name,{chapterMenu=null}){
+        Panel(c.name,{chapterMenu=null},centered=true){
             val markRead=key !in read
             TileRow(if(markRead)"标记已读" else "标记未读","仅修改此话的阅读状态",
                 if(markRead)Icons.Rounded.Check else Icons.Rounded.RemoveCircle){
                 l.markChapters(b,listOf(c),markRead);chapterMenu=null
             }
-            if(key !in downloads&&b.sid.isNotBlank()&&!l.offlineOnly)TileRow("下载此话","后台加入离线任务",Icons.Rounded.Download){
+            if(key !in downloads&&b.sid.isNotBlank()&&!l.offlineOnly)TileRow("缓存此话","后台加入离线任务",Icons.Rounded.Download){
                 l.download(listOf(index));chapterMenu=null
             }
         }

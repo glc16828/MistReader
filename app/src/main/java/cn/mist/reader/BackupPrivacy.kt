@@ -6,8 +6,8 @@ import java.net.URLDecoder
 /** Backups are portable reading data, never a dump of SharedPreferences or credentials. */
 internal val portablePreferenceKeys = setOf(
     "dark","lens","immersive","awake","volume","showPage","gap","flip","mode","light","manual",
-    "wifiOnly","incognito","autoBackup","updateFrequency","appearance_theme","appearance_quality",
-    "appearance_palette","appearance_compact","appearance_search_merged","reader.profile","reader.bookProfiles",
+    "wifiOnly","autoBackup","updateFrequency","appearance_theme","appearance_quality",
+    "appearance_palette","appearance_compact","appearance_search_merged","appearance_pure_black","reader.profile","reader.bookProfiles",
     "reader.scrolls","reader.ratios","cacheLimitMb","searchConcurrency","shelfSort",
     "interfaceHaptics","reduceMotionPreference",
     "resumeOnStartup","remindFavorite","readerAlwaysOn","readerShowStatusBar","readerShowTime","readerShowPageNumber","readerAutoCrop","readerVolumePaging","readerSmartSwitch","smartSourceValidation"
@@ -93,7 +93,7 @@ internal fun portableBackup(backup:ReaderBackup):ReaderBackup {
     }
     return backup.copy(
         providers=backup.providers.mapNotNull(::portableProvider),
-        shelf=shelf,history=backup.history.mapNotNull(::portableSpot),marks=backup.marks.mapNotNull(::portableSpot),
+        shelf=shelf,history=compactReadingSpots50(backup.history.mapNotNull(::portableSpot),shelf),marks=backup.marks.mapNotNull(::portableSpot),
         metadata=metadata,settings=portableSettings(backup.settings)
     )
 }

@@ -34,12 +34,15 @@ internal class SelectedDiscoveryController(
     private val readManualChoice:()->Boolean={true},
     private val writeManualChoice:(Boolean)->Unit={},
     private val recommendationEligible:(Provider)->Boolean,
+    private val recommendationVerified:(Provider,DiscoveryFeedRule,List<Book>)->Unit={_,_,_->},
+    private val permitMarkedSource:(String)->Boolean={false},
+    private val defaultChoiceAllowed:(Provider)->Boolean=::homeSafeSource,
 ) {
     private val cache=linkedMapOf<String,RecommendationCacheEntry>()
     private val currentSession=mutableSetOf<String>()
     private val attempted=mutableSetOf<String>()
     private val fingerprints=mutableMapOf<String,String>()
-    private val plans=mutableMapOf<String,List<DiscoveryTask>>()
+    private val plans=mutableMapOf<String,Pair<Boolean,List<DiscoveryTask>>>()
     private val records=linkedMapOf<String,Pair<String,HomeFeedDiagnostic>>()
     private var candidates=emptyList<Provider>()
     private var initialized=false
@@ -87,8 +90,11 @@ internal class SelectedDiscoveryController(
         else->""
     }
 
-    private fun tasks(p:Provider):List<DiscoveryTask> = plans.getOrPut(p.id){
-        discoveryFeeds(p).filter{homeSafeSectionLabel(it.title)}.map{DiscoveryTask(p,it)}
+    private fun tasks(p:Provider):List<DiscoveryTask>{
+        val allowed=permitMarkedSource(p.id)
+        return plans[p.id]?.takeIf{it.first==allowed}?.second
+            ?:discoveryFeeds(p).filter{homeDisplayableSection50(it.title,allowed)}.map{DiscoveryTask(p,it)}
+                .also{plans[p.id]=allowed to it}
     }
     private fun selected()=choices.firstOrNull{it.id==selectedId}
     // At ingress entries are validated and normalized once. Publishing never
@@ -96,7 +102,9 @@ internal class SelectedDiscoveryController(
     private fun valid(row:RecommendationCacheEntry):Boolean =
         fingerprints[row.section.providerId]==row.fingerprint &&
             now()>=row.section.updatedAt && now()-row.section.updatedAt<=HOME_CACHE_MAX_AGE &&
-            !row.section.searchFallback && row.section.books.isNotEmpty()
+            !row.section.searchFallback && row.section.books.isNotEmpty() &&
+            homeDisplayableSection50(row.section.title,permitMarkedSource(row.section.providerId))&&
+            row.section.books.all{homeDisplayableBook50(it,permitMarkedSource(row.section.providerId))}
 
     private suspend fun restoreCache(gen:Int){
         if(cacheLoaded)return
@@ -146,7 +154,8 @@ internal class SelectedDiscoveryController(
         // New rows can animate/append without repeatedly parsing them in readers.
         if(rows!=sections || presentation.sourceId!=id){
             val previous=presentation.takeIf{it.sourceId==id}
-            val ui=withContext(Dispatchers.Default){buildHomePresentation(id,rows,previous?.hero,previous?.rows.orEmpty())}
+            val allowMarked=permitMarkedSource(id)
+            val ui=withContext(Dispatchers.Default){buildHomePresentation(id,rows,previous?.hero,previous?.rows.orEmpty(),allowMarked)}
             ensureGeneration(gen)
             sections=rows
             presentation=ui
@@ -160,8 +169,10 @@ internal class SelectedDiscoveryController(
     }
 
     fun sourcesChanged(providers:List<Provider>){
-        val enabled=providers.filter{it.active&&it.readUsable&&homeSafeSource(it)&&it.discoveryUsable}.distinctBy{it.id}
-        if(initialized&&enabled==candidates){healthChanged();return}
+        val enabled=providers.filter{it.active&&it.readUsable&&(homeSafeSource(it)||permitMarkedSource(it.id))&&it.discoveryUsable}.distinctBy{it.id}
+        val displayChanged=enabled.any{p->plans[p.id]?.first?.let{it!=permitMarkedSource(p.id)}==true}
+        if(initialized&&enabled==candidates&&!displayChanged){healthChanged();return}
+        if(displayChanged)plans.keys.retainAll(enabled.map{it.id}.filter{plans[it]?.first==permitMarkedSource(it)}.toSet())
         val oldById=candidates.associateBy{it.id}
         val fresh=enabled.associate{p->
             p.id to (fingerprints[p.id]?.takeIf{oldById[p.id]?.rules==p.rules}
@@ -185,13 +196,13 @@ internal class SelectedDiscoveryController(
         if(selected()==null){selectedId=defaultChoice();manualChoice=false;persistChoice()}
         // Do not reset a running selected-source request whenever another
         // candidate is imported, removed, or its health updates.
-        if(oldId==selectedId && oldId.isNotBlank() && oldId !in changed && presentation.sourceId==oldId){
+        if(!displayChanged&&oldId==selectedId && oldId.isNotBlank() && oldId !in changed && presentation.sourceId==oldId){
             persistCleanup()
             return
         }
         resetSelection()
     }
-    private fun defaultChoice():String=choices.sortedByDescending{healthPriority(it.id)}.firstOrNull()?.id.orEmpty()
+    private fun defaultChoice():String=choices.filter(defaultChoiceAllowed).sortedByDescending{healthPriority(it.id)}.firstOrNull()?.id.orEmpty()
     private fun persistChoice(){
         runCatching{writeChoice(selectedId);writeManualChoice(manualChoice)}
     }
@@ -262,10 +273,11 @@ internal class SelectedDiscoveryController(
             val result=withTimeoutOrNull(SELECTED_REQUEST_TIMEOUT){fetch(task)}
                 ?: throw java.io.IOException("Read timed out")
             val old=if(task.page>1)prior?.section?.books.orEmpty() else emptyList()
+            val allowMarked=permitMarkedSource(task.provider.id)
             val new=withContext(Dispatchers.Default){
                 val seen=old.mapTo(mutableSetOf()){it.url}
                 result.asSequence().mapNotNull(::normalizedComicBook)
-                    .filter{homeSafeNormalizedBook(it)&&it.sid==task.provider.id&&seen.add(it.url)}
+                    .filter{homeDisplayableBook50(it,allowMarked)&&it.sid==task.provider.id&&seen.add(it.url)}
                     .take((SELECTED_SECTION_BOOKS-old.size).coerceAtLeast(0)).toList()
             }
             ensureGeneration(gen)
@@ -291,6 +303,7 @@ internal class SelectedDiscoveryController(
                 if(task.page==1)currentSession.remove(id)
                 diagnostic(task,if(result.isEmpty())"网站返回空栏目" else "没有新增可展示漫画")
             }
+            task.rule?.let{feed->if(result.isNotEmpty())scope.launch{recommendationVerified(task.provider,feed,result)}}
         }catch(e:CancellationException){throw e}
         catch(e:Exception){
             ensureGeneration(gen)

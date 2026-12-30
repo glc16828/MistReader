@@ -92,7 +92,8 @@ class ReaderSwipe48DeviceTest {
             ui.runOnIdle {
                 val l=ui.activity.lib
                 l.go(Screen.Home)
-                l.removeHistory(setOf(token))
+                l.history=l.history.filterNot{it.book.id==token}
+                l.flushHistory()
                 changeReaderProfile(l){original}
                 l.changeReadingPreference("remindFavorite",true)
             }

@@ -15,7 +15,9 @@ internal enum class MistLauncherIcon(val title:String,val alias:String,val resou
     Fox("雾狐","IconClassic",R.mipmap.ic_launcher),
     Cat("梦猫","IconCat",R.mipmap.ic_launcher_cat),
     Deer("森鹿","IconDeer",R.mipmap.ic_launcher_deer),
-    Penguin("蓝企鹅","IconPenguin",R.mipmap.ic_launcher_penguin);
+    Penguin("蓝企鹅","IconPenguin",R.mipmap.ic_launcher_penguin),
+    Wolf("雾灰小狼","IconWolf",R.mipmap.ic_launcher_wolf),
+    Seal("柔白小海豹","IconSeal",R.mipmap.ic_launcher_seal);
     fun component(context:Context)=ComponentName(context.packageName,"cn.mist.reader.$alias")
 }
 internal class LauncherIcon48(private val context:Context){

@@ -45,8 +45,11 @@ val FeedbackEnabled=staticCompositionLocalOf{true}
 /** Only presentation preferences; reader and library use their existing persistence. */
 class Appearance(context:Context) {
     private val prefs=context.getSharedPreferences("display",Context.MODE_PRIVATE)
-    // 0 uses the existing dark flag, 1 follows system, 2 pure black.
+    // 0 uses the existing dark flag, 1 follows system, 2 is legacy explicit dark.
+    // Legacy pure-black installations retain that preference until changed.
     var theme by mutableIntStateOf(prefs.getInt("appearance_theme",1).coerceIn(0,2))
+        private set
+    var pureBlack by mutableStateOf(prefs.getBoolean("appearance_pure_black",theme==2))
         private set
     // 0 = optical + blur, 1 = blur only, 2 = static tint.
     var quality by mutableIntStateOf(prefs.getInt("appearance_quality",0).coerceIn(0,2))
@@ -61,12 +64,21 @@ class Appearance(context:Context) {
     var mergedSearch by mutableStateOf(prefs.getBoolean("appearance_search_merged",false))
         private set
     fun selectMergedSearch(v:Boolean){mergedSearch=v;prefs.edit().putBoolean("appearance_search_merged",v).apply()}
-    fun selectTheme(v:Int) { theme=v.coerceIn(0,2);prefs.edit().putInt("appearance_theme",theme).apply() }
+    fun selectTheme(v:Int) {
+        theme=v.coerceIn(0,2)
+        // If a legacy pure black preference is implicit, make it explicit before
+        // leaving the old forced-dark mode. Retain it through light/system modes.
+        prefs.edit().putInt("appearance_theme",theme).putBoolean("appearance_pure_black",pureBlack).apply()
+    }
+    fun selectPureBlack(v:Boolean){pureBlack=v;prefs.edit().putBoolean("appearance_pure_black",v).apply()}
+    fun usePureBlack(dark:Boolean)=dark&&pureBlack
+    fun pageBackground(dark:Boolean)=if(!dark)Color(0xfff8f8f8)else if(usePureBlack(dark))Color.Black else Color(0xff141414)
     fun selectQuality(v:Int) {quality=v.coerceIn(0,2);prefs.edit().putInt("appearance_quality",quality).apply()}
     fun selectPalette(v:Int) {palette=paletteSelection(v);prefs.edit().putInt("appearance_palette",palette).remove("appearance_customColor").apply()}
     fun selectCompact(v:Boolean){compactDock=v;prefs.edit().putBoolean("appearance_compact",v).apply()}
     fun reload(){
         theme=prefs.getInt("appearance_theme",1).coerceIn(0,2)
+        pureBlack=prefs.getBoolean("appearance_pure_black",theme==2)
         quality=prefs.getInt("appearance_quality",0).coerceIn(0,2)
         palette=readPalette()
         compactDock=prefs.getBoolean("appearance_compact",true)
@@ -170,7 +182,7 @@ class Main : ComponentActivity() {
         lib.reduce=systemReducedMotion||lib.reduceMotionPreference
         setContent {
             val d=when(appearance.theme){1->isSystemInDarkTheme();2->true;else->lib.dark}
-            val pure=appearance.theme==2
+            val pure=appearance.usePureBlack(d)
             val reduced=systemReducedMotion||lib.reduceMotionPreference
             // Global glass tint follows only the recommendation hero; neither
             // reading history nor incognito session progress can change it.
@@ -197,8 +209,8 @@ class Main : ComponentActivity() {
             }
             val targetPrimary=appearance.primary(d,tintBook?.id)
             val primary by animateColorAsState(targetPrimary,if(reduced)snap()else tween(240),label="主题色")
-            val softWhite = Color(0xfff8f8f8)
-            val darkBase = if(pure) Color.Black else Color(0xff141414)
+            val softWhite = appearance.pageBackground(false)
+            val darkBase = appearance.pageBackground(true)
             val colors = remember(d,pure,primary){
                 if (d)
                     darkColorScheme(

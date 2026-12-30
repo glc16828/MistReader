@@ -22,11 +22,14 @@ private const val PIPE_TEXT_LIMIT = 2_000_000
 private const val PIPE_STEP_LIMIT = 18
 private const val PIPE_EVALUATION_LIMIT = 24_000
 
-private fun pipeText(value:Any):String? = when(value) {
-    is String -> value
-    is JsonPrimitive -> value.asString
-    is Element -> value.text()
-    else -> null
+private fun pipeText(value:Any):String? {
+    checkSelectedPageAccess(value)
+    return when(value) {
+        is String -> value
+        is JsonPrimitive -> value.asString
+        is Element -> value.text()
+        else -> null
+    }
 }
 private fun pipeCheckCancelled() {
     if(Thread.currentThread().isInterrupted)throw CancellationException("原生规则已取消")
@@ -90,7 +93,7 @@ internal sealed interface PipeField {
     data class Choose(val rule:String,val match:String,val expected:String,val yes:PipeField,val no:PipeField):PipeField
 }
 internal data class PipelineStage(val op:String,val config:JsonObject,val nested:NativeValueRule?=null,
-    val fields:Map<String,PipeField> = emptyMap())
+    val fields:Map<String,PipeField> = emptyMap(), val parentFields:Map<String,PipeField> = emptyMap())
 internal data class NativePipeline(val select:String,val mode:String,val stages:List<PipelineStage>) {
     fun apply(root:Any,list:Boolean,variables:Map<String,String>,pageUrl:String,strict:Boolean=false):List<Any> {
         var evaluations=0
@@ -182,10 +185,16 @@ internal data class NativePipeline(val select:String,val mode:String,val stages:
             fun str(k:String,otherwise:String="")=c.get(k)?.asString ?: otherwise
             fun count(k:String)=c.get(k).asInt
             result=when(stage.op) {
-                "select" -> mapBounded(result){selectOne(it,str("rule"),str("mode","nodes"))}
+                "select" -> mapBounded(result){node->
+                    selectOne(node,str("rule"),str("mode","nodes")).also{
+                        if(strict)require(it.isNotEmpty()){"原生流程必要子选择器没有结果"}
+                    }
+                }
                 "scriptData" -> mapBounded(result){node->
                     // Treat the script element as text only. No interpreter ever sees it.
-                    listOfNotNull((node as? Element)?.takeIf{it.normalName()=="script"}?.data())
+                    listOfNotNull((node as? Element)?.takeIf{it.normalName()=="script"}?.data()).also{
+                        if(strict)require(it.isNotEmpty()){"原生流程没有匹配公开数据脚本"}
+                    }
                 }
                 "decodeJson" -> mapBounded(result){node->
                     val json=pipeText(node)?.let{decodePublicJsonLiteral(it,str("mode","json"),str("name"))}
@@ -198,7 +207,7 @@ internal data class NativePipeline(val select:String,val mode:String,val stages:
                     var totalNodes=0
                     var totalChars=0
                     mapBounded(result){node->
-                    val text=pipeText(node) ?: return@mapBounded emptyList()
+                    val text=pipeText(node) ?: if(strict)error("HTML 片段必须为文本")else return@mapBounded emptyList()
                     // Jsoup parses inert fragments; it never loads resources or executes scripts.
                     require(text.length<=250_000){"HTML 片段超出限制"}
                     totalChars+=text.length
@@ -218,7 +227,7 @@ internal data class NativePipeline(val select:String,val mode:String,val stages:
                         // Fail incomplete image lists rather than dropping a page silently.
                         listOf(requireNotNull(publicImageCandidate(node,attrs,pageUrl)){"图片节点没有安全公开地址"})
                     }else{
-                        val input=pipeText(node) ?: return@mapBounded emptyList()
+                        val input=pipeText(node) ?: if(strict)error("公开转换值不是文本")else return@mapBounded emptyList()
                         require(input.length<=65536){"转换文本超出限制"}
                         val output=when(stage.op){
                             "decodeEntities" -> Parser.unescapeEntities(input,false)
@@ -232,7 +241,7 @@ internal data class NativePipeline(val select:String,val mode:String,val stages:
                     }
                 }
                 "base64Utf8","gzipBase64Utf8" -> mapBounded(result){node->
-                    val input=pipeText(node) ?: return@mapBounded emptyList()
+                    val input=pipeText(node) ?: if(strict)error("公开转换值不是文本")else return@mapBounded emptyList()
                     require(input.length<=PIPE_TEXT_LIMIT){"编码内容超出限制"}
                     val bytes=Base64.getDecoder().decode(input)
                     val output=if(stage.op=="base64Utf8") bytes else {
@@ -255,10 +264,47 @@ internal data class NativePipeline(val select:String,val mode:String,val stages:
                     var flattened=result
                     repeat(c.get("depth").asInt){
                         flattened=mapBounded(flattened){node->
-                            if(node is JsonArray)node.toList() else listOf(node)
+                            if(node is JsonArray)node.toList().also{items->items.forEach{linkSelectedPageData(node,it)}} else listOf(node)
                         }
                     }
                     flattened
+                }
+                // Named object maps occur in public chapter indexes and picture manifests.
+                // Preserve exact insertion order and key/value types, never synthesize keys.
+                "entries" -> mapBounded(result){node->
+                    val table=(node as? JsonObject) ?: error("entries 需要公开 JSON 对象")
+                    require(table.size()<=PIPE_LIMIT){"对象条目超出限制"}
+                    detectSourcePageRestriction(table)?.let{throw SourceAccessException(it)}
+                    table.entrySet().map{(key,value)->
+                        touch()
+                        require(key.length in 1..256&&!key.any(Char::isISOControl)&&!sensitivePipelineKey(key)){"公开对象键无效或涉及凭据"}
+                        JsonObject().apply{addProperty("key",key);add("value",value)}.also{entry->
+                            linkSelectedPageData(table,value)
+                            linkSelectedPageData(table,entry)
+                        }
+                    }
+                }
+                // Explicit hierarchy projection: evaluate child selector for each parent,
+                // and attach the selected parent metadata without guessing chapter names.
+                "children" -> mapBounded(result){parent->
+                    val children=selectOne(parent,str("rule"),"nodes")
+                    if(strict)require(children.isNotEmpty()){"目录分组没有匹配子项"}
+                    val metadata=stage.parentFields.mapValues{(_,expr)->field(parent,expr)}
+                    require(metadata.values.all{it.length<=65536}){"分组字段超出限制"}
+                    mapBounded(children){child->
+                        listOf(JsonObject().apply{
+                            metadata.forEach{(key,v)->addProperty(key,v)}
+                            stage.fields.forEach{(key,expr)->
+                                val v=field(child,expr)
+                                require(v.length<=65536){"子项字段超出限制"}
+                                addProperty(key,v)
+                            }
+                        }.also{linkSelectedPageData(child,it)})
+                    }
+                }
+                "jsonImageCandidate" -> mapBounded(result){node->
+                    val fields=c.getAsJsonArray("fields").map{it.asString}
+                    listOf(requireNotNull(publicJsonImageCandidate(node,fields,pageUrl)){"图片节点没有安全公开地址"})
                 }
                 "object" -> mapBounded(result){node->
                     val objectNode=JsonObject()
@@ -267,6 +313,7 @@ internal data class NativePipeline(val select:String,val mode:String,val stages:
                         require(v.length<=65536){"映射字段超出限制"}
                         objectNode.addProperty(key,v)
                     }
+                    linkSelectedPageData(node,objectNode)
                     listOf(objectNode)
                 }
                 // Generate only a bounded explicit count from a public data node. Each
@@ -284,10 +331,11 @@ internal data class NativePipeline(val select:String,val mode:String,val stages:
                     // public indexing convention explicitly.
                     List(n){i->
                         touch()
-                        source.deepCopy().apply{addProperty("index",start+i)}
+                        source.deepCopy().apply{addProperty("index",start+i)}.also{linkSelectedPageData(source,it)}
                     }
                 }
                 "template" -> mapBounded(result){node->
+                    checkSelectedPageAccess(node)
                     val parts=stage.fields.mapValues{(_,expr)->field(node,expr)}
                     require(parts.values.all{it.length<=4096&&!it.any(Char::isISOControl)}){"模板字段超出限制"}
                     val output=pipePlaceholder.replace(str("pattern")){m->
@@ -299,16 +347,16 @@ internal data class NativePipeline(val select:String,val mode:String,val stages:
                     require(output.length<=65536&&safePipelineGeneratedValue(output)){"模板结果无效或含不安全地址"}
                     listOf(output)
                 }
-                "filter" -> result.filter{node->matches(value(node,str("rule")),str("match"),str("value"))}
+                "filter" -> result.filter{node->matches(selectedPageMetadata{value(node,str("rule"))},str("match"),str("value"))}
                 "distinct" -> {
                     val seen=HashSet<String>()
                     result.filter{node->
-                        val key=value(node,str("rule"))
+                        val key=selectedPageMetadata{value(node,str("rule"))}
                         key.isBlank() || seen.add(key)
                     }
                 }
                 "sort" -> {
-                    val keyed=result.map{it to value(it,str("rule"))}
+                    val keyed=result.map{node->node to selectedPageMetadata{value(node,str("rule"))}}
                     val descending=c.get("descending")?.asBoolean==true
                     val numeric=str("type","text")=="number"
                     val decorated=keyed.map{(node,key)->Triple(node,key,
@@ -327,6 +375,7 @@ internal data class NativePipeline(val select:String,val mode:String,val stages:
                 "drop" -> result.drop(count("count"))
                 "join" -> {
                     val parts=result.mapNotNull(::pipeText)
+                    if(strict)require(parts.size==result.size){"原生连接值含非文本项"}
                     val delimiter=str("delimiter")
                     require(parts.sumOf{it.length.toLong()} + (parts.size-1).coerceAtLeast(0).toLong()*delimiter.length<=65536){"连接结果超出限制"}
                     listOf(parts.joinToString(delimiter))
@@ -423,8 +472,8 @@ internal fun parseNativePipeline(raw:String):NativePipeline {
             else -> error("未知映射声明")
         }
     }
-    fun fields(obj:JsonObject,max:Int):Map<String,PipeField> {
-        val values=obj.get("fields")?.takeIf{it.isJsonObject}?.asJsonObject ?: error("映射字段必须为对象")
+    fun fields(obj:JsonObject,max:Int,key:String="fields"):Map<String,PipeField> {
+        val values=obj.get(key)?.takeIf{it.isJsonObject}?.asJsonObject ?: error("映射字段必须为对象")
         require(values.size() in 1..max&&values.keySet().all{pipeMappingName.matches(it)&&!sensitivePipelineKey(it)}){"映射字段无效"}
         return values.entrySet().associate{it.key to field(it.value)}
     }
@@ -441,15 +490,29 @@ internal fun parseNativePipeline(raw:String):NativePipeline {
         }
         var nested:NativeValueRule?=null
         var mapping:Map<String,PipeField> = emptyMap()
+        var parentMapping:Map<String,PipeField> = emptyMap()
         when(op) {
             "select" -> {keys(setOf("rule"),setOf("mode"));selector(c,"rule");mode(c)}
             "scriptData","base64Utf8","gzipBase64Utf8","reverse","urlEncode",
-            "parseHtml","decodeEntities","percentDecode","base64UrlUtf8","resolveUrl" -> keys()
+            "parseHtml","decodeEntities","percentDecode","base64UrlUtf8","resolveUrl","entries" -> keys()
             "imageCandidate" -> {
                 keys(setOf("attributes"))
                 val attrs=c.get("attributes").takeIf{it.isJsonArray}?.asJsonArray ?: error("图片属性必须是数组")
                 require(attrs.size() in 1..8 && attrs.all{it.isJsonPrimitive&&it.asJsonPrimitive.isString&&validImageCandidateAttribute(it.asString)} &&
                     attrs.map{it.asString}.distinct().size==attrs.size()){"图片属性不安全或重复"}
+            }
+            "jsonImageCandidate" -> {
+                keys(setOf("fields"))
+                val names=c.get("fields").takeIf{it.isJsonArray}?.asJsonArray ?: error("图片字段必须是数组")
+                require(names.size() in 1..8&&names.all{it.isJsonPrimitive&&it.asJsonPrimitive.isString&&validJsonImageField(it.asString)}&&
+                    names.map{it.asString}.distinct().size==names.size()){"图片字段不安全或重复"}
+            }
+            "children" -> {
+                keys(setOf("rule","fields"),setOf("parentFields"))
+                selector(c,"rule")
+                mapping=fields(c,12)
+                if(c.has("parentFields"))parentMapping=fields(c,8,"parentFields")
+                require(mapping.keys.intersect(parentMapping.keys).isEmpty()&&mapping.size+parentMapping.size<=16){"父子字段不能重复或超限"}
             }
             "decodeJson" -> {
                 keys(emptySet(),setOf("mode","name"))
@@ -498,6 +561,6 @@ internal fun parseNativePipeline(raw:String):NativePipeline {
             }
             else -> error("原生流程不支持该步骤：$op")
         }
-        PipelineStage(op,c,nested,mapping)
+        PipelineStage(op,c,nested,mapping,parentMapping)
     })
 }

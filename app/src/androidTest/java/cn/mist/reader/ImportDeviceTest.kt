@@ -207,7 +207,7 @@ class ImportDeviceTest {
     }
 
     @Test
-    fun historyResumeReturnsDirectlyToHistoryAndHome() {
+    fun favoriteResumeReturnsDirectlyToShelfAndHome() {
         val book = stories.first().copy(id = "history-device-regression-" + System.currentTimeMillis(), title = "本地历史回归", local = true)
         ActivityScenario.launch(Main::class.java).use { activity ->
             await(activity) { it.ready }
@@ -216,8 +216,9 @@ class ImportDeviceTest {
                     host.lib.go(Screen.Home)
                     host.lib.history = (listOf(Spot(book, Chapter("全一话"), 0, book.pages!!.size)) +
                         host.lib.history.filterNot { it.book.id == book.id })
-                    host.lib.go(Screen.History)
-                    host.lib.open(book, true)
+                    host.lib.shelf=(listOf(book)+host.lib.shelf).distinctBy{it.id}
+                    host.lib.go(Screen.Shelf)
+                    host.lib.openFavorite(book)
                 }
                 await(activity) { it.screen == Screen.Reader && !it.busy && it.pages.isNotEmpty() }
                 activity.onActivity { host ->
@@ -226,11 +227,12 @@ class ImportDeviceTest {
                 }
                 await(activity) { kotlin.math.abs(it.host.window.attributes.screenBrightness - .46f) < .01f }
                 activity.onActivity { it.lib.back() }
-                await(activity) { it.screen == Screen.History && it.host.window.attributes.screenBrightness == -1f }
+                await(activity) { it.screen == Screen.Shelf && it.host.window.attributes.screenBrightness == -1f }
                 activity.onActivity { it.lib.back() }
                 await(activity) { it.screen == Screen.Home && it.host.window.decorView.isAttachedToWindow }
             }
             activity.onActivity { host ->
+                host.lib.shelf=host.lib.shelf.filterNot{it.id==book.id}
                 host.lib.history = host.lib.history.filterNot { it.book.id == book.id }
                 host.lib.flushHistory()
             }

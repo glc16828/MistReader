@@ -32,7 +32,7 @@ class BackupPrivacyTest {
 
     @Test fun globalChoicesPortableButBackupLocationsAreDeviceSpecific(){
         val keys=setOf("readerAutoCrop","readerVolumePaging","readerAlwaysOn","readerShowStatusBar",
-            "resumeOnStartup","remindFavorite","interfaceHaptics","reduceMotionPreference")
+            "resumeOnStartup","remindFavorite","interfaceHaptics","reduceMotionPreference","appearance_pure_black")
         val clean=portableSettings(keys.associateWith{JsonPrimitive(true)}+mapOf(
             "appearance_customColor" to JsonPrimitive(0xff123456.toInt()),
             "backupFolderUri" to JsonPrimitive("content://fixture.invalid/tree/private"),

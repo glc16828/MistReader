@@ -5,4 +5,6 @@
     <color name="mist_icon_dawn_background">#E5C5AC</color>
     <color name="mist_icon_deer_background">#D7DCC8</color>
     <color name="mist_icon_penguin_background">#C6D9E8</color>
+    <color name="mist_icon_wolf_background">#B9B5B8</color>
+    <color name="mist_icon_seal_background">#FAF3E9</color>
 </resources>

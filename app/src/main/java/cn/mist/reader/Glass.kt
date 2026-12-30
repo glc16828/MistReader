@@ -336,31 +336,27 @@ fun LiquidSwitch(checked:Boolean, change:(Boolean)->Unit, enabled:Boolean=true, 
 
 val rootTabs = listOf(Screen.Home, Screen.Shelf, Screen.Sources, Screen.Settings)
 
-/**
- * MeiloX upstream selects SfSymbol.Settings ("gear", not "gearshape").
- * Original radial gear drawing with round joins; no proprietary SF font or glyph.
- */
+/** Six broad, rounded teeth and an open center. Match the Dock's other
+ * high-legibility rounded silhouettes at the same optical stroke and size. */
 @Composable
 private fun GearGlyph(color:Color,modifier:Modifier=Modifier){
     Canvas(modifier){
         val unit=size.minDimension/24f
-        val center=androidx.compose.ui.geometry.Offset(size.width/2,size.height/2)
+        val center=Offset(size.width/2,size.height/2)
+        fun point(angle:Float,r:Float)=center+Offset(cos(angle)*r*unit,sin(angle)*r*unit)
+        val step=(2.0*PI/6).toFloat()
+        val profile=listOf(-.50f to 7.8f,-.29f to 7.8f,-.24f to 10.25f,.24f to 10.25f,.29f to 7.8f)
         val path=Path()
-        val teeth=12
-        val step=(2.0*PI/teeth).toFloat()
-        val profile=listOf(-.50f to 8.0f,-.27f to 8.0f,-.19f to 10.45f,.19f to 10.45f,.27f to 8.0f)
-        var first=true
-        repeat(teeth){index->
+        repeat(6){index->
             val angle=index*step-PI.toFloat()/2
-            profile.forEach{(offset,r)->
-                val a=angle+offset*step
-                val p=center+androidx.compose.ui.geometry.Offset(cos(a)*r*unit,sin(a)*r*unit)
-                if(first){path.moveTo(p.x,p.y);first=false}else path.lineTo(p.x,p.y)
+            profile.forEachIndexed{part,(offset,r)->
+                val p=point(angle+offset*step,r)
+                if(index==0&&part==0)path.moveTo(p.x,p.y) else path.lineTo(p.x,p.y)
             }
         }
         path.close()
-        drawPath(path,color,style=Stroke(width=1.55f*unit,cap=StrokeCap.Round,join=StrokeJoin.Round))
-        drawCircle(color,radius=3.8f*unit,center=center,style=Stroke(width=1.75f*unit))
+        drawPath(path,color,style=Stroke(width=1.9f*unit,cap=StrokeCap.Round,join=StrokeJoin.Round))
+        drawCircle(color,radius=3.25f*unit,center=center,style=Stroke(width=1.9f*unit))
     }
 }
 
@@ -382,6 +378,7 @@ internal class DockScrollPolicy(private val threshold:Float) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun Dock(l: Library, mod: Modifier, compaction: Float = 0f) {
     val target=if(l.host.appearance.compactDock) compaction.coerceIn(0f,1f) else 0f
@@ -430,11 +427,14 @@ fun Dock(l: Library, mod: Modifier, compaction: Float = 0f) {
                 // into a narrow width or expose duplicate actionable nodes.
                 if(p>.48f&&middleWidth>=64.dp){
                     Row(Modifier.fillMaxSize().graphicsLayer{alpha=((p-.48f)/.42f).coerceIn(0f,1f)}
-                        .clip(CircleShape).clickable{
-                            haptic(l)
-                            if(spot==null)l.go(Screen.Shelf)
-                            else l.openFromSpot(spot)
-                        }.padding(horizontal=10.dp),
+                        .clip(CircleShape).combinedClickable(
+                            onLongClick=spot?.let{{haptic(l,MistHaptic.Confirm);l.sheet="clear-dock-resume"}},
+                            onLongClickLabel=if(spot==null)null else "清除最近续读",
+                            onClick={
+                                haptic(l)
+                                if(spot==null)l.go(Screen.Shelf)
+                                else l.openFromSpot(spot)
+                            }).padding(horizontal=10.dp),
                         horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically){
                         if(spot==null){
                             Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center){

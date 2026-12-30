@@ -52,11 +52,12 @@ enum class Screen {
     Home,
     Shelf,
     Discover,
-    History,
     Settings,
     Search,
     Sources,
+    SourceBrowse,
     Downloads,
+    Cache,
     Detail,
     Reader,
 }
@@ -88,6 +89,95 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         private set
     private var previewSubscriptionAddress: String? = null
     private val recommendationPrefs = host.getSharedPreferences("recommendation_cache", Context.MODE_PRIVATE)
+    private var recommendationProof50 by mutableStateOf(validatedRecommendationEvidence50(
+        recommendationPrefs.getString("discovery_proof_50",null),System.currentTimeMillis()))
+    private var excludedRecommendations50 by mutableStateOf(
+        recommendationPrefs.getStringSet("excluded_recommendations_50",emptySet())?.toSet().orEmpty())
+    private val recommendationFingerprints50=mutableMapOf<String,Pair<Map<String,String>,String>>()
+    private fun recommendationFingerprint50(p:Provider):String=
+        recommendationFingerprints50[p.id]?.takeIf{it.first===p.rules||it.first==p.rules}?.second
+            ?:effectiveSourceFingerprint(p.rules).also{recommendationFingerprints50[p.id]=p.rules to it}
+    private var explicitRecommendations50 by mutableStateOf(
+        recommendationPrefs.getStringSet("explicit_recommendations_50",emptySet())?.toSet().orEmpty())
+    var sourceBrowseId by mutableStateOf("")
+        private set
+    fun openSourceBrowse(id:String){
+        if(providers.none{it.id==id})return
+        sourceBrowseId=id
+        go(Screen.SourceBrowse)
+    }
+    private fun hasRecommendationProof50(p:Provider)= recommendationEvidence50(p,sourceInfo[p.id],
+        recommendationProof50[p.id],System.currentTimeMillis(),recommendationFingerprint50(p))
+    private fun defaultRecommendationProof50(p:Provider)=defaultRecommendationEvidence50(p,sourceInfo[p.id],
+        recommendationProof50[p.id],System.currentTimeMillis(),recommendationFingerprint50(p))
+    fun recommendationIncluded50(p:Provider):Boolean =
+        p.active&&p.readUsable&&p.id !in excludedRecommendations50&&hasRecommendationProof50(p)&&
+            (p.id in explicitRecommendations50||defaultRecommendationProof50(p))
+    fun recommendationLabel50(p:Provider):String=when{
+        !p.discoveryUsable->"未声明推荐"
+        hasRecommendationProof50(p)&&!recommendationIncluded50(p)->"推荐已确认 · 未加入"
+        hasRecommendationProof50(p)->"推荐已确认"
+        p.id in excludedRecommendations50->"未加入 · 尚未确认"
+        else->"推荐尚未确认"
+    }
+    fun updateRecommendationInclusion50(p:Provider,include:Boolean){
+        if(!sameEffectiveSourceRules(sourceRulesById[p.id],p.rules))return
+        excludedRecommendations50=if(include)excludedRecommendations50-p.id else excludedRecommendations50+p.id
+        explicitRecommendations50=if(include)explicitRecommendations50+p.id else explicitRecommendations50-p.id
+        recommendationPrefs.edit().putStringSet("excluded_recommendations_50",excludedRecommendations50)
+            .putStringSet("explicit_recommendations_50",explicitRecommendations50).apply()
+        if(ready)onDiscoverySourcesChanged()
+        notify(when{
+            !include -> "已移出推荐"
+            hasRecommendationProof50(p) -> "已加入推荐"
+            else -> "已启用推荐，等待有效栏目验证"
+        })
+    }
+    fun setHomeRecommendation50(p:Provider) {
+        if(!sameEffectiveSourceRules(sourceRulesById[p.id],p.rules))return
+        if(!hasRecommendationProof50(p)){notify("请先加载有效推荐栏目");return}
+        excludedRecommendations50=excludedRecommendations50-p.id
+        if(!defaultRecommendationProof50(p))explicitRecommendations50=explicitRecommendations50+p.id
+        recommendationPrefs.edit().putStringSet("excluded_recommendations_50",excludedRecommendations50)
+            .putStringSet("explicit_recommendations_50",explicitRecommendations50).apply()
+        onDiscoverySourcesChanged()
+        discovery.choose(p.id)
+        go(Screen.Home)
+    }
+    internal fun noteBrowseRecommendation50(p:Provider,feed:DiscoveryFeedRule,rows:List<Book>) {
+        if(!p.active||!p.discoveryUsable||
+            !sameEffectiveSourceRules(sourceRulesById[p.id],p.rules)||
+            providers.none{it.id==p.id&&it.active}||
+            discoveryFeeds(p).none{it==feed})return
+        val valid=rows.asSequence().mapNotNull(::normalizedComicBook).filter{it.sid==p.id&&it.url.isNotBlank()}.distinctBy{it.url}.take(4000).toList()
+        val count=valid.size
+        if(count==0)return
+        val defaultCount=if(homeSafeSource(p)&&homeSafeSectionLabel(feed.title))valid.count(::homeSafeNormalizedBook)else 0
+        recordRecommendationEvidence50(p,count,defaultCount)
+    }
+    private fun recordRecommendationProbe50(p:Provider,health:SourceHealth){
+        val samples=health.stages.filter{it.label=="发现"&&it.outcome=="通过"}.mapNotNull{stage->
+            val count=Regex("获取 ([0-9]+) 部有效漫画").find(stage.detail)?.groupValues?.get(1)?.toIntOrNull()
+            val safe=Regex("默认可展示 ([0-9]+)").find(stage.detail)?.groupValues?.get(1)?.toIntOrNull()
+            if(count!=null&&safe!=null&&count in 1..4000&&safe in 0..count)count to safe else null
+        }
+        if(samples.isNotEmpty())recordRecommendationEvidence50(p,samples.maxOf{it.first},samples.maxOf{it.second})
+    }
+    private fun recordRecommendationEvidence50(p:Provider,count:Int,defaultCount:Int){
+        val now=System.currentTimeMillis()
+        val fingerprint=recommendationFingerprint50(p)
+        val old=recommendationProof50[p.id]
+        if(old?.fingerprint==fingerprint&&now>=old.checkedAt&&now-old.checkedAt<10*60*1000L&&
+            (defaultCount==0||now>=old.defaultCheckedAt&&now-old.defaultCheckedAt<10*60*1000L))return
+        val retained=old?.takeIf{it.fingerprint==fingerprint&&freshRecommendationTime50(it.defaultCheckedAt,now)}
+        val actualDefault=if(defaultCount>0)defaultCount else retained?.defaultCount?:0
+        val defaultAt=if(defaultCount>0)now else retained?.defaultCheckedAt?:0L
+        recommendationProof50=(recommendationProof50.filterValues{freshRecommendationTime50(it.checkedAt,now)}+
+            (p.id to SourceRecommendationEvidence50(fingerprint,now,maxOf(count,actualDefault),actualDefault,defaultAt)))
+            .entries.sortedByDescending{it.value.checkedAt}.take(12_000).associate{it.key to it.value}
+        recommendationPrefs.edit().putString("discovery_proof_50",encodeRecommendationEvidence50(recommendationProof50)).apply()
+        if(ready)discovery.healthChanged()
+    }
     private val discovery = SelectedDiscoveryController(scope, fetch = { task ->
         network {
             if(task.rule!=null) SourceRouter.discover(task.provider,task.rule,page=task.page)
@@ -106,9 +196,10 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         } },
         readManualChoice={recommendationPrefs.getBoolean("home_manual_choice_43",true)},
         writeManualChoice={recommendationPrefs.edit().putBoolean("home_manual_choice_43",it).apply()},
-        recommendationEligible={p->sourceInfo[p.id]?.let{h->
-            h.status=="正常"&&sourceHasVerifiedRecommendation(h)
-        }==true})
+        recommendationEligible={p->recommendationIncluded50(p)},
+        recommendationVerified=::noteBrowseRecommendation50,
+        permitMarkedSource={id->id in explicitRecommendations50&&id !in excludedRecommendations50},
+        defaultChoiceAllowed={p->defaultRecommendationProof50(p)})
     val discoverySources:List<Provider> get()=discovery.choices
     val discoverySelectedId:String get()=discovery.selectedId
     fun selectDiscoverySource(id:String)=discovery.choose(id)
@@ -317,6 +408,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     var shelf by mutableStateOf(decode<Book>(prefs.getString("shelf", "[]")!!))
     var history by mutableStateOf(decode<Spot>(prefs.getString("recent", "[]")!!))
     private var historySavedSnapshot=history
+    private var dockResumeCleared50 by mutableStateOf(prefs.getBoolean("dockResumeCleared50",false))
     private var sessionReadingSpot by mutableStateOf<Spot?>(null)
     private var sessionReadingOffset=0
     private var actualReadingRequest=-1
@@ -388,6 +480,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     var readerWindowRevision by mutableIntStateOf(0)
         private set
     private val readerCatalog=ReaderCatalog49()
+    private val readerPageMetadata50=ReaderPageMetadata50()
     var readerRefreshRequestId by mutableIntStateOf(-1)
         private set
     var busy by mutableStateOf(false)
@@ -492,6 +585,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
             catch(e:CancellationException) { throw e }
             catch(e:Exception) { notify("旧版迁移暂不可用，已保留原始记录") }
             migrateBookOwnership48()
+            migrateReadingProgress50()
             queue = queue.filterNot { task -> saved.any { sameOwnedBook(it.book,task.book) && chapterKey(it.chapter) == chapterKey(task.chapter) } }
             saveQueue()
             ready = true
@@ -536,6 +630,55 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         }else notify("旧阅读记录归属升级暂未保存，原文件仍保留")
     }
 
+    private fun progressOwners50():List<Book> = shelf+retainedLocalBooks+saved.map{it.book}
+
+    private fun retireTransientProgress50(removed:List<Spot>){
+        if(removed.isEmpty())return
+        forgetReaderOffsets50(this,removed)
+        val retained=progressOwners50()+history.map{it.book}
+        val retireIds=removed.map{it.book.id}.filter{id->retained.none{it.id==id}}.toSet()
+        val next=bookMeta-retireIds
+        if(next!=bookMeta){bookMeta=next;saveMeta()}
+    }
+
+    private fun compactProgress50(keepLatest:Boolean=!dockResumeCleared50) {
+        val compact=compactReadingSpots50(history,progressOwners50(),keepLatest)
+        if(compact!=history){
+            val removed=history.filter{old->compact.none{sameOwnedBook(old.book,it.book)}}
+            history=compact
+            retireTransientProgress50(removed)
+            historyDirty=true;historyRevision++
+        }
+    }
+
+    /** Old local media discovered through legacy history must remain reachable
+     * after conversion. An old private-mode user's stale Dock is not revived. */
+    private suspend fun migrateReadingProgress50(){
+        val local=(retainedLocalBooks+history.map{it.book}.filter{it.local&&it.pages?.isNotEmpty()==true&&
+            it.id.matches(Regex("[0-9]+"))}).distinctBy{it.id}
+        val wasPrivate=incognito
+        val cleared=dockResumeCleared50||wasPrivate
+        val compact=compactReadingSpots50(history,shelf+local+saved.map{it.book},!cleared)
+        if(compact==history && local==retainedLocalBooks && !wasPrivate &&
+            prefs.getBoolean("readingProgress50",false))return
+        val ok=withContext(writes){
+            prefs.edit().putString("recent",gson.toJson(compact))
+                .putString("retainedLocalBooks",gson.toJson(local))
+                .putBoolean("dockResumeCleared50",cleared).putBoolean("readingProgress50",true)
+                .remove("incognito").commit()
+        }
+        if(ok){
+            val removed=history.filter{old->compact.none{sameOwnedBook(old.book,it.book)}}
+            history=compact;historySavedSnapshot=compact
+            retainedLocalBooks=local;dockResumeCleared50=cleared
+            if(wasPrivate){
+                incognito=false;endReadingSession();refreshSearchPrivacy49()
+                notify("5.0 不再保存浏览历史；收藏进度与最近续读可独立保存")
+            }
+            retireTransientProgress50(removed)
+        }else notify("阅读进度升级未保存，旧记录已保留")
+    }
+
     fun toggle(key: String, on: Boolean) {
         prefs.edit().putBoolean(key, on).apply()
         if(key!="native3") scheduleBackup()
@@ -566,6 +709,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
             sourceInfo=matchingSourceHealth(retainedSourceHealth,next)
         }
         sourceRulesById=nextRules
+        recommendationFingerprints50.keys.retainAll(nextRules.keys)
         if(testingSources) {
             val (removed,obsolete)=sourceValidationQueue.prune { sameEffectiveSourceRules(nextRules[it.id],it.rules) }
             sourceTestSkipped+=removed
@@ -629,6 +773,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         val next=mergeSourceHealth(previous,health.copy(fingerprint=fingerprint),now,if(startedAt==0L)now else startedAt)
         retainedSourceHealth=retainedSourceHealth+(provider.id to next)
         sourceInfo=sourceInfo+(provider.id to next)
+        recordRecommendationProbe50(provider,health)
         if(ready)discovery.healthChanged()
         saveSourceHealth()
     }
@@ -860,6 +1005,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
             }
             rememberFavoriteCatalog49(observed,chapters)
         }
+        if(favorite==null && progressOwners50().none{sameOwnedBook(it,book)})return 0
         val keys = chapters.map(::chapterKey).filter { it.isNotBlank() }.toSet()
         val old = bookMeta[book.id] ?: BookMeta()
         val next = catalogObservation(old,keys,shelf.any{it.id==book.id})
@@ -931,7 +1077,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         val migrateSpot=newSpot!=null&&(targetSpot==null||newSpot.time>targetSpot.time)
         if(migrateSpot&&newSpot!=null&&oldSpot!=null){
             history=(listOf(newSpot)+history.filterNot{sameOwnedBook(it.book,target)})
-                .sortedByDescending{it.time}.take(100)
+                .sortedByDescending{it.time}
             val oldOffset=if(trustedTransfer!=null)readerScrollForBook(this,original.id,oldSpot.chapter,oldSpot.page) else 0
             val offset=switchedReaderPosition(oldSpot.page,oldOffset,oldSpot.total,newSpot.total).offset
             storeReaderScrollFor(this,target.id,newSpot.chapter,newSpot.page,offset)
@@ -960,11 +1106,12 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
             recoveredFavoriteAliases49[original.sid to original.id]=target
             while(recoveredFavoriteAliases49.size>64)recoveredFavoriteAliases49.remove(recoveredFavoriteAliases49.keys.first())
         }
+        compactProgress50();flushHistory()
         val nextShelf=shelf;val nextMarks=marks;val nextMeta=bookMeta
         scope.launch(writes+NonCancellable){
             val ok=prefs.edit().putString("shelf",gson.toJson(nextShelf))
                 .putString("marks",gson.toJson(nextMarks)).putString("bookMeta",gson.toJson(nextMeta)).commit()
-            if(!ok)withContext(Dispatchers.Main){notify("换源收藏保存失败，原阅读与下载仍保留")}
+            if(!ok)withContext(Dispatchers.Main){notify("换源收藏保存失败，原阅读与缓存仍保留")}
         }
         scheduleBackup()
     }
@@ -1037,9 +1184,17 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
 
     /** Selected/manual refresh checks only the selected works; automatic attempts visit
      * at most eight works per interval with a rotating cursor and stop on metered links. */
+    fun clearShelfUpdateReminders50(ids:Set<String>){
+        val eligible=shelf.filter{it.id in ids}.map{it.id}.toSet()
+        if(eligible.isEmpty())return
+        bookMeta=bookMeta.mapValues{(id,meta)->if(id in eligible)meta.copy(updates=emptySet()) else meta}
+        saveMeta()
+        notify("已清除更新提醒")
+    }
+
     fun updateShelf(ids:Set<String>?=null, automatic:Boolean=false) {
         if(updating||shelf.isEmpty())return
-        if(incognito){if(!automatic)notify("无痕阅读已开启，暂不更新收藏记录");return}
+        if(incognito){if(!automatic)notify("当前会话暂不更新收藏记录");return}
         fun eligibleProvider(b:Book)=providers.firstOrNull{it.id==b.sid&&it.active&&it.readUsable}
         val candidates=shelf.filter{it.sid.isNotBlank()&&it.pages==null&&
             (bookMeta[it.id]?.status!="已完结"||eligibleProvider(it)==null)&&(ids==null||it.id in ids)&&
@@ -1364,11 +1519,11 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 }
                 scheduleBackup()
                 notify(when {
-                    incognito -> "已换源，无痕阅读不保存记录"
+                    incognito -> "已换源，本次会话不保存进度"
                     !sameWork -> "已打开所选作品，原收藏与进度已保留"
-                    oldFavorite -> "已更新原收藏图源，原阅读记录与下载已保留"
+                    oldFavorite -> "已更新原收藏图源，原阅读记录与缓存已保留"
                     initialScreen==Screen.Reader && !preserveReaderPosition -> "已打开所选章节，原阅读记录已保留"
-                    else -> "已换源，原阅读记录与下载已保留"
+                    else -> "已换源，原阅读记录与缓存已保留"
                 } + if(preserveReaderPosition && provedPages!=null && originalCount>0 && originalCount!=provedPages.size)
                     "；已按阅读比例定位" else "")
             } catch(e:CancellationException) { throw e }
@@ -1385,6 +1540,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         endReadingSession()
         incognito = value
         readerCatalog.clear()
+        readerPageMetadata50.clear()
         prefs.edit().putBoolean("incognito", value).apply()
         refreshSearchPrivacy49()
         if(value && visibleRead) {
@@ -1431,6 +1587,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     }
     private fun reloadReadingSettings() {
         readerCatalog.clear()
+        readerPageMetadata50.clear()
         smartSourceValidation=prefs.getBoolean("smartSourceValidation",true)
         resumeOnStartup=prefs.getBoolean("resumeOnStartup",false)
         remindFavorite=prefs.getBoolean("remindFavorite",true)
@@ -1554,7 +1711,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
             try {
                 withContext(writes){writeFolderBackup(Uri.parse(location),boundedJsonBytes(portableBackup(snapshot),BACKUP_STORAGE_LIMIT),false)}
                 recordExternalBackupSaved()
-                notify("备份已保存（不含本地/下载漫画文件）")
+                notify("备份已保存（不含本地/缓存漫画文件）")
             }catch(e:CancellationException){throw e}
             catch(e:Exception){notify("外部备份失败：${e.message ?: "请重新选择备份位置"}")}
         }
@@ -1623,7 +1780,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                     requireNotNull(host.contentResolver.openInputStream(uri)).use{verifyBackupBytes(it,bytes)}
                 }
                 recordExternalBackupSaved()
-                notify("备份已保存（不含本地/下载漫画文件）")
+                notify("备份已保存（不含本地/缓存漫画文件）")
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { notify("备份失败：${e.message ?: "请检查文件保存位置"}") }
         }
@@ -1658,7 +1815,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 val restoredKeys=mutableSetOf("shelf","recent","marks","categories","bookMeta")
                 withContext(writes) { writeAtomic(AtomicFile(File(files, "before-restore.json")), portableBackup(oldSnapshot),BACKUP_STORAGE_LIMIT) }
                 val newShelf = (shelf + backup.shelf).distinctBy { it.id }
-                val newHistory = (history + backup.history).sortedByDescending { it.time }.distinctBy { it.book.sid to it.book.id }.take(100)
+                val newHistory = compactReadingSpots50(history+backup.history,newShelf+retainedLocalBooks+saved.map{it.book},!dockResumeCleared50)
                 val newMarks = (marks + backup.marks).distinctBy { Triple(it.book.sid to it.book.id, chapterKey(it.chapter), it.page) }
                 val newCats = (categories + backup.categories).distinct().take(100)
                 val newMetadata = (backup.metadata + bookMeta)
@@ -1712,14 +1869,14 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                     }
                     throw e
                 }
-                shelf=newShelf; history=newHistory; marks=newMarks; categories=newCats; bookMeta=newMetadata
+                shelf=newShelf; history=newHistory;historySavedSnapshot=newHistory;historyDirty=false;historyRevision++; marks=newMarks; categories=newCats; bookMeta=newMetadata
                 dark=prefs.getBoolean("dark",dark); lens=prefs.getBoolean("lens",lens)
                 immersive=prefs.getBoolean("immersive",immersive); awake=prefs.getBoolean("awake",awake)
                 volume=prefs.getBoolean("volume",volume)
                 showPage=prefs.getBoolean("showPage",showPage); gap=prefs.getBoolean("gap",gap); flip=prefs.getBoolean("flip",flip)
                 mode=prefs.getInt("mode",mode); light=if(prefs.getInt("light",light)==2) 2 else 1; manual=prefs.getFloat("manual",manual)
                 endReadingSession()
-                incognito=prefs.getBoolean("incognito",incognito); autoBackup=prefs.getBoolean("autoBackup",autoBackup)
+                autoBackup=prefs.getBoolean("autoBackup",autoBackup)
                 refreshSearchPrivacy49()
                 wifiOnly=prefs.getBoolean("wifiOnly",wifiOnly); updateFrequency=prefs.getInt("updateFrequency",updateFrequency)
                 shelfSort=prefs.getInt("shelfSort",shelfSort).coerceIn(0,2)
@@ -1779,9 +1936,17 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     val dockSpot:Spot? get() {
         if(!ready)return null
         val online=readableOnlineIds()
-        return sessionDockSpot(history,incognito,sessionReadingSpot) { spot->
-            dockSpotEligible(spot,online,::offlineSpotReadable)
-        }
+        val eligible:(Spot)->Boolean={dockSpotEligible(it,online,::offlineSpotReadable)}
+        return if(incognito)sessionReadingSpot?.takeIf(eligible)
+            else latestReadingSpot50(history,dockResumeCleared50,eligible)
+    }
+
+    fun clearDockResume50(){
+        if(incognito){sessionReadingSpot=null;sessionReadingOffset=0;return}
+        dockResumeCleared50=true
+        prefs.edit().putBoolean("dockResumeCleared50",true).apply()
+        compactProgress50(keepLatest=false);flushHistory()
+        notify("已清除最近续读")
     }
 
     /** A collection tile uses only a real, current reading record. In private
@@ -1795,6 +1960,17 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
             ?:Spot(book,download.chapter,0,download.count)
         val offset=if(incognito && sessionReadingSpot==spot)sessionReadingOffset else null
         open(book,true,true,spot,targetOffset=offset,skipDetail=true)
+    }
+
+    fun openFavoriteSourceChoice50(book:Book){
+        open(book)
+        val pending=loading
+        scope.launch{
+            pending?.join()
+            if(screen==Screen.Detail&&sameOwnedBook(current,book)&&sheet.isBlank()&&!busy){
+                sheet="alternatives";findAlternatives(book)
+            }
+        }
     }
 
     fun openFavorite(book:Book) {
@@ -1847,13 +2023,21 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         if(actualReadingRequest==requestId)return
         actualReadingRequest=requestId
         actualReadingBook=current
+        if(!incognito&&!offlineOnly)readerSourceProof?.takeIf{ it.first==current.sid &&
+            chapterCacheSourceFingerprint(current)==it.second }?.let{ proof->
+                readerPageMetadata50.put(current,chapters[part],proof.second,pages)
+            }
         saveHistory(forceRecord=true)
     }
 
     fun saveHistory(lastVisiblePage: Int = pos,forceRecord:Boolean=false,terminalVisibleDecoded:Boolean=false) {
         if (screen!=Screen.Reader || actualReadingRequest!=requestId || actualReadingBook?.id!=current.id ||
             pages.isEmpty() || part !in chapters.indices) return
-        val spot = Spot(current, chapters[part], pos.coerceIn(pages.indices), pages.size)
+        // Clock corrections must never make a just-read item look older than
+        // a retained favorite. Ties retain the newly observed first entry.
+        val lastTime=history.maxOfOrNull{it.time}?.coerceAtMost(Long.MAX_VALUE-1)?:0L
+        val spot = Spot(current, chapters[part], pos.coerceIn(pages.indices), pages.size,
+            maxOf(System.currentTimeMillis(),lastTime+1L))
         fun samePosition(old:Spot?)=old!=null && sameOwnedBook(old.book,spot.book) &&
             chapterKey(old.chapter)==chapterKey(spot.chapter) && old.page==spot.page && old.total==spot.total
         if(incognito) {
@@ -1861,8 +2045,17 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
             sessionReadingOffset=scrollOffset.coerceAtLeast(0)
             return
         }
-        if(forceRecord || !samePosition(history.firstOrNull())) {
-            history = (listOf(spot) + history.filterNot { sameOwnedBook(it.book,current) }).take(100)
+        if(forceRecord || dockResumeCleared50 || !samePosition(history.firstOrNull())) {
+            val previous=history
+            val owners=progressOwners50()
+            history = compactReadingSpots50(listOf(spot)+previous.filterNot{sameOwnedBook(it.book,current)},owners)
+            // Offset only belongs to the current chapter of the sole transient
+            // item; never accrue per-chapter scroll history for browsing.
+            val removed=previous.filter{old->owners.none{sameOwnedBook(it,old.book)} &&
+                history.none{sameOwnedBook(it.book,old.book)&&chapterKey(it.chapter)==chapterKey(old.chapter)}}
+            retireTransientProgress50(removed)
+            dockResumeCleared50=false
+            storeReaderScrollFor(this,current.id,spot.chapter,spot.page,scrollOffset)
             historyDirty=true;historyRevision++
             // Bound writes even while continuously scrolling; only real page changes
             // change the history list. Serialization happens off the UI thread.
@@ -1873,7 +2066,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                     val snapshot=history
                     val json=withContext(Dispatchers.Default){gson.toJson(snapshot)}
                     if(revision==historyRevision && historyDirty) {
-                        prefs.edit().putString("recent",json).apply()
+                        prefs.edit().putString("recent",json).putBoolean("dockResumeCleared50",dockResumeCleared50).apply()
                         historySavedSnapshot=snapshot
                         historyDirty=false
                         scheduleBackup()
@@ -1889,7 +2082,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         if(!historyDirty && history==historySavedSnapshot)return
         // Explicit clear or lifecycle exit wins over any older background snapshot:
         // apply updates preference memory immediately; disk writes follow its order.
-        prefs.edit().putString("recent",gson.toJson(history)).apply()
+        prefs.edit().putString("recent",gson.toJson(history)).putBoolean("dockResumeCleared50",dockResumeCleared50).apply()
         historySavedSnapshot=history
         historyDirty=false
         scheduleBackup()
@@ -1899,31 +2092,6 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         historySaveJob?.cancel()
         historySaveJob=null
         if(ready)persistHistoryNow()
-    }
-
-    fun removeHistory(ids:Set<String>) {
-        if(ids.isEmpty()||importing)return
-        history=history.filterNot{it.book.id in ids}
-        historyDirty=true;historyRevision++
-        if(sessionReadingSpot?.book?.id?.let{it in ids}==true){
-            sessionReadingSpot=null
-            sessionReadingOffset=0
-        }
-        flushHistory()
-    }
-
-    fun clearHistory(){
-        if(importing)return
-        history=emptyList()
-        historyDirty=true;historyRevision++
-        sessionReadingSpot=null
-        sessionReadingOffset=0
-        // Reader disposal cannot rewrite history while history is being cleared;
-        // only a new, successfully decoded reading request may create a new record.
-        actualReadingRequest=-1
-        actualReadingBook=null
-        clearReaderScrollHistory(this)
-        flushHistory()
     }
 
     fun endReadingSession(){
@@ -1954,13 +2122,25 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         }
     }
 
-    /** Removing a favorite affects membership only; local media and history remain accessible. */
+    /** User-confirmed deletion also clears exactly owned offline cache folders
+     * and queued tasks. Local imports are handled separately, never deleted here. */
+    fun deleteFavorites50(ids:Set<String>){
+        val removed=shelf.filter{it.id in ids}
+        if(removed.isEmpty())return
+        removeFavorites(ids)
+        clearBookCaches(removed)
+        compactProgress50();flushHistory()
+        notify("已删除 ${removed.size} 部收藏")
+    }
+
+    /** Removing a favorite affects membership only; local media remains accessible. */
     fun removeFavorites(ids:Set<String>) {
         if(ids.isEmpty())return
         val removed=shelf.filter{it.id in ids}
         if(removed.isEmpty())return
         retainedLocalBooks=(removed.filter{it.local}+retainedLocalBooks).distinctBy{it.id}
         shelf=shelf.filterNot{it.id in ids}
+        compactProgress50();flushHistory()
         val books=shelf; val local=retainedLocalBooks
         scope.launch(writes+NonCancellable){
             // Write the two indices atomically. Otherwise process death between
@@ -2001,6 +2181,36 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         }
         return found.distinctBy{it.sid to it.url}.take(20)
     }
+    suspend fun favoriteCoverCandidates50(book:Book):List<Book>{
+        val candidates=providers.filter{it.active&&it.searchUsable}.take(24)
+        fun current(p:Provider)=providers.any{it.id==p.id&&it.active&&it.searchUsable&&it.rules==p.rules}
+        fun ranked(items:List<Book>)=items.mapNotNull(::normalizedComicBook).filter{b->
+            coverMatchRank50(book,b)<3&&b.cover.startsWith("/img?")&&
+                candidates.any{it.id==b.sid&&current(it)}&&
+                runCatching{Network.imageRequest(b.cover)}.isSuccess
+        }.distinctBy{it.sid to it.cover}.sortedWith(compareBy<Book>{coverMatchRank50(book,it)}
+            .thenBy{it.title}).take(60)
+        val found=mutableListOf<Book>()
+        found+=results+shelf+discoverySections.flatMap{it.books}
+        val query=book.title.trim().take(160)
+        if(query.isBlank())return emptyList()
+        withTimeoutOrNull(28_000L){
+            for(group in candidates.chunked(4)){
+                val batch=coroutineScope{
+                    group.map{p->async{
+                        if(!current(p))emptyList() else try{
+                            val rows=withTimeoutOrNull(6500L){network{SourceRouter.search(p,query,1)}}.orEmpty()
+                            if(current(p))rows.filter{it.sid==p.id}.take(40)else emptyList()
+                        }catch(e:CancellationException){throw e}
+                        catch(_:Exception){emptyList()}
+                    }}.awaitAll().flatten()
+                }
+                found+=batch
+            }
+        }
+        return ranked(found)
+    }
+
     fun addLinkedFavorite(book:Book):Boolean{
         if(canonicalFavoriteUrl(book.url)==null||normalizedComicBook(book)==null||
             providers.none{it.id==book.sid&&it.active&&it.readUsable}){notify("图源已失效，请重新识别");return false}
@@ -2016,7 +2226,9 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         shelf=listOf(book)+shelf
         keep("shelf",shelf)
         captureFavoriteCover49(this,book)
-        if(sameOwnedBook(current,book))rememberFavoriteCatalog49(book,oldFavoriteCatalog49(book,chapters))
+        if(sameOwnedBook(current,book)&&chapters.isNotEmpty()){
+            rememberFavoriteCatalog49(book,oldFavoriteCatalog49(book,chapters));noteCatalog(book,chapters)
+        }
         notify("已加入收藏")
     }
 
@@ -2095,7 +2307,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         if (screen != Screen.Reader && dest == Screen.Reader) applyReaderOverrides(this, current.id)
         sheet = ""
         screen = dest
-        if(ready) discovery.setHomeVisible(dest==Screen.Home)
+        if(ready) { if(dest==Screen.Home)discovery.healthChanged();discovery.setHomeVisible(dest==Screen.Home) }
         lastBack = 0
     }
 
@@ -2331,7 +2543,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         readerWindowRevision++
         readerRefreshRequestId=-1
         applyReaderOverrides(this,result.book.id)
-        notify("已智能切换至 ${result.provider.name}，原收藏与下载已保留")
+        notify("已智能切换至 ${result.provider.name}，原收藏与缓存已保留")
         return true
     }
 
@@ -2518,6 +2730,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
             scope.launch {
                 try {
                     val download = saved.find { sameOwnedBook(it.book,b) && chapterKey(it.chapter) == chapterKey(c) }
+                        ?.takeIf{row->withContext(Dispatchers.IO){readerSavedChapterIntact(files,row.folder,row.count)}}
                     var proof:Pair<String,String>?=null
                     val items =
                         b.pages
@@ -2528,7 +2741,8 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                                 proof=fingerprint?.let { b.sid to it }
                                 val temporary=rollingChapterCache(this@Library)
                                 val cached=if(!refresh && fingerprint!=null)
-                                    temporary.pages(b,c,fingerprint,allowPartial=!offlineOnly) else null
+                                    (if(!offlineOnly)readerPageMetadata50.get(b,c,fingerprint) else null)
+                                        ?:temporary.pages(b,c,fingerprint,allowPartial=!offlineOnly) else null
                                 cached ?: run {
                                     require(!offlineOnly) { "离线文件已删除" }
                                     suspend fun fresh():List<String> = fetchChapterForCache(b,c).also{
@@ -2547,6 +2761,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                                     // invalidate the old temporary cache after replacement metadata
                                     // has been confirmed; never delete permanent downloads.
                                     if(refresh && fingerprint!=null){
+                                        readerPageMetadata50.clear()
                                         try {
                                             temporary.invalidateMetadata(b,c,fingerprint)
                                             for(path in refreshedPaths)temporary.invalidateImage(path)
@@ -2774,13 +2989,16 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 "attempts" to h.attempts.map{a->a.copy(detail=auditText(a.detail,300),stages=redact(a.stages))})
         }
         val checks=providers.mapNotNull { p->sourceInfo[p.id]?.let { exportCheck(p.name,it) } }
+        val recommendationChecks=providers.map{p->mapOf("name" to auditText(p.name,100),
+            "result" to recommendationLabel50(p), "manuallyVerifiedAt" to
+                (recommendationProof50[p.id]?.takeIf{it.fingerprint==effectiveSourceFingerprint(p.rules)}?.checkedAt?:0L))}
         val archivedChecks=sourceHealthArchive.map{r->exportCheck(r.name,r.health)+
             mapOf("archivedAt" to r.archivedAt,"reason" to r.reason)}
         scope.launch {
             try {
                 withContext(Dispatchers.IO) {
                     requireNotNull(host.contentResolver.openOutputStream(uri,"wt")) { "无法创建报告文件" }.use {
-                        it.writer().use { w->gson.toJson(mapOf("imports" to imports,"checks" to checks,"archivedChecks" to archivedChecks),w) }
+                        it.writer().use { w->gson.toJson(mapOf("imports" to imports,"checks" to checks,"archivedChecks" to archivedChecks,"recommendations" to recommendationChecks),w) }
                     }
                 }
                 notify("已导出图源诊断报告")
@@ -3178,13 +3396,13 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                     val savedSnapshot = saved
                     withContext(writes+NonCancellable) {
                         check(prefs.edit().putString("saved",gson.toJson(savedSnapshot))
-                            .putString("downloadQueue",gson.toJson(queueSnapshot)).commit()) { "下载记录保存失败" }
+                            .putString("downloadQueue",gson.toJson(queueSnapshot)).commit()) { "缓存记录保存失败" }
                     }
                     downloadCommittedRevision = writing
                     if (downloadRevision == writing) break
                 }
             } catch(e:CancellationException) { throw e }
-            catch(e:Exception) { notify("下载记录保存失败，未删除原有文件，请检查存储空间") }
+            catch(e:Exception) { notify("缓存记录保存失败，未删除原有文件，请检查存储空间") }
         }
         return revision
     }
@@ -3212,10 +3430,10 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 queue.any { sameOwnedBook(it.book,b) && chapterKey(it.chapter)==chapterKey(c) }) null
             else DownloadTask(UUID.randomUUID().toString(),b,c,i)
         }
-        if (tasks.isEmpty()) { notify("所选章节已下载或在队列中"); return }
+        if (tasks.isEmpty()) { notify("所选章节已缓存或在队列中"); return }
         queue=queue+tasks
         saveQueue()
-        resumeDownloads()
+        resumeDownloads(resumePaused=false)
     }
 
     fun pauseDownloads() {
@@ -3226,16 +3444,18 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         progress=""
     }
 
-    fun resumeDownloads() {
-        if(resumeTransfer.awaitPrevious(scope,transfer,::resumeDownloads))return
+    fun resumeDownloads(resumePaused:Boolean=true) {
+        if(resumeTransfer.awaitPrevious(scope,transfer){resumeDownloads(resumePaused)})return
         if(wifiOnly && !wifiConnected(host)) {
             queue=queue.map { if(it.status=="下载中"||it.status=="等待") it.copy(status="已暂停") else it }
             saveQueue()
             notify("已暂停：请连接 Wi-Fi")
             return
         }
-        queue=queue.map { if(it.status=="已暂停") it.copy(status="等待",error="") else it }
-        saveQueue()
+        if(resumePaused){
+            queue=queue.map { if(it.status=="已暂停") it.copy(status="等待",error="") else it }
+            saveQueue()
+        }
         if(queue.none { it.status=="等待" }) return
         transfer=scope.launch {
             // Cancel blocking tracked requests immediately if the user-required Wi-Fi disappears.
@@ -3266,7 +3486,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                         var completed=withContext(Dispatchers.IO) {
                             // URL order changes invalidate the partial chapter safely.
                             if(job.urls!=urls && dir.exists()) dir.deleteRecursively()
-                            check(dir.isDirectory || dir.mkdir()) { "无法创建下载目录" }
+                            check(dir.isDirectory || dir.mkdir()) { "无法创建缓存目录" }
                             var n=0
                             while(n<urls.size && File(dir,"$n").isFile && File(dir,"$n").length()>0) n++
                             n
@@ -3305,7 +3525,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                             // Keep completed files recoverable: resume sees them and re-commits without re-downloading.
                             saved=saved.filterNot { it.folder==id }
                             if (queue.none { it.id==id }) queue=queue+job.copy(
-                                status="失败",error="下载记录保存失败",urls=urls,completed=urls.size,total=urls.size)
+                                status="失败",error="缓存记录保存失败",urls=urls,completed=urls.size,total=urls.size)
                             saveQueue()
                         }
                     } catch(e:CancellationException) {
@@ -3329,7 +3549,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                         updateTask(id) { it.copy(status="失败",error=e.message.orEmpty().take(150)) }
                     }
                 }
-                if(queue.isEmpty()) notify("离线下载完成")
+                if(queue.isEmpty()) notify("离线缓存完成")
             } finally {
                 wifiGuard.cancel()
                 transferTaskId=null
@@ -3338,10 +3558,63 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         }
     }
 
-    fun retryDownload(id: String) {
-        if(queue.none { it.id==id && it.status in setOf("失败","已暂停") }) return
-        updateTask(id) { it.copy(status="等待",error="") }
-        resumeDownloads()
+    fun retryDownload(id: String) = retryDownloads50(setOf(id))
+
+    internal fun retryDownloads50(ids:Set<String>) {
+        if(queue.none { it.id in ids && it.status in setOf("失败","已暂停") }) return
+        queue=queue.map{if(it.id in ids && it.status in setOf("失败","已暂停"))
+            it.copy(status="等待",error="") else it}
+        saveQueue()
+        resumeDownloads(resumePaused=false)
+    }
+
+    /** Remove only caches/tasks owned by the explicit work(s) and requested
+     * chapter keys. Publish the removal before the previous writer can resume;
+     * wait for it to leave its IO region and commit both queue+saved metadata
+     * before deleting private UUID directories. Local import files are never
+     * addressed by this operation. */
+    fun clearBookCaches(books:List<Book>,chapterKeys:Set<String>?=null) {
+        val owners=books.filter{!it.local&&it.sid.isNotBlank()&&it.pages==null}
+        if(owners.isEmpty())return
+        fun matches(book:Book,chapter:Chapter)=owners.any{sameOwnedBook(it,book)} &&
+            (chapterKeys==null||chapterKey(chapter) in chapterKeys)
+        val removing=saved.filter{matches(it.book,it.chapter)}
+        val tasks=queue.filter{matches(it.book,it.chapter)}
+        if(removing.isEmpty()&&tasks.isEmpty())return
+        val taskIds=tasks.map{it.id}.toSet()
+        val running=transfer?.takeIf{transferTaskId in taskIds}
+        val shouldContinue=running?.isActive==true
+        // State mutation precedes join; cancellation reconciliation cannot
+        // reinsert an intentionally removed task. Other work stays queued.
+        running?.cancel()
+        saved=saved-removing.toSet()
+        queue=queue.filterNot{it.id in taskIds}
+        val revision=saveQueue()
+        if(shouldContinue)resumeDownloads(resumePaused=false)
+        scope.launch{
+            running?.join()
+            if(awaitDownloadWrite(revision)){
+                val folders=(removing.map{it.folder}+taskIds).distinct().filter{folder->
+                    folder.matches(Regex("[a-f0-9-]{36}"))&&saved.none{it.folder==folder}&&queue.none{it.id==folder}
+                }
+                withContext(Dispatchers.IO){
+                    val base=files.canonicalFile
+                    folders.forEach{folder->
+                        val target=File(base,folder).canonicalFile
+                        if(target.parentFile==base&&target.name==folder)target.deleteRecursively()
+                    }
+                }
+            }else{
+                // No file deletion if the transaction could not be stored.
+                saved=saved+removing.filter{r->saved.none{sameOwnedBook(it.book,r.book)&&chapterKey(it.chapter)==chapterKey(r.chapter)}}
+                queue=queue+tasks.filter{t->queue.none{it.id==t.id||
+                    (sameOwnedBook(it.book,t.book)&&chapterKey(it.chapter)==chapterKey(t.chapter))} &&
+                    saved.none{sameOwnedBook(it.book,t.book)&&chapterKey(it.chapter)==chapterKey(t.chapter)}
+                }.map{it.copy(status="已暂停")}
+                saveQueue()
+                notify("缓存记录保存失败，原文件仍保留")
+            }
+        }
     }
 
     fun removeDownload(id: String) {
@@ -3351,7 +3624,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         running?.cancel()
         queue=queue.filterNot { it.id==id }
         val revision=saveQueue()
-        if(wasActive)resumeDownloads()
+        if(wasActive)resumeDownloads(resumePaused=false)
         scope.launch {
             running?.join()
             if (awaitDownloadWrite(revision)) {

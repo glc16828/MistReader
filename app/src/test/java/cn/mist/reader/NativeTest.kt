@@ -14,6 +14,14 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
 class RulesTest {
+    @Test fun native50ExplicitDictionaryProjection() {
+        val response=Rules.root("""{"catalog":{"c1":{"title":"示例","url":"/one"}}}""")
+        val rule="""@pipe:{"select":"$.catalog","steps":[{"op":"entries"}]}"""
+        val row=Rules.values(response,rule,true).single()
+        assertEquals("c1",Rules.value(row,"$.key"))
+        assertEquals("/one",Rules.value(row,"$.value.url"))
+    }
+
     @Test fun native49CompoundSelectorAndPipelineFixture() {
         val root=Rules.root("""{"rows":[{"label":"A","visible":true,"rank":1},{"label":"B","visible":false,"rank":3}]}""")
         assertEquals("A",Rules.value(root,"$.rows[?(@.visible == true && @.rank >= 1)].label"))
@@ -220,12 +228,17 @@ class NativeTest {
     }
 
     @Test
-    fun collectionCoverLongPressRemovalKeepsHistory() {
+    fun collectionCoverLongPressDeletionKeepsLatestProgressAndRemovesOwnedCache() {
         ui.waitUntil(12000) { ui.activity.lib.ready }
-        val book = stories.first().copy(id="test-collection",title="收藏封面测试",local=true)
+        val book = Book("test-collection","收藏封面测试",sid="fixture-source",url="https://fixture.invalid/work")
         ui.runOnIdle {
-            ui.activity.lib.shelf=listOf(book)
-            ui.activity.lib.history=listOf(Spot(book,Chapter("全一话"),0,4))
+            val l=ui.activity.lib
+            l.shelf=listOf(book)
+            l.history=listOf(Spot(book,Chapter("全一话"),0,4))
+            val folder=java.util.UUID.randomUUID().toString()
+            File(l.files,folder).mkdirs()
+            File(l.files,folder+"/0").writeText("fixture")
+            l.saved=listOf(Saved(book,Chapter("全一话"),folder,1,7,0))
             ui.activity.lib.go(Screen.Shelf)
         }
         ui.onNodeWithText(book.title).assertExists()
@@ -235,13 +248,15 @@ class NativeTest {
         ui.onNodeWithText("更多",substring=false).performClick()
         ui.onNodeWithText("更换封面").assertExists()
         ui.onNodeWithText("作品详情").assertExists()
-        ui.onNodeWithContentDescription("关闭").performClick()
-        ui.onNodeWithText("移出收藏",substring=false).performClick()
-        ui.onNodeWithText("移出 1 部收藏？").assertExists()
-        ui.onNodeWithText("确认移出").performClick()
+        ui.onNodeWithContentDescription("关闭快捷菜单").performClick()
+        ui.waitForIdle()
+        ui.onNodeWithText("删除",substring=false).performClick()
+        ui.onNodeWithText("删除 1 部收藏？").assertExists()
+        ui.onNodeWithText("确认删除").performClick()
         ui.runOnIdle {
             assertTrue(ui.activity.lib.shelf.none{it.id==book.id})
             assertTrue(ui.activity.lib.history.any{it.book.id==book.id})
+            assertTrue(ui.activity.lib.saved.none{sameOwnedBook(it.book,book)})
         }
         shot("collection")
     }
@@ -260,8 +275,8 @@ class NativeTest {
         ui.runOnIdle { ui.activity.lib.back() }
         ui.onNodeWithText("设置").performClick()
         ui.onNodeWithText("属于你的雾漫").assertDoesNotExist()
-        // A compact navigation root: five entries, no global controls or duplicate source page.
-        listOf("外观设置","阅读设置","存储空间","备份恢复","关于雾漫").forEach{
+        // A compact navigation root: six entries, source preferences separated from reader controls.
+        listOf("外观设置","阅读设置","图源设置","存储空间","备份恢复","关于雾漫").forEach{
             ui.onNodeWithText(it,substring=false).assertExists()
         }
         ui.onNodeWithText("图源与诊断").assertDoesNotExist()
@@ -273,6 +288,7 @@ class NativeTest {
         shot("settings")
         ui.runOnIdle {
             assertEquals(1,ui.activity.appearance.theme)
+            assertFalse(ui.activity.appearance.pureBlack)
             assertEquals(PaletteCover,ui.activity.appearance.palette)
             assertTrue(ui.activity.lib.touch)
             assertFalse(ui.activity.lib.reduceMotionPreference)
@@ -292,6 +308,11 @@ class NativeTest {
         ui.onNodeWithText("主题模式").performClick()
         ui.onAllNodesWithText("深色",substring=false).onLast().performClick()
         ui.runOnIdle { assertTrue(ui.activity.lib.dark) }
+        ui.onNodeWithText("纯黑背景").performClick()
+        ui.runOnIdle {
+            assertTrue(ui.activity.appearance.pureBlack)
+            assertEquals(androidx.compose.ui.graphics.Color.Black,ui.activity.appearance.pageBackground(true))
+        }
         shot("appearance-dark")
         ui.onNodeWithText("主题模式").performClick()
         ui.onAllNodesWithText("浅色",substring=false).onLast().performClick()
@@ -304,6 +325,8 @@ class NativeTest {
         ui.runOnIdle {
             assertEquals(PaletteDefault, ui.activity.appearance.palette)
             assertFalse(ui.activity.lib.dark)
+            assertTrue(ui.activity.appearance.pureBlack)
+            assertEquals(androidx.compose.ui.graphics.Color(0xfff8f8f8),ui.activity.appearance.pageBackground(false))
             assertEquals(androidx.compose.ui.graphics.Color(0xff242424), ui.activity.appearance.primary(false))
         }
         ui.onNodeWithContentDescription("返回设置").performClick()
@@ -315,9 +338,18 @@ class NativeTest {
         ui.onNodeWithText("阅读方式").assertExists()
         ui.onNodeWithText("阅读背景").assertExists()
         ui.onNodeWithText("屏幕方向").assertExists()
-        ui.onNodeWithText("智能校验").assertExists()
-        ui.runOnIdle { assertTrue(ui.activity.lib.smartSourceValidation) }
+        ui.onNodeWithText("智能校验").assertDoesNotExist()
+        ui.onNodeWithText("智能换源").assertDoesNotExist()
+        ui.onNodeWithText("不保存历史").assertDoesNotExist()
         ui.onNodeWithText("阅读亮度").assertDoesNotExist()
+        ui.onNodeWithContentDescription("返回设置").performClick()
+        ui.onNodeWithText("图源设置").performClick()
+        ui.onNodeWithText("智能校验").assertExists()
+        ui.onNodeWithText("智能换源").assertExists()
+        ui.runOnIdle {
+            assertTrue(ui.activity.lib.smartSourceValidation)
+            assertTrue(ui.activity.lib.readerSmartSwitch)
+        }
         ui.onNodeWithContentDescription("返回设置").performClick()
         repeat(2) {
             ui.onNodeWithText("图源").performClick()
@@ -329,7 +361,7 @@ class NativeTest {
         }
         ui.onNodeWithText("关于雾漫").performClick()
         ui.onNodeWithText("雾漫",substring=false).assertExists()
-        ui.onNodeWithText("检查更新").assertIsNotEnabled()
+        ui.onNodeWithText("检查更新").assertIsEnabled()
         ui.onNodeWithText("项目地址").assertExists()
         ui.onNodeWithText("开源许可").assertExists()
         ui.onNodeWithText("导出诊断报告").assertExists()
@@ -371,7 +403,7 @@ class NativeTest {
         ui.onNodeWithContentDescription("关闭").performClick()
         ui.onNodeWithText("方式").assertDoesNotExist()
         ui.onNodeWithText("背景").assertDoesNotExist()
-        ui.onNodeWithContentDescription("下载").assertExists()
+        ui.onNodeWithContentDescription("缓存").assertExists()
         // Settings opens the shared global reading settings directly.
         ui.onNodeWithContentDescription("设置").performClick()
         ui.onNodeWithText("阅读设置").assertExists()
@@ -459,15 +491,16 @@ class NativeTest {
     }
 
     @Test
-    fun historyReaderBackRestoresOnlyHistoryAndHome() {
+    fun favoriteReaderBackRestoresOnlyShelfAndHome() {
         ui.waitUntil(12000){ui.activity.lib.ready}
         val book=stories.first().copy(id="history-handoff-35",title="历史返回测试",local=true)
         ui.runOnIdle {
             val lib=ui.activity.lib
             lib.history=listOf(Spot(book,Chapter("全一话"),1,4))
-            lib.go(Screen.History)
+            lib.shelf=listOf(book)
+            lib.go(Screen.Shelf)
         }
-        ui.onNodeWithText("历史").assertExists()
+        ui.onAllNodesWithText("收藏").assertCountEquals(2)
         ui.onNodeWithText(book.title).performClick()
         ui.waitUntil(12000){
             val lib=ui.activity.lib
@@ -475,11 +508,11 @@ class NativeTest {
         }
         ui.onNodeWithContentDescription("阅读进度").assertExists()
         ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
-        ui.onNodeWithText("历史").assertExists()
+        ui.onAllNodesWithText("收藏").assertCountEquals(2)
         ui.onNodeWithText(book.title).assertExists()
         ui.onNodeWithContentDescription("阅读进度").assertDoesNotExist()
         ui.runOnIdle {
-            assertEquals(Screen.History,ui.activity.lib.screen)
+            assertEquals(Screen.Shelf,ui.activity.lib.screen)
             ui.activity.onBackPressedDispatcher.onBackPressed()
         }
         ui.onAllNodesWithText("推荐").assertCountEquals(2)

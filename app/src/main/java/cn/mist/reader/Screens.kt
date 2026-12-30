@@ -303,11 +303,10 @@ fun Header(l: Library, title: String) {
         "推荐","首页"->Screen.Home
         "收藏","书架"->Screen.Shelf
         "发现"->Screen.Discover
-        "历史"->Screen.History
         "设置"->Screen.Settings
         "搜索"->Screen.Search
         "图源"->Screen.Sources
-        "离线下载"->Screen.Downloads
+        "离线缓存"->Screen.Downloads
         else->l.screen
     }
     Row(
@@ -325,8 +324,8 @@ fun Header(l: Library, title: String) {
             letterSpacing = (-1.1).sp,
         )
         if(page==Screen.Shelf){
-            Bubble(Icons.Rounded.History,"阅读历史"){l.go(Screen.History)}
-            HeaderMenu49(Icons.Rounded.Sort,"收藏排序"){
+            HeaderMenu49(Icons.Rounded.KeyboardArrowDown,"收藏排序",
+                display=listOf("最近收藏","最近阅读","漫画名称")[l.shelfSort],tag="shelf-category-menu"){
                 listOf("最近收藏","最近阅读","漫画名称").mapIndexed{i,title->
                     GlassMenuAction(title,Icons.Rounded.Sort,selected=i==l.shelfSort){l.changeShelfSort(i)}
                 }
@@ -339,7 +338,6 @@ fun Header(l: Library, title: String) {
         if (page == Screen.Discover) {
             Bubble(Icons.Rounded.Layers, "图源") { l.go(Screen.Sources) }
         }
-        if (page == Screen.History && l.history.isNotEmpty()) Link("清空") { l.sheet = "history" }
     }
 }
 
@@ -738,7 +736,8 @@ fun Shelf(l: Library,onSelectionModeChanged:(Boolean)->Unit={}) {
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
     var removing by remember{mutableStateOf(false)}
     var editingCover by remember{mutableStateOf<Book?>(null)}
-    var shelfMore by remember{mutableStateOf<Book?>(null)}
+    val shelfMenu=LocalGlassMenu.current
+    var moreAnchor by remember{mutableStateOf(Rect.Zero)}
     var pendingCover by remember { mutableStateOf<Book?>(null) }
     var showUpdateFailures by remember{mutableStateOf(false)}
     val pickCover=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){uri->
@@ -752,7 +751,7 @@ fun Shelf(l: Library,onSelectionModeChanged:(Boolean)->Unit={}) {
         SideEffect{onSelectionModeChanged(selecting)}
         DisposableEffect(Unit){onDispose{onSelectionModeChanged(false)}}
     }
-    BackHandler(!preview&&l.screen==Screen.Shelf&&selecting&&!removing&&editingCover==null&&shelfMore==null){
+    BackHandler(!preview&&l.screen==Screen.Shelf&&selecting&&!removing&&editingCover==null&&shelfMenu?.entry==null){
         selected=emptySet()
     }
     fun touchFeedback(long:Boolean=false){
@@ -848,17 +847,32 @@ fun Shelf(l: Library,onSelectionModeChanged:(Boolean)->Unit={}) {
             Row(Modifier.fillMaxWidth().padding(horizontal=7.dp,vertical=7.dp),
                 verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(3.dp)){
                 val all=validSelection.size==books.size
-                ShelfAction(Icons.Rounded.SelectAll,if(all)"取消全选" else "全选",Modifier.weight(1f)){
+                ShelfAction(if(all)Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,if(all)"取消全选" else "全选",Modifier.weight(1f)){
                     touchFeedback(true);selected=if(all)emptySet() else books.map{it.id}.toSet()
                 }
                 ShelfAction(Icons.Rounded.Refresh,"检查更新",Modifier.weight(1f),enabled=!l.updating){
                     touchFeedback();l.updateShelf(validSelection)
                 }
-                if(validSelection.size==1)ShelfAction(Icons.Rounded.MoreHoriz,"更多",Modifier.weight(1f)){
-                    touchFeedback();shelfMore=books.firstOrNull{it.id in validSelection}
-                }
-                ShelfAction(Icons.Rounded.DeleteOutline,"移出收藏",Modifier.weight(1f),destructive=true){
+                ShelfAction(Icons.Rounded.DeleteOutline,"删除",Modifier.weight(1f),destructive=true){
                     touchFeedback();removing=true
+                }
+                ShelfAction(Icons.Rounded.MoreHoriz,"更多",Modifier.weight(1f).onGloballyPositioned{
+                    moreAnchor=it.boundsInRoot()
+                }){
+                    touchFeedback()
+                    val selectedBooks=books.filter{it.id in validSelection}
+                    val single=selectedBooks.singleOrNull()
+                    val actions=if(single!=null)listOf(
+                        GlassMenuAction("作品详情",Icons.Rounded.Info){selected=emptySet();l.open(single)},
+                        GlassMenuAction("更换封面",Icons.Rounded.Image){editingCover=single},
+                        GlassMenuAction("换源",Icons.Rounded.Layers){selected=emptySet();l.openFavoriteSourceChoice50(single)}
+                    )else listOf(
+                        GlassMenuAction("反选",Icons.Rounded.SwapHoriz){selected=books.map{it.id}.toSet()-validSelection},
+                        GlassMenuAction("清除更新提醒",Icons.Rounded.NotificationsOff){
+                            l.clearShelfUpdateReminders50(validSelection)
+                        }
+                    )
+                    shelfMenu?.show(moreAnchor,"",actions,compact=true,tag="shelf-batch-more")
                 }
             }
         }
@@ -873,89 +887,96 @@ fun Shelf(l: Library,onSelectionModeChanged:(Boolean)->Unit={}) {
             item{Hint("收藏与已有进度已保留。可在作品详情中更换图源，或下拉重新检查。")}
         }
     }
-    if(removing&&selecting&&!preview)Panel("移出 ${validSelection.size} 部收藏？",{removing=false},footer={
+    if(removing&&selecting&&!preview)Panel("删除 ${validSelection.size} 部收藏？",{removing=false},centered=true,footer={
         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End){
             Link("取消"){removing=false}
             TextButton(onClick={
                 haptic(l,MistHaptic.Warning)
-                l.removeFavorites(validSelection)
-                l.notify("已移出 ${validSelection.size} 部收藏")
+                l.deleteFavorites50(validSelection)
                 removing=false;selected=emptySet()
-            }){Text("确认移出",color=MaterialTheme.colorScheme.error)}
+            }){Text("确认删除",color=MaterialTheme.colorScheme.error)}
         }
     }){
-        Text("仅移出收藏列表，阅读历史、下载章节及本地漫画都会保留。",
-            color=mute,fontSize=14.sp,lineHeight=21.sp,modifier=Modifier.padding(vertical=14.dp))
-    }
-    shelfMore?.takeIf{!preview}?.let{b->
-        Panel("收藏操作",{shelfMore=null}){
-            TileRow("作品详情","查看简介和完整目录",Icons.Rounded.Info){shelfMore=null;selected=emptySet();l.open(b)}
-            TileRow("更换封面","选择喜欢的封面图片",Icons.Rounded.Image){shelfMore=null;editingCover=b}
-        }
+        Text("此操作将同时删除这些作品已主动缓存的章节及缓存任务。本地原文件和应用内导入的漫画副本不会删除。",
+            color=mute,fontSize=14.sp,lineHeight=21.sp,modifier=Modifier.padding(vertical=12.dp))
     }
     editingCover?.takeIf{!preview}?.let{b->
-        Panel("更换封面",{editingCover=null}){
-            TileRow("选择本地图片","仅保存在本机，不上传",Icons.Rounded.Image){
-                editingCover=null;pendingCover=b;pickCover.launch(arrayOf("image/*"))
-            }
-            if(customCoverFile(l,b.id)!=null)TileRow("恢复原封面","移除自定义封面",Icons.Rounded.Restore){
-                resetShelfCover(l,b.id);editingCover=null
-            }
-        }
+        FavoriteCoverPicker50(l,b,{editingCover=null},{
+            editingCover=null;pendingCover=b;pickCover.launch(arrayOf("image/*"))
+        })
     }
 }
 
 @Composable
 private fun ShelfAction(icon:androidx.compose.ui.graphics.vector.ImageVector,label:String,mod:Modifier=Modifier,
                         enabled:Boolean=true,destructive:Boolean=false,action:()->Unit){
-    val ink=if(!enabled)mute.copy(.48f) else if(destructive)MaterialTheme.colorScheme.error else accent
-    Column(mod.heightIn(min=53.dp).clip(RoundedCornerShape(20.dp)).clickable(enabled=enabled,onClick=action)
-        .padding(horizontal=2.dp,vertical=7.dp),horizontalAlignment=Alignment.CenterHorizontally,
+    val ink=if(!enabled)mute.copy(.6f) else if(destructive)MaterialTheme.colorScheme.error else LocalContentColor.current
+    Column(mod.heightIn(min=53.dp).clip(RoundedCornerShape(14.dp)).clickable(enabled=enabled,role=Role.Button,onClick=action)
+        .padding(horizontal=2.dp,vertical=9.dp),horizontalAlignment=Alignment.CenterHorizontally,
         verticalArrangement=Arrangement.spacedBy(3.dp)){
-        Icon(icon,null,tint=ink,modifier=Modifier.size(23.dp))
-        Text(label,fontSize=11.sp,maxLines=1,color=ink,fontWeight=FontWeight.Medium)
+        Icon(icon,null,tint=ink,modifier=Modifier.size(21.dp))
+        Text(label,fontSize=11.sp,maxLines=1,overflow=TextOverflow.Ellipsis,color=ink)
     }
 }
 
+/** Explicit, source-independent cover selection; one search only when opened. */
 @Composable
-fun History(l: Library) {
-    Column {
-        Header(l, "历史")
-        val entries=l.history.filter{realBook(it.book)}
-        if (entries.isEmpty()) Box(inset) { Hint("还没有阅读记录") }
-        LazyColumn(
-            contentPadding = PaddingValues(start = 19.dp, end = 19.dp, bottom = 185.dp),
-            verticalArrangement = Arrangement.spacedBy(9.dp),
-        ) {
-            items(entries, key = { it.book.id }) { r ->
-                val morphKey=coverKey(r.book,"history")
-                val route=LocalCoverRoute.current
-                Row(
-                    Modifier.fillMaxWidth()
-                        .clip(rounded)
-                        .background(card)
-                        .clickable { route?.select(morphKey,r.book);l.openFromSpot(r) }
-                        .padding(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Cover(l, r.book, Modifier.size(54.dp, 72.dp).clip(RoundedCornerShape(11.dp)),morphKey)
-                    Column(Modifier.weight(1f)) {
-                        Line(r.book.title, true)
-                        Small("${r.chapter.name} · ${r.page+1} / ${r.total} 页")
-                        if (r.time > 0)
-                            Small(
-                                java.text
-                                    .SimpleDateFormat("MM/dd HH:mm", java.util.Locale.CHINA)
-                                    .format(java.util.Date(r.time))
-                            )
+private fun FavoriteCoverPicker50(l:Library,book:Book,close:()->Unit,pickLocal:()->Unit){
+    var candidates by remember(book){mutableStateOf<List<Book>>(emptyList())}
+    var selected by remember(book){mutableStateOf<Book?>(null)}
+    var loading by remember(book){mutableStateOf(true)}
+    var error by remember(book){mutableStateOf("")}
+    var saving by remember(book){mutableStateOf(false)}
+    val scope=rememberCoroutineScope()
+    LaunchedEffect(book){
+        try{candidates=l.favoriteCoverCandidates50(book)}
+        catch(e:CancellationException){throw e}
+        catch(_:Exception){error="封面搜索失败，可重新打开或选择本地图片。"}
+        finally{loading=false}
+    }
+    Panel("更换封面",close,centered=true,scrollBody=false,footer={
+        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,
+            verticalAlignment=Alignment.CenterVertically){
+            Link("本地图片",pickLocal)
+            Button(enabled=selected!=null&&!saving,onClick={
+                val chosen=selected ?: return@Button
+                saving=true
+                scope.launch{
+                    try{if(changeShelfCoverFromSource50(l,book,chosen))close()}
+                    finally{saving=false}
+                }
+            }){Text("应用封面")}
+        }
+    }){
+        Text(book.title,fontSize=15.sp,fontWeight=FontWeight.SemiBold,maxLines=1,overflow=TextOverflow.Ellipsis)
+        Text("仅更换封面，阅读图源与进度不变。请核对作品和作者。",fontSize=12.sp,color=mute)
+        if(loading||saving)LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical=5.dp))
+        if(error.isNotBlank())Hint(error)
+        else if(!loading&&candidates.isEmpty())Hint("未找到可匹配封面，可选择本地图片。")
+        if(candidates.isNotEmpty())LazyVerticalGrid(columns=GridCells.Fixed(2),
+            modifier=Modifier.fillMaxWidth().heightIn(max=375.dp),
+            horizontalArrangement=Arrangement.spacedBy(9.dp),
+            verticalArrangement=Arrangement.spacedBy(9.dp)){
+            items(candidates,key={it.sid+"|"+it.cover}){candidate->
+                val checked=selected==candidate
+                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                    .clickable(enabled=!saving){haptic(l);selected=candidate}
+                    .padding(4.dp),verticalArrangement=Arrangement.spacedBy(3.dp)){
+                    Box(Modifier.fillMaxWidth().aspectRatio(.76f).clip(RoundedCornerShape(10.dp))
+                        .border(if(checked)2.dp else 0.dp,if(checked)accent else Color.Transparent,RoundedCornerShape(10.dp))){
+                        AsyncImage(request(l,candidate.cover,allowRollingCache=false),candidate.title,
+                            imageLoader=l.host.images,modifier=Modifier.fillMaxSize(),contentScale=ContentScale.Crop)
+                        if(checked)Icon(Icons.Rounded.CheckCircle,"已选择",tint=accent,
+                            modifier=Modifier.align(Alignment.TopEnd).padding(5.dp).size(26.dp).background(card,CircleShape))
                     }
-                    Tool(Icons.Rounded.Close, "删除记录") {
-                        l.removeHistory(setOf(r.book.id))
-                    }
+                    Text(candidate.title,maxLines=2,overflow=TextOverflow.Ellipsis,fontSize=12.sp)
+                    Small(candidate.source.ifBlank{"图源"}+" · "+candidate.author.ifBlank{"作者未知"})
+                    Text(if(coverMatchRank50(book,candidate)==0)"标题作者一致" else "请核对作品",
+                        color=mute,fontSize=10.sp,maxLines=1)
                 }
             }
         }
+        if(customCoverFile(l,book.id)!=null)Link("恢复原封面"){resetShelfCover(l,book.id);close()}
     }
 }
 
@@ -1094,9 +1115,9 @@ fun Search(l: Library) {
 @Composable
 fun Downloads(l: Library) {
     Column {
-        Header(l,"离线下载")
+        Header(l,"离线缓存")
         Column(inset){
-            Option("仅 Wi-Fi 下载",l.wifiOnly,"暂停后可继续下载",l::changeWifiOnly)
+            Option("仅 Wi-Fi 缓存",l.wifiOnly,"暂停后可继续缓存",l::changeWifiOnly)
             if(l.queue.isNotEmpty()){
                 Row(verticalAlignment=Alignment.CenterVertically){
                     Heading("任务队列 · ${l.queue.size}",Modifier.weight(1f))
@@ -1109,9 +1130,9 @@ fun Downloads(l: Library) {
                     Glass(Modifier.fillMaxWidth(),radius=22.dp,panel=true){
                         Column(Modifier.fillMaxWidth().padding(14.dp)){
                         Line(task.book.title+" · "+task.chapter.name,true)
-                        Small("${task.status} · ${task.completed}/${task.total} 页")
+                        Small("${cacheStatus50(task.status)} · ${task.completed}/${task.total} 页")
                         if(task.total>0)LinearProgressIndicator(progress={ (task.completed.toFloat()/task.total).coerceIn(0f,1f) },modifier=Modifier.fillMaxWidth().padding(top=7.dp))
-                        if(task.error.isNotBlank())Hint(task.error)
+                        if(task.error.isNotBlank())Hint(task.error.replace("下载","缓存"))
                         Row{
                             if(task.status=="失败"||task.status=="已暂停")Link("重试"){l.retryDownload(task.id)}
                             Link("移除任务"){l.removeDownload(task.id)}
@@ -1121,11 +1142,11 @@ fun Downloads(l: Library) {
                 }
                 item{
                     Row(verticalAlignment=Alignment.CenterVertically){
-                        Heading("已保存",Modifier.weight(1f))
+                        Heading("已缓存",Modifier.weight(1f))
                         Small("${l.saved.size} 话 · ${l.saved.sumOf{it.bytes}/1048576} MB")
                         if(l.saved.isNotEmpty())Link("清空"){l.sheet="clearSaved"}
                     }
-                    if(l.saved.isEmpty())Hint("从作品详情选择要下载的章节。")
+                    if(l.saved.isEmpty())Hint("从作品详情选择要缓存的章节。")
                 }
                 items(l.saved,key={it.folder}){saved->
                     Glass(Modifier.fillMaxWidth(),radius=22.dp,panel=true){
@@ -1156,6 +1177,12 @@ fun Dialogs(l: Library) {
     when (val sheet = l.sheet) {
         "" -> Unit
         "link-favorite"->LinkedFavoritePanel(l,close)
+        "clear-dock-resume"->Panel("清除最近续读？",close,centered=true,footer={
+            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End){
+                Link("取消",close)
+                Button(onClick={l.clearDockResume50();close()}){Text("清除")}
+            }
+        }){Text("仅清除 Dock 中的最近阅读，收藏进度与已缓存内容将保留。",fontSize=14.sp,color=mute)}
         "import" ->
             Panel("本地导入", close) {
                 TileRow("导入漫画文件", "ZIP、CBZ、PDF 或图片 EPUB", Icons.Rounded.FolderOpen) {
@@ -1182,16 +1209,14 @@ fun Dialogs(l: Library) {
                 item{Hint("移出收藏不删除本地副本，打开作品详情即可重新收藏或单独删除副本。")}
             }
         }
-        "history",
         "clearSources",
         "clearSaved",
         "local",
         "cache" -> {
             val msg =
                 when (sheet) {
-                    "history" -> "清空历史和续读进度？"
-                    "clearSources" -> "移除全部图源？已下载的章节将保留。"
-                    "clearSaved" -> "删除所有已下载的章节？"
+                    "clearSources" -> "移除全部图源？已缓存的章节将保留。"
+                    "clearSaved" -> "删除所有已缓存的章节？"
                     "local" -> "移除本地副本和书签？原文件将保留。"
                     else -> "清理临时图片缓存？"
                 }
@@ -1202,7 +1227,6 @@ fun Dialogs(l: Library) {
                     Link("确定") {
                         close()
                         when (sheet) {
-                            "history" -> l.clearHistory()
                             "clearSources" -> l.persistSources(emptyList())
                             "clearSaved" -> l.erase(l.saved)
                             "local" -> l.deleteLocalCopy()
@@ -1242,7 +1266,7 @@ private fun LinkedFavoritePanel(l:Library,close:()->Unit){
     var matches by remember{mutableStateOf<List<Book>>(emptyList())}
     var selected by remember{mutableStateOf<Book?>(null)}
     val scope=rememberCoroutineScope()
-    Panel("链接收藏",close,scrollBody=false){
+    Panel("链接收藏",close,centered=true,scrollBody=false){
       LazyColumn {
        item {
         OutlinedTextField(address,{address=it;matches=emptyList();selected=null;problem=""},enabled=!busy,
@@ -1287,18 +1311,19 @@ private fun PageBody(l:Library,page:Screen,onSelectionModeChanged:(Boolean)->Uni
         Screen.Home->Home(l)
         Screen.Shelf->Shelf(l,onSelectionModeChanged)
         Screen.Discover->Discover(l) // retained only for legacy route/data compatibility
-        Screen.History->History(l)
         Screen.Settings->Settings(l,onSelectionModeChanged)
         Screen.Search->Search(l)
         Screen.Sources->Sources(l,onSelectionModeChanged)
+        Screen.SourceBrowse->SourceBrowseScreen(l)
         Screen.Downloads->Downloads(l)
+        Screen.Cache->CacheManagementScreen50(l)
         Screen.Detail->Detail(l)
         else->Unit
     }
 }
 
 /** These management route names remain part of the published navigation API. */
-internal fun isDirectManagementScreen(screen:Screen)=screen==Screen.Settings||screen==Screen.Sources
+internal fun isDirectManagementScreen(screen:Screen)=screen==Screen.Settings||screen==Screen.Sources||screen==Screen.SourceBrowse
 internal fun usesDirectManagementNavigation(from:Screen,to:Screen)=
     isDirectManagementScreen(from)||isDirectManagementScreen(to)
 
@@ -1306,7 +1331,7 @@ internal fun usesDirectManagementNavigation(from:Screen,to:Screen)=
  * A page change commits a single live composition. The previous page's
  * SaveableStateProvider preserves its scroll/input state, without composing a
  * second predictive underlay or sampling an outgoing RenderNode. In particular
- * Reader -> History -> Home never overlaps two readers, restores window chrome
+ * Reader -> Shelf -> Home never overlaps two readers, restores window chrome
  * only once, and renders the incoming page over the same opaque root surface.
  * Native BackHandler commits only completed gestures; cancellation is inert.
  */
@@ -1355,12 +1380,12 @@ fun Root(l: Library) {
         glassMenu.clear()
         coverRoute.navigate(page,l.current,l.reduce)
     }
-    // Subtle single-page entrance on ordinary browsing routes. History,
-    // management, Reader and reduced-motion transitions deliberately commit
+    // Subtle single-page entrance on ordinary browsing routes. Management,
+    // Reader and reduced-motion transitions deliberately commit
     // without any opacity/translation or secondary page overlap.
     var prior by remember{mutableStateOf(page)}
     val safeEntrance= !l.reduce&&prior!=page&&prior!=Screen.Reader&&page!=Screen.Reader&&
-        prior!=Screen.History&&page!=Screen.History&&prior!=Screen.Search&&page!=Screen.Search&&
+        prior!=Screen.Search&&page!=Screen.Search&&
         !usesDirectManagementNavigation(prior,page)
     val entrance=remember(page){Animatable(if(safeEntrance)1f else 0f)}
     var captureReady by remember(page){mutableStateOf(false)}
@@ -1392,7 +1417,7 @@ fun Root(l: Library) {
                 Box(Modifier.fillMaxSize().nestedScroll(scroll).clipToBounds()
                     .then(if(glassMenu.entry!=null)Modifier.clearAndSetSemantics{}else Modifier),
                     contentAlignment=Alignment.TopCenter){
-                    val stateKey=if(page==Screen.Detail)"book:"+l.current.id else page.name
+                    val stateKey=when(page){Screen.Detail->"book:"+l.current.id;Screen.SourceBrowse->"source:"+l.sourceBrowseId;else->page.name}
                     key(page,stateKey){
                         CompositionLocalProvider(LocalCoverPage provides page.name,
                             LocalCoverRoute provides coverRoute,LocalGlassMenu provides glassMenu){

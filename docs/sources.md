@@ -256,3 +256,11 @@ JSONPath 增加固定数字的 `<`、`<=`、`>`、`>=` 比较，简单切片
 
 完整声明和合成示例：[4.9 原生引擎专项](sources-engine-4.9.md)、
 [4.9 hydrationDom 公共数据投影](hydration-dom-4.9.md)。
+
+### 5.0 原生引擎与完整性
+
+新增公开 JSON 对象索引 `entries`、显式嵌套父子投影 `children(rule,fields,parentFields?)`、
+JSON 图片候选 `jsonImageCandidate(fields)`、固定过滤路径的引号字段/数组索引，
+以及页码分页可选的总条数与页大小联合证据。必要目录和画页的部分字段缺失、结构化块
+失效、递归与节点上限、分页条数不一致均不再伪装结果完整。仍不执行任何外部脚本，
+不尝试访问限制绕过；详细约束与虚构示例见 [5.0 原生引擎](sources-engine-5.0.md)。

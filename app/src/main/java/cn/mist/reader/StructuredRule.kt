@@ -55,7 +55,7 @@ internal fun parseStructuredSelection(raw:String):StructuredSelection {
     }
     val select=str("select",true)
     require(select.isNotBlank() && !select.contains(DATA_RULE_PREFIX,true) && !select.contains(NODES_RULE_PREFIX,true) &&
-        !select.contains(NATIVE_VALUE_PREFIX,true) && !select.startsWith("http",true)) {
+        !select.contains(NATIVE_VALUE_PREFIX,true) && !select.contains(PIPELINE_PREFIX,true) && !select.startsWith("http",true)) {
         "结构化规则仅允许一层静态选择器"
     }
     val attr=str("attribute")
@@ -76,7 +76,7 @@ internal fun parseStructuredSelection(raw:String):StructuredSelection {
     } else validateSelection(select)
     val unique=str("distinctBy")
     if(unique.isNotEmpty()) {
-        require(!unique.contains(DATA_RULE_PREFIX,true) && !unique.contains(NODES_RULE_PREFIX,true) && !unique.contains(NATIVE_VALUE_PREFIX,true) &&
+        require(!unique.contains(DATA_RULE_PREFIX,true) && !unique.contains(NODES_RULE_PREFIX,true) && !unique.contains(NATIVE_VALUE_PREFIX,true) && !unique.contains(PIPELINE_PREFIX,true) &&
             !unique.startsWith("http",true) && !unique.equals("@pageUrl",true)) { "去重键必须是节点内的字段" }
         if(data) { require(unique.startsWith('$'));Rules.validateDataPath(unique) }
         else validateSelection(unique)
@@ -156,51 +156,74 @@ private fun boundedJsonTree(text:String,maxChars:Int,maxNodes:Int):JsonElement? 
     catch(_:Exception){null}
 }
 
-internal fun selectInertData(root:Any,rule:StructuredSelection):List<Any> {
-    val strings=when {
-        root is JsonElement && rule.select.startsWith('$') ->
-            Rules.dataPath(root,rule.select).asSequence().filter {
-                it.isJsonPrimitive && it.asJsonPrimitive.isString
-            }.map{it.asString}
-        root is Element && !rule.select.startsWith('$') ->
-            root.select(rule.select.removePrefix("@css:")).asSequence().mapNotNull { element ->
-                if(rule.attribute.isNotBlank()) element.attr(rule.attribute).takeIf(String::isNotBlank)
-                else if(element.normalName()=="script" &&
-                    element.attr("type").trim().lowercase(java.util.Locale.ROOT) in setOf("application/json","application/ld+json"))
-                    element.data()
-                else null // Never inspect executable script source.
+internal fun selectInertData(root:Any,rule:StructuredSelection,strict:Boolean=false):List<Any> {
+    val strings:Sequence<String> = when{
+        root is JsonElement&&rule.select.startsWith('$') ->
+            Rules.dataPath(root,rule.select,strict).asSequence().mapNotNull{
+                checkSelectedPageAccess(it)
+                val value=it.takeIf{it.isJsonPrimitive&&it.asJsonPrimitive.isString}?.asString
+                if(strict)require(value!=null){"结构化 JSON 字段不是字符串"}
+                value
             }
-        else -> emptySequence()
+        root is Element&&!rule.select.startsWith('$') ->
+            root.select(rule.select.removePrefix("@css:")).asSequence().mapNotNull{element->
+                val value=if(rule.attribute.isNotBlank())element.attr(rule.attribute).takeIf(String::isNotBlank)
+                else if(element.normalName()=="script"&&element.attr("type").trim().lowercase(java.util.Locale.ROOT) in
+                    setOf("application/json","application/ld+json"))element.data()
+                else null // Never inspect executable script source.
+                if(strict)require(value!=null){"结构化节点没有公开 JSON 数据"}
+                value
+            }
+        else->emptySequence()
     }
     val result=ArrayList<Any>()
     var budget=4_000_000
-    for(text in strings.take(32)) {
-        if(text.length>budget)break
+    var count=0
+    for(text in strings){
+        if(Thread.currentThread().isInterrupted)throw java.util.concurrent.CancellationException("结构化解析已取消")
+        if(++count>32||text.length>budget){
+            if(strict)error("结构化数据块数量或总大小超限")
+            break
+        }
         budget-=text.length
-        val data=boundedStrictJson(text) ?: continue
-        result.addAll(Rules.dataPath(data,rule.path).take(4000-result.size))
-        if(result.size>=4000)break
+        val data=boundedStrictJson(text)
+        if(data==null){
+            if(strict)error("公开 JSON 数据块无效或超限")
+            continue
+        }
+        // A typed data block is parsed, never executed. Explicit access denial
+        // in the actual selected block propagates even through fallback rules.
+        detectSourcePageRestriction(data)?.let{throw SourceAccessException(it)}
+        val matches=Rules.dataPath(data,rule.path,strict,checkMissingAccess=true)
+        if(strict)require(matches.isNotEmpty()&&matches.size<=4000-result.size){"结构化数据块匹配缺失或超限"}
+        result.addAll(matches.take(4000-result.size))
+        if(!strict&&result.size>=4000)break
     }
     return result
 }
 
-internal fun applyStructuredSelection(root:Any,rule:StructuredSelection,list:Boolean,vars:Map<String,String>,pageUrl:String):List<Any> {
-    val selected=if(rule.data)selectInertData(root,rule)
-        else Rules.values(root,rule.select,list || rule.distinctBy.isNotBlank(),vars,pageUrl)
+internal fun applyStructuredSelection(root:Any,rule:StructuredSelection,list:Boolean,vars:Map<String,String>,pageUrl:String,strict:Boolean=false):List<Any>{
+    val selected=if(rule.data)selectInertData(root,rule,strict)
+        else Rules.values(root,rule.select,list||rule.distinctBy.isNotBlank(),vars,pageUrl,strict)
     val seen=mutableSetOf<String>()
-    val filtered=if(rule.distinctBy.isBlank())selected else selected.filter {
-        val key=Rules.value(it,rule.distinctBy,vars,pageUrl).take(4096)
-        key.isBlank() || seen.add(key)
+    val filtered=if(rule.distinctBy.isBlank())selected else selected.filter{
+        val key=selectedPageMetadata{Rules.value(it,rule.distinctBy,vars,pageUrl)}.take(4096)
+        key.isBlank()||seen.add(key)
     }
-    // @nodes preserves original node types, or values for ordinary value-mode selection.
-    // If a distinctBy selector is used it is intentionally a node-list operation.
-    val limited=(if(rule.reverse) filtered.asReversed() else filtered).take(rule.limit)
-    return if(list)limited else limited.mapNotNull {
-        when(it) {
-            is JsonPrimitive -> it.asString.takeIf { v->v.isNotBlank() && v.length<=65536 }
-            is JsonElement -> it.toString().takeIf { v->v.length<=65536 }
-            is Element -> it.text().takeIf { v->v.isNotBlank() && v.length<=65536 }
-            else -> it.toString().takeIf { v->v.isNotBlank() && v.length<=65536 }
+    // A required result may not silently truncate at a declared count limit.
+    // Distinct and reverse remain explicit author-chosen list semantics.
+    if(strict)require(filtered.size<=rule.limit){"结构化列表达到声明上限，结果未确认完整"}
+    val limited=(if(rule.reverse)filtered.asReversed()else filtered).take(rule.limit)
+    if(list)return limited
+    val values=limited.mapNotNull{
+        checkSelectedPageAccess(it)
+        when(it){
+            is JsonPrimitive->it.asString.takeIf{v->v.isNotBlank()&&v.length<=65536}
+            is JsonElement->it.toString().takeIf{v->v.length<=65536}
+            is Element->it.text().takeIf{v->v.isNotBlank()&&v.length<=65536}
+            else->it.toString().takeIf{v->v.isNotBlank()&&v.length<=65536}
         }
     }
+    if(strict)require(values.size==limited.size){"结构化结果中存在空值或超限字段"}
+    return values
 }

@@ -150,7 +150,7 @@ internal fun runPublicReadSteps(first:Pair<Any,String>,origin:String,steps:List<
  * new request types or unrelated parameters. */
 internal data class PublicPaging(
     val mode:String,val parameter:String,val currentRule:String="",val totalRule:String="",
-    val first:Int=1,val nextRule:String="",val hasMoreRule:String="",val pageSizeRule:String=""
+    val first:Int=1,val nextRule:String="",val hasMoreRule:String="",val pageSizeRule:String="",val itemTotalRule:String=""
 ) {
     private fun scalar(node:Any,rule:String,vars:Map<String,String>,address:String):String {
         val values=Rules.values(node,rule,false,vars,address).map{it.toString()}.distinct()
@@ -175,6 +175,21 @@ internal data class PublicPaging(
         require(offset in 0..total&&total<=1_000_000&&size in 1..4000){"公开偏移分页字段无效"}
         return OffsetEvidence(offset,total,size)
     }
+    internal data class PageCountEvidence(val current:Int,val pages:Int,val items:Int,val size:Int,val first:Int){
+        val expectedCount:Int get()=minOf(size,(items.toLong()-(current-first).toLong()*size).coerceAtLeast(0L).toInt())
+    }
+    internal fun pageCountEvidence(node:Any,address:String,vars:Map<String,String>):PageCountEvidence? {
+        if(mode!="page"||itemTotalRule.isBlank())return null
+        val current=count(node,currentRule,"当前页",vars,address)
+        val pages=count(node,totalRule,"总页数",vars,address)
+        val items=count(node,itemTotalRule,"总条数",vars,address)
+        val size=count(node,pageSizeRule,"页大小",vars,address)
+        require(size in 1..4000&&items in 0..1_000_000){"公开页码条数超出限制"}
+        val calculated=(items.toLong()+size-1L)/size
+        require(pages.toLong()==calculated || items==0&&pages==1){"公开总页数和总条数不一致"}
+        require(current>=first&& (if(pages==0)current==first else current.toLong()<first.toLong()+pages)){"公开页码超出范围"}
+        return PageCountEvidence(current,pages,items,size,first)
+    }
     fun next(node:Any,address:String,origin:String,vars:Map<String,String>):String? {
         val safe=guardedFlowAddress(origin,address)?.toHttpUrlOrNull() ?: throw IOException("结构化分页必须为同源 HTTPS")
         fun scalar(rule:String):String=scalar(node,rule,vars,address)
@@ -185,6 +200,7 @@ internal data class PublicPaging(
             "page" -> {
                 val current=number(currentRule,"当前页")
                 val total=number(totalRule,"总页数")
+                pageCountEvidence(node,address,vars)
                 require(current>=first&&total<=1_000_000){"结构化分页数值无效"}
                 // A first empty page is legitimate; no further request.
                 require(previous.singleOrNull()==current.toString()){"当前页参数与公开响应不一致"}
@@ -237,10 +253,12 @@ internal fun parsePublicPaging(raw:String):PublicPaging {
     require(param.lowercase() in publicPagingKeys&&!sensitivePipelineKey(param)){"分页参数不是受支持的公开页码或游标字段"}
     return when(mode) {
         "page"->{
-            require(obj.keySet().all{it in setOf("mode","parameter","currentRule","totalRule","first")}){"页码分页包含未知字段"}
+            require(obj.keySet().all{it in setOf("mode","parameter","currentRule","totalRule","first","pageSizeRule","itemTotalRule")}){"页码分页包含未知字段"}
             require(param.lowercase() !in setOf("cursor","after","nextcursor","offset","start")){"页码分页需使用页码字段"}
             val first=obj.get("first")?.let{require(it.isJsonPrimitive&&it.asJsonPrimitive.isNumber&&it.toString() in setOf("0","1"));it.asInt}?:1
-            PublicPaging(mode,param,publicFlowSelector(obj,"currentRule"),publicFlowSelector(obj,"totalRule"),first)
+            require(obj.has("pageSizeRule")==obj.has("itemTotalRule")){"页码条数验证需同时声明页大小和总条数"}
+            PublicPaging(mode,param,publicFlowSelector(obj,"currentRule"),publicFlowSelector(obj,"totalRule"),first,
+                pageSizeRule=publicFlowSelector(obj,"pageSizeRule",false),itemTotalRule=publicFlowSelector(obj,"itemTotalRule",false))
         }
         "offset"->{
             require(obj.keySet().all{it in setOf("mode","parameter","currentRule","totalRule","pageSizeRule")}){"偏移分页包含未知字段"}
@@ -268,6 +286,8 @@ internal fun <T> publicStructuredPages(first:Pair<Any,String>,origin:String,pagi
     val out=mutableListOf<T>()
     var expectedParameter:String?=null
     var totalEvidence:Int?=null
+    var itemTotalEvidence:Int?=null
+    var pageSizeEvidence:Int?=null
     val deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(55)
     repeat(limit){index->
         publicFlowCheck(deadline)
@@ -281,14 +301,29 @@ internal fun <T> publicStructuredPages(first:Pair<Any,String>,origin:String,pagi
         else require(totalEvidence==total){"公开分页总数量在读取期间发生变化"}
         val parsed=parse(node,address)
         val offset=paging.offsetEvidence(node,address,vars)
-        if(offset!=null)require(parsed.size==offset.expectedCount){"公开偏移分页条目数量不完整"}
+        if(offset!=null) {
+            if(index==0)require(offset.offset==0){"完整目录或画页的偏移分页必须从零开始"}
+            require(parsed.size==offset.expectedCount){"公开偏移分页条目数量不完整"}
+        }
+        val pageCount=paging.pageCountEvidence(node,address,vars)
+        if(pageCount!=null){
+            if(index==0){itemTotalEvidence=pageCount.items;pageSizeEvidence=pageCount.size}
+            else require(itemTotalEvidence==pageCount.items&&pageSizeEvidence==pageCount.size){"公开总条数或页大小在读取期间变化"}
+            require(parsed.size==pageCount.expectedCount){"公开页码分页条目数量不完整"}
+        }
+        if(index==0&&paging.mode=="page"){
+            val start=safe.toHttpUrlOrNull()?.queryParameter(paging.parameter)
+            require(start==paging.first.toString()){"完整目录或画页必须从声明的首页开始"}
+        }
         require(out.size+parsed.size<=4000){"分页结果数量超出限制"}
         out+=parsed
         val next=paging.next(node,address,origin,vars)
         if(next==null){
             if(paging.mode=="offset")require(out.size==totalEvidence){"公开偏移分页结果尚未完整"}
+            if(itemTotalEvidence!=null)require(out.size==itemTotalEvidence){"公开页码分页结果尚未完整"}
             return out
         }
+        require(parsed.isNotEmpty()){"公开分页声明还有下一页，但本页未取得任何有效条目"}
         require(next !in seen){"结构化分页循环"}
         require(index<limit-1){"结构化分页超过上限，目录或画页尚未完整"}
         expectedParameter=next.toHttpUrlOrNull()?.queryParameter(paging.parameter)
@@ -301,16 +336,28 @@ internal fun publicStructuredResponse(first:Pair<Any,String>,origin:String,pagin
     require(page in 1..10){"结构化分页超过上限"}
     var current=first
     val seen=hashSetOf<String>()
+    var expectedParameter:String?=null
+    var totalEvidence:Int?=null
+    var itemTotalEvidence:Int?=null
+    var pageSizeEvidence:Int?=null
     val deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(45)
     repeat(page){index->
         publicFlowCheck(deadline)
         val (node,address)=current
         val safe=guardedFlowAddress(origin,address) ?: throw IOException("分页返回其他站点")
         require(seen.add(safe)){"结构化分页循环"}
+        if(index>0)require(safe.toHttpUrlOrNull()?.queryParameter(paging.parameter)==expectedParameter){"分页重定向改变了声明页码或游标"}
         detectSourcePageRestriction(node)?.let{throw SourceAccessException(it)}
+        val total=paging.declaredTotal(node,address,vars)
+        val evidence=paging.pageCountEvidence(node,address,vars)
+        if(index==0){
+            totalEvidence=total;itemTotalEvidence=evidence?.items;pageSizeEvidence=evidence?.size
+        }else require(totalEvidence==total&&itemTotalEvidence==evidence?.items&&pageSizeEvidence==evidence?.size){"公开分页数量在读取期间发生变化"}
+        val following=paging.next(node,address,origin,vars)
         if(index==page-1)return current
-        val next=paging.next(node,address,origin,vars) ?: return null
+        val next=following ?: return null
         require(next !in seen){"结构化分页循环"}
+        expectedParameter=next.toHttpUrlOrNull()?.queryParameter(paging.parameter)
         current=fetch(next,address)
     }
     return null

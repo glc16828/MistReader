@@ -1,6 +1,7 @@
 package cn.mist.reader
 
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import com.google.gson.JsonObject
 import org.jsoup.nodes.Element
 
 /**
@@ -58,6 +59,33 @@ internal fun publicImageCandidate(node:Any,attributes:List<String>,pageUrl:Strin
         val candidate=if(attribute.endsWith("srcset",true))responsiveImage(raw,pageUrl)
             else resolvePublicDataUrl(raw,pageUrl)
         if(candidate!=null)return candidate
+    }
+    return null
+}
+
+
+/** Explicit JSON image candidate fields, useful for ordinary public manifests
+ * with multiple advertised image qualities. No synthetic URL, inferred keys,
+ * arbitrary JSON expression, hidden state, or protected URL recovery. */
+internal fun validJsonImageField(name:String):Boolean =
+    candidatesAttribute.matches(name) && !sensitivePipelineKey(name) &&
+        !Regex("(?i)token|signature|password|cookie|secret|auth|credential|session|api[_-]?key|access[_-]?key|ticket|jwt").containsMatchIn(name)
+
+internal fun publicJsonImageCandidate(node:Any,fields:List<String>,pageUrl:String):String? {
+    val image=node as? JsonObject ?: return null
+    checkSelectedPageAccess(image)
+    detectSourcePageRestriction(image)?.let{throw SourceAccessException(it)}
+    for(field in fields) {
+        val value=image.get(field) ?: continue
+        if(value.isJsonNull)continue
+        require(value.isJsonPrimitive&&value.asJsonPrimitive.isString){"图片候选字段必须为公开地址字符串"}
+        val raw=value.asString.trim()
+        if(raw.isBlank())continue
+        // A declared nonempty field that is unsafe/incomplete must not silently
+        // fall back to a lower-quality placeholder or another protected location.
+        val candidate=if(field.endsWith("srcset",true))responsiveImage(raw,pageUrl)
+            else resolvePublicDataUrl(raw,pageUrl)
+        return requireNotNull(candidate){"图片候选地址不安全或格式有歧义"}
     }
     return null
 }

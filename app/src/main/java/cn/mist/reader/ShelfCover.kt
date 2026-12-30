@@ -244,3 +244,55 @@ internal fun recoverCachedFavoriteCover49(l:Library,book:Book) {
         finally{state.loading.remove(book.id)}
     }
 }
+
+/** Only the explicit selected picture is persisted. Search candidates cannot
+ * mutate ownership, source rules, chapter progress or the source's own cover. */
+internal suspend fun changeShelfCoverFromSource50(l:Library,book:Book,candidate:Book):Boolean {
+    val provider=l.providers.firstOrNull{it.id==candidate.sid&&it.active&&it.searchUsable}
+        ?:run{l.notify("图源已更改，请重新搜索封面");return false}
+    fun stillCurrent()=l.shelf.any{sameOwnedBook(it,book)}&&l.providers.any{
+        it.id==provider.id&&it.active&&it.searchUsable&&it.rules==provider.rules
+    }
+    if(!stillCurrent()||coverMatchRank50(book,candidate)>=3||!candidate.cover.startsWith("/img?"))return false
+    val name=UUID.randomUUID().toString()+".jpg"
+    val target=coverDirectory(l).resolve(name)
+    var committed=false
+    try{
+        // Do not accept the fallback app icon as an actual cover.
+        Network.imageRequest(candidate.cover)
+        val result=withTimeoutOrNull(12_000L){
+            l.host.images.execute(request(l,candidate.cover,allowRollingCache=false).newBuilder()
+                .size(900).allowHardware(false).build())
+        } as? coil.request.SuccessResult ?: error("封面图片加载失败")
+        val bitmap=(result.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap
+            ?: error("封面图片格式不可用")
+        require(bitmap.width>=16&&bitmap.height>=16&&!bitmap.isRecycled)
+        withContext(Dispatchers.IO){
+            require(target.parentFile?.let{it.isDirectory||it.mkdirs()}==true)
+            val scale=(900.0/maxOf(bitmap.width,bitmap.height)).coerceAtMost(1.0)
+            val image=Bitmap.createScaledBitmap(bitmap,(bitmap.width*scale).toInt().coerceAtLeast(1),
+                (bitmap.height*scale).toInt().coerceAtLeast(1),true)
+            try{
+                val atomic=AtomicFile(target)
+                val stream=atomic.startWrite()
+                try{
+                    require(image.compress(Bitmap.CompressFormat.JPEG,88,stream))
+                    atomic.finishWrite(stream)
+                }catch(t:Throwable){atomic.failWrite(stream);throw t}
+            }finally{if(image!==bitmap)image.recycle()}
+        }
+        if(!stillCurrent()){l.notify("作品或图源已更改，请重新选择");return false}
+        val state=covers(l)
+        val old=state.files[book.id]
+        val next=state.files+(book.id to name)
+        if(!l.prefs.edit().putString(CoverPreference,gson.toJson(next)).commit())error("设置保存失败")
+        state.files=next
+        committed=true
+        old?.takeUnless{it in next.values}?.let{withContext(Dispatchers.IO){coverDirectory(l).resolve(it).delete()}}
+        l.notify("封面已更换")
+        return true
+    }catch(e:CancellationException){throw e}
+    catch(_:Exception){l.notify("封面加载或保存失败，请选择其他封面");return false}
+    catch(_:OutOfMemoryError){l.notify("封面图片过大，请选择其他封面");return false}
+    finally{if(!committed)withContext(NonCancellable+Dispatchers.IO){target.delete()}}
+}

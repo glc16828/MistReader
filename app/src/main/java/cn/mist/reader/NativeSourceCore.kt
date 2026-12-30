@@ -148,18 +148,25 @@ private fun nativeWrapper(p:Provider):JsonObject? {
 }
 
 /** Local prompt only. User selects what to send to an AI; no source inputs are transmitted. */
-fun nativeSourceAiPrompt(siteUrl:String="",siteDescription:String="",originalRules:String=""):String {
+fun nativeSourceAiPrompt(siteUrl:String="",siteDescription:String="",originalRules:String="",
+    profile:AiSourceProfile50=AiSourceProfile50.Advanced,referenceLink:String="",diagnosticFeedback:String=""):String {
     val safeSite=if(safeDeclaration(siteUrl)&&siteUrl.length<=500&&!siteUrl.contains('?'))
         publicSourceWebsite(Provider(mapOf("bookSourceUrl" to siteUrl.trim()))).orEmpty() else ""
     require(siteUrl.isBlank() || safeSite.isNotBlank()) { "网站地址无效或含敏感参数" }
+    val safeReference=referenceLink.takeIf{it.length<=500&&safeDeclaration(it)}?.let(::safeSubscriptionAddress).orEmpty()
+    require(referenceLink.isBlank()||safeReference.isNotBlank()){"参考源链接无效或含敏感参数"}
     return buildString {
         appendLine("请为雾漫创建严格 JSON 格式的声明式漫画图源，且仅使用你有权访问和分析的公开网页/响应。")
         if(safeSite.isNotEmpty())appendLine("站点：$safeSite")
+        if(safeReference.isNotEmpty())appendLine("第三方公开规则参考链接：$safeReference（仅分析可授权公开结构，不执行脚本或私有解码器；需要取得实际公开数据样本才可制源）")
         if(siteDescription.isNotBlank())appendLine("说明："+auditText(siteDescription,500))
         if(originalRules.isNotBlank()) {
             require(originalRules.length<=250_000){"待转换规则过长"}
             val root=boundedSourceJson(originalRules)
-            val rows=if(root.isJsonArray)root.asJsonArray.toList() else listOf(root)
+            val packed=root.takeIf{it.isJsonObject}?.asJsonObject?.get("sources")
+            val rows=when{root.isJsonArray->root.asJsonArray.toList()
+                packed?.isJsonArray==true->packed.asJsonArray.toList()
+                else->listOf(root)}
             require(rows.size in 1..20){"一次最多复制20条参考规则"}
             val summaries=rows.mapNotNull { row ->
                 if(!row.isJsonObject) return@mapNotNull null
@@ -167,9 +174,11 @@ fun nativeSourceAiPrompt(siteUrl:String="",siteDescription:String="",originalRul
                 val rules=fields.get("rules")?.takeIf{it.isJsonObject}?.asJsonObject ?: fields
                 JsonObject().apply {
                     for((key,value) in rules.entrySet()) {
-                        if(key.length>100 || sensitiveKey(key) || !value.isJsonPrimitive || !value.asJsonPrimitive.isString)continue
-                        val v=value.asString
+                        if(key.length>100 || sensitiveKey(key))continue
                         if(key in portableRuleFields || portableDiscoveryRule.matches(key)) {
+                            val v=if(value.isJsonPrimitive&&value.asJsonPrimitive.isString)value.asString
+                                else if(key.endsWith("Paging")||key.endsWith("RequestSteps"))value.toString()
+                                else continue
                             if(safeDeclaration(v))addProperty(key,v.take(4096))
                             else if(key.startsWith("rule"))addProperty(key,"[需重新分析原站公开结构：含外部脚本/超限/敏感数据]")
                         }
@@ -177,13 +186,33 @@ fun nativeSourceAiPrompt(siteUrl:String="",siteDescription:String="",originalRul
                 }
             }
             appendLine("参考源声明（已隔离外部脚本和敏感字段，不能视为可执行）：")
-            appendLine(com.google.gson.Gson().toJson(summaries).take(50_000))
+            require(summaries.any{it.entrySet().isNotEmpty()}){"未识别可安全参考的字段"}
+            val limit=if(profile==AiSourceProfile50.Short)12_000 else 50_000
+            val selected=mutableListOf<JsonObject>()
+            for(row in summaries){
+                if(com.google.gson.Gson().toJson(selected+row).length>limit)break
+                selected+=row
+            }
+            require(selected.isNotEmpty()){"参考规则过长，请分批粘贴"}
+            appendLine(com.google.gson.Gson().toJson(selected))
+            if(selected.size<summaries.size)appendLine("仅附前 ${selected.size} 条完整参考声明；其余需要另行分批处理。")
         }
         appendLine("输出 { \"format\":\"mist-source\", \"version\":2, \"rules\":{...} }。")
         appendLine("要求：bookSourceName, bookSourceUrl, bookSourceType=comic；搜索或推荐入口至少具备一种（如果只有搜索和阅读则无需推荐）；目录 ruleChapterList, ruleContentUrl；画页 ruleBookContent。")
         appendLine("规则结构示例（必须用经过验证的真实字段替换；fixture.invalid 只是测试占位，不是可用图源）：")
         appendLine("""{"format":"mist-source","version":2,"rules":{"bookSourceName":"示例","bookSourceUrl":"https://fixture.invalid/","bookSourceType":"comic","ruleSearchUrl":"/search?q={{key}}","ruleSearchList":"@css:.comic-card","ruleSearchName":"@css:h3@text","ruleSearchNoteUrl":"@css:a@href","ruleChapterList":"@css:.chapter-list a","ruleChapterName":"text","ruleContentUrl":"href","ruleBookContent":"@css:.reader-content img@src"}}""")
         appendLine("可选：ruleSearchCoverUrl, ruleSearchAuthor, ruleIntroduce, ruleChapterUrl, ruleChapterName, ruleChapterNextUrl, ruleContentNextUrl；推荐 ruleRecommendUrl, ruleRecommendList, ruleRecommendName, ruleRecommendNoteUrl。")
+        appendLine("制作按阶进行：1 搜索/发现，2 详情与目录，3 画页地址，4 实际合法可访问图片抽样解码及完整性核对。先分析公开响应，再给对应规则，逐阶段写明可复现证据、失败原因和未验证项。")
+        appendLine("仅当实际读取过对应响应才可写已验证；站点地址、格式通过、找到封面、解析出URL分别不是已成功阅读。不能实际联网测试时必须标记未验证，不猜字段。")
+        if(diagnosticFeedback.isNotBlank()&&safeDeclaration(diagnosticFeedback))
+            appendLine("设备端脱敏阶段反馈："+auditText(diagnosticFeedback,1200))
+        if(profile==AiSourceProfile50.Short){
+            appendLine("常用语法：@css:.item::text / ::attr(href)，@xpath:./a/@href，$.items[*]，固定值过滤；|| 为备用规则（访问受限不得绕过），&& 为合并；@pipe:{\"select\":\"selector\",\"steps\":[{\"op\":\"select\",\"rule\":\"$.items[*]\",\"mode\":\"nodes\"}]}。")
+            appendLine("5.0 管线：entries 将明确 JSON 对象映射转成 key/value；children(rule,fields,parentFields?) 展开嵌套目录，父子字段不重名、合计≤16；jsonImageCandidate(fields) 按公开图像字段顺序选取（srcset 后缀解析实际最大候选，无效非空字段失败）；页码模式 pageSizeRule 与 itemTotalRule 配对验证条目数。JSONPath 支持固定字段与数组位置，如 $.items[?(@['access.state'].flags[0] == true)].title。")
+            appendLine("分页优先实际显式下一页 ruleSearchNextUrl、ruleChapterNextUrl、ruleContentNextUrl 或栏目 NextUrl；没有确认真实地址则不猜测。复杂 JSON/HTML 数据使用原生管线，必要时请求完整规则说明（5.0）。")
+            appendLine("禁止外部脚本、任意代码、私有接口猜测、签名、账号凭据、付费/验证绕过；不能验证就给出具体失败步骤。输出可导入的完整严格JSON和单独诊断，不要把说明混入JSON。")
+            return@buildString
+        }
         appendLine("4.9 继承并增强 4.5 数据管线：@pipe:{\"select\":\"selector\",\"mode\":\"nodes\",\"steps\":[...]}; 最多18步、4000节点。select 可为固定 CSS/XPath/JSONPath、@root 或 @raw，mode=nodes/values。")
         appendLine("""示例（虚构数据）：@pipe:{"select":"@css:script#data","steps":[{"op":"scriptData"},{"op":"decodeJson","mode":"assignment","name":"window.__PUBLIC_DATA__"},{"op":"select","rule":"$.items[*]","mode":"nodes"}]}。仅解析公开严格字面量，不执行脚本。""")
         appendLine("步骤：select(rule,mode)，scriptData，decodeJson(mode=json/assignment/jsonp,后两种需显式name)，base64Utf8，gzipBase64Utf8，object(fields:字段到选择器或纯数据表达式)，filter(rule,match=nonEmpty/empty/equals/notEquals/contains,value)，distinct(rule)，sort(rule,type=text/number,descending)，reverse，take/drop(count)，join(delimiter)，urlEncode，transform(rule:原生op对象)。禁止动态代码及敏感字段。")
@@ -194,6 +223,8 @@ fun nativeSourceAiPrompt(siteUrl:String="",siteDescription:String="",originalRul
         appendLine("4.9 扩展：JSONPath 可在固定字段谓词中使用 &&、|| 与括号组合（最多8项），数组切片 [start:end:stride]，步长非零且有限；CSS 支持终端 ::attr(data-src)、::text；XPath 支持 string(节点路径)、normalize-space(节点路径) 等固定标量。")
         appendLine("4.9 数据管线新增 parseHtml（对公开响应里的 HTML 字符串做惰性片段解析，再用 CSS/XPath）、decodeEntities、percentDecode、base64UrlUtf8、flatten(depth=1–4)、resolveUrl（实际公开 HTTPS URL）和 imageCandidate(attributes=[\"data-src\",\"src\",...])。imageCandidate 对显式选中的 img/source 节点按属性优先顺序取 URL，srcset 只解析无歧义的普通宽度或密度列表；不猜地址、不跳过缺失图片。")
         appendLine("4.9 hydrationDom：仅限明确声明自由/公开状态的章节，普通同源无参数 HTTPS 页面含严格字面 JSON。rulePageRender=hydrationDom；ruleHydrationScript=固定 script id（若明确 ruleHydrationBinding=window.固定名称且恰有唯一完整赋值脚本，可省略 id）；ruleHydrationArray=直接 JSON 数组路径；ruleBookContent=数组每项固定 JSONPath（字符串数组为 $，对象为 $.url）。不可执行页面脚本，不使用隐蔽/受限数据。完整声明和所有图像 URL 需核对。")
+        appendLine("5.0 公开结构扩展：children(rule,fields,parentFields?) 展开嵌套目录、映射父子字段，字段不重名且总数≤16；entries 将明确 JSON 对象映射为 key/value；jsonImageCandidate(fields) 按声明字段顺序取公开图片 URL，字段名以 srcset 结尾时取实际最大候选，首个非空无效候选失败。结构化页码可用 pageSizeRule 与 itemTotalRule 配对验证实际数目。JSONPath 固定谓词可用引号内字段与明确数组位置：$.items[?(@['access.state'].flags[0] == true)].title。复杂字段以实际5.0规则文档为准，无法确认语法先索取规则说明，不猜测。")
+        appendLine("""合成嵌套目录管线示例：@pipe:{"select":"$.volumes[*]","steps":[{"op":"children","rule":"$.chapters[*]","fields":{"name":"$.title","url":"$.url"},"parentFields":{"volume":"$.name"}}]}""")
         appendLine("使用实际已确认的 CSS、XPath 或 JSONPath，搜索变量 {{key}}、{{page}}；不得猜测接口、嵌入脚本或执行任意代码，不得绕过登录、付费或访问限制。")
         append("仅提供公开结构示例，不要附带账户、Cookie、令牌、签名、作品内容。用 bookSourceComment 说明是否需要登录、授权或付费、哪些能力已验证、哪些未验证；无法确认的字段请单列说明，不要宣称验证成功。")
     }

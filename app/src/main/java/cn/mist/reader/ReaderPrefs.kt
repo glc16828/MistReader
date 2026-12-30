@@ -253,20 +253,16 @@ fun flushReaderProgress(l: Library) {
     l.readerPrefsChanged()
 }
 
-/** Clears persisted resume offsets together with the explicit history action. Ratio cache is preserved. */
-fun clearReaderScrollHistory(l:Library){
-    val cache=progressCaches[l]
-    if(cache!=null){
-        cache.pending?.let(progressHandler::removeCallbacks)
-        cache.pending=null
-        cache.sync(l)
-        cache.scrolls.clear()
-        cache.scrollDirty=false
-        cache.scrollRaw="[]"
+/** Remove offsets only for the discarded transient reading positions. Favorite
+ * progress, other owned media and decoded image proportions remain intact. */
+internal fun forgetReaderOffsets50(l:Library,spots:List<Spot>){
+    if(spots.isEmpty())return
+    val cache=progressCache(l)
+    var changed=false
+    for(spot in spots){
+        if(cache.scrolls.remove(scrollKey(cache,spot.book.id,spot.chapter))!=null)changed=true
     }
-    l.prefs.edit().putString(ScrollKey,"[]").apply()
-    if(cache?.ratioDirty==true)queueProgressFlush(l,cache)
-    l.readerPrefsChanged()
+    if(changed){cache.scrollDirty=true;queueProgressFlush(l,cache)}
 }
 
 private fun scrollKey(cache: ReaderProgressCache, bookId: String, chapter: Chapter): String =
@@ -283,6 +279,11 @@ fun readerScrollFor(l: Library, chapter: Chapter, page: Int): Int =
 
 fun storeReaderScrollFor(l: Library, bookId: String, chapter: Chapter, page: Int, offset: Int) {
     if (l.incognito) return
+    // Do not record viewport offsets for an unowned chapter before a genuine
+    // decoded page has established the single recent resume position.
+    if(l.history.none{it.book.id==bookId&&chapterKey(it.chapter)==chapterKey(chapter)} &&
+        l.shelf.none{it.id==bookId} && l.saved.none{it.book.id==bookId} &&
+        l.localCopies.none{it.id==bookId})return
     val cache = progressCache(l)
     val entry = ScrollEntry(scrollKey(cache, bookId, chapter), page.coerceAtLeast(0), offset.coerceIn(0, 1_000_000))
     if (cache.scrolls[entry.key] == entry) return

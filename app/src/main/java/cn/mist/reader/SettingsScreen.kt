@@ -27,6 +27,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -69,11 +72,11 @@ private fun SettingsIcon(icon:ImageVector){
 }
 
 @Composable
-private fun SettingsRow(title:String,icon:ImageVector,value:String?=null,sub:String?=null,
-    enabled:Boolean=true,dropdown:Boolean=false,click:()->Unit){
+internal fun SettingsRow(title:String,icon:ImageVector,value:String?=null,sub:String?=null,
+    enabled:Boolean=true,dropdown:Boolean=false,modifier:Modifier=Modifier,click:()->Unit){
     val view=LocalView.current
     val feedback=FeedbackEnabled.current
-    Row(Modifier.fillMaxWidth().heightIn(min=56.dp)
+    Row(modifier.fillMaxWidth().heightIn(min=56.dp)
         .clip(RoundedCornerShape(14.dp)).clickable(enabled=enabled){haptic(view,feedback);click()}
         .padding(horizontal=8.dp,vertical=7.dp),
         verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(11.dp)){
@@ -115,24 +118,39 @@ private fun SettingsToggle(title:String,icon:ImageVector,checked:Boolean,sub:Str
 @Composable
 private fun ChoiceRow(title:String,icon:ImageVector,options:List<String>,selected:Int,
                       sub:String?=null,optionIcons:List<ImageVector>?=null,choose:(Int)->Unit){
-    val view=LocalView.current
-    val feedback=FeedbackEnabled.current
+    val menu=LocalGlassMenu.current
+    val confirm=rememberHaptic(MistHaptic.Confirm)
+    var anchor by remember{mutableStateOf(Rect.Zero)}
     var open by remember{mutableStateOf(false)}
-    SettingsRow(title,icon,options.getOrNull(selected),sub,dropdown=true){open=true}
-    if(open&&!LocalNavigationPreview.current)Panel(title,{open=false}){
-        SettingsGroup {
-            options.forEachIndexed{index,label->
-                if(index>0)SettingsDivider()
-                Row(Modifier.fillMaxWidth().heightIn(min=50.dp).clip(RoundedCornerShape(14.dp)).clickable{
-                    open=false
-                    if(index!=selected)haptic(view,feedback,MistHaptic.Confirm)
-                    choose(index)
-                }.padding(horizontal=12.dp,vertical=9.dp),verticalAlignment=Alignment.CenterVertically,
-                    horizontalArrangement=Arrangement.spacedBy(10.dp)){
-                    optionIcons?.getOrNull(index)?.let{SettingsIcon(it)}
-                    Text(label,Modifier.weight(1f),fontSize=16.sp)
-                    if(index==selected)Icon(Icons.Rounded.Check,"当前选择",tint=accent,modifier=Modifier.size(20.dp))
-                }
+    val latestChoose by rememberUpdatedState(choose)
+    val preview=LocalNavigationPreview.current
+    SettingsRow(title,icon,options.getOrNull(selected),sub,dropdown=true,
+        modifier=Modifier.onGloballyPositioned{anchor=it.boundsInRoot()}){
+        if(!preview){
+            if(menu!=null&&anchor.width>0f&&anchor.height>0f)menu.show(anchor,title,
+                options.mapIndexed{index,label->
+                    GlassMenuAction(label,optionIcons?.getOrNull(index)?:icon,selected=index==selected){
+                        latestChoose(index)
+                    }
+                },compact=true,tag="settings-choice-menu")
+            else open=true
+        }
+    }
+    // Reader panels own a separate bounded overlay. A compact centered choice
+    // instead of another half-screen bottom sheet preserves parent scroll state.
+    if(open&&!preview)Panel(title,{open=false},centered=true){
+        options.forEachIndexed{index,label->
+            if(index>0)SettingsDivider()
+            Row(Modifier.fillMaxWidth().heightIn(min=44.dp).clip(RoundedCornerShape(13.dp)).clickable{
+                open=false
+                if(index!=selected)confirm()
+                latestChoose(index)
+            }.padding(horizontal=8.dp,vertical=9.dp),verticalAlignment=Alignment.CenterVertically,
+                horizontalArrangement=Arrangement.spacedBy(10.dp)){
+                val ink=MaterialTheme.colorScheme.onSurface
+                optionIcons?.getOrNull(index)?.let{Icon(it,null,modifier=Modifier.size(18.dp),tint=ink)}
+                Text(label,Modifier.weight(1f),fontSize=14.sp,fontWeight=FontWeight.Medium)
+                if(index==selected)Icon(Icons.Rounded.Check,"当前选择",tint=ink,modifier=Modifier.size(17.dp))
             }
         }
     }
@@ -167,11 +185,8 @@ internal fun ReadingSettings43(l:Library) {
                 change={l.changeReadingPreference("remindFavorite",it)})
             SettingsDivider()
             SettingsToggle("自动跳转最近阅读",Icons.Outlined.PlayArrow,l.resumeOnStartup,
-                "冷启动时继续阅读；无痕模式暂停",
+                "冷启动时继续上一次阅读",
                 change={l.changeReadingPreference("resumeOnStartup",it)})
-            SettingsDivider()
-            SettingsToggle("不保存历史",Icons.Outlined.VisibilityOff,l.incognito,
-                "无痕阅读，不保存本次阅读历史及临时章节缓存",change=l::changeIncognito)
         }
         SettingsGroup("阅读显示"){
             SettingsToggle("显示状态栏",Icons.Outlined.ViewDay,l.readerShowStatusBar,
@@ -179,10 +194,10 @@ internal fun ReadingSettings43(l:Library) {
             if(!l.readerShowStatusBar){
                 SettingsDivider()
                 SettingsToggle("显示时间",Icons.Outlined.Schedule,l.readerShowTime,
-                    "隐藏状态栏时在左下角显示当前时间",change={l.changeReadingPreference("readerShowTime",it)})
+                    "隐藏状态栏时显示当前时间",change={l.changeReadingPreference("readerShowTime",it)})
                 SettingsDivider()
                 SettingsToggle("显示页码",Icons.Outlined.Pin,l.readerShowPageNumber,
-                    "隐藏状态栏时在右下角显示本话页数",change={l.changeReadingPreference("readerShowPageNumber",it)})
+                    "隐藏状态栏时显示本话页数",change={l.changeReadingPreference("readerShowPageNumber",it)})
             }
             SettingsDivider()
             SettingsToggle("智能去白边",Icons.Outlined.Crop,l.readerAutoCrop,
@@ -192,16 +207,22 @@ internal fun ReadingSettings43(l:Library) {
                 "关闭时跟随系统休眠",change={l.changeReadingPreference("readerAlwaysOn",it)})
         }
         SettingsGroup("阅读辅助"){
-            SettingsToggle("智能换源",Icons.Outlined.SwapHoriz,l.readerSmartSwitch,
-                "整话加载失败时查找已确认的同作品同章节",
-                change={l.changeReadingPreference("readerSmartSwitch",it)})
-            SettingsDivider()
             SettingsToggle("音量键翻页",Icons.Outlined.VolumeUp,l.readerVolumePaging,
                 change={l.changeReadingPreference("readerVolumePaging",it)})
         }
-        if(l.screen!=Screen.Reader)SettingsGroup("图源"){
+    }
+}
+
+@Composable
+private fun SourceSettings(l:Library){
+    Column(verticalArrangement=Arrangement.spacedBy(14.dp)){
+        SettingsGroup {
             SettingsToggle("智能校验",Icons.Outlined.FactCheck,l.smartSourceValidation,
                 "导入新增图源后自动后台校验",change=l::changeSmartSourceValidation)
+            SettingsDivider()
+            SettingsToggle("智能换源",Icons.Outlined.SwapHoriz,l.readerSmartSwitch,
+                "整话加载失败时查找已确认的同作品同章节",
+                change={l.changeReadingPreference("readerSmartSwitch",it)})
         }
     }
 }
@@ -219,6 +240,9 @@ private fun AppearanceSettings(l:Library) {
                     else->{look.selectTheme(0);l.dark=it==2;l.toggle("dark",l.dark)}
                 }
             }
+            SettingsDivider()
+            SettingsToggle("纯黑背景",Icons.Outlined.InvertColors,look.pureBlack,
+                "仅在深色模式下生效",change=look::selectPureBlack)
             SettingsDivider()
             ChoiceRow("主题色",Icons.Outlined.Palette,paletteNames,paletteIds.indexOf(look.palette).coerceAtLeast(0),
                 optionIcons=listOf(Icons.Outlined.Palette,Icons.Outlined.InvertColors)){look.selectPalette(paletteIds[it])}
@@ -242,9 +266,11 @@ private fun AppearanceSettings(l:Library) {
 @Composable
 private fun LauncherIconChoice(l:Library){
     val manager=l.host.launcherIcon
+    val confirm=rememberHaptic(MistHaptic.Confirm)
+    val warning=rememberHaptic(MistHaptic.Warning)
     var choosing by remember{mutableStateOf(false)}
     SettingsRow("应用图标",Icons.Outlined.Apps,manager.current.title){choosing=true}
-    if(choosing&&!LocalNavigationPreview.current)Panel("应用图标",{choosing=false}){
+    if(choosing&&!LocalNavigationPreview.current)Panel("应用图标",{choosing=false},centered=true){
         Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(12.dp)){
             MistLauncherIcon.entries.chunked(2).forEach{row->
                 Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(10.dp)){
@@ -254,8 +280,8 @@ private fun LauncherIconChoice(l:Library){
                         Glass(Modifier.weight(1f),radius=20.dp,panel=true){
                             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp))
                                 .clickable{
-                                    if(manager.select(item)){choosing=false;l.notify("已切换为${item.title}，桌面更新可能稍有延迟")}
-                                    else l.notify("图标切换未完成，请重试")
+                                    if(manager.select(item)){if(!selected)confirm();choosing=false;l.notify("已切换为${item.title}，桌面更新可能稍有延迟")}
+                                    else {warning();l.notify("图标切换未完成，请重试")}
                                 }.padding(12.dp),horizontalAlignment=Alignment.CenterHorizontally,
                                 verticalArrangement=Arrangement.spacedBy(7.dp)){
                                 if(icon!=null)Image(icon,item.title,Modifier.size(76.dp))
@@ -312,7 +338,7 @@ private fun StorageSettings(l:Library){
         }
     }
     SettingsGroup("存储"){
-        SettingsRow("离线下载",Icons.Outlined.Download,data?.let{bytesText(l,it.downloadBytes)},
+        SettingsRow("离线缓存",Icons.Outlined.Download,data?.let{bytesText(l,it.downloadBytes)},
             "已保存 ${l.saved.size} 个章节"){l.go(Screen.Downloads)}
         SettingsDivider()
         SettingsRow("本地漫画",Icons.Outlined.Folder,data?.let{bytesText(l,it.localBytes)},"查看已导入的本地副本"){l.sheet="local-library"}
@@ -333,19 +359,25 @@ private fun StorageSettings(l:Library){
         SettingsDivider()
         SettingsRow("刷新空间统计",Icons.Outlined.Refresh,enabled=!clearing){refresh++}
     }
-    SettingsNote("临时图片和预读章节按容量自动清理；离线下载永久保留。仅 Wi-Fi 下载在离线下载页设置。")
+    SettingsNote("临时图片和预读章节按容量自动清理；离线缓存不会被临时清理删除。仅 Wi-Fi 缓存在离线缓存页设置。")
     val target=confirm
-    if(target!=null)AlertDialog(onDismissRequest={confirm=null},title={Text("清理${target.label}")},
-        text={Text("仅清理这一类可重新获取的临时缓存。下载及本地漫画会保留。")},
-        confirmButton={TextButton(onClick={
-            confirm=null;clearing=true
-            scope.launch{
-                try{clearTemporaryCache(l,target);refresh++;l.notify("已清理${target.label}")}
-                catch(e:CancellationException){throw e}
-                catch(_:Exception){l.notify("清理未完成，请重试")}
-                finally{clearing=false}
-            }
-        }){Text("清理")}},dismissButton={TextButton(onClick={confirm=null}){Text("取消")}})
+    if(target!=null)CenteredGlassDialog50("清理${target.label}",{confirm=null},footer={
+        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End){
+            TextButton(onClick={haptic(l);confirm=null}){Text("取消")}
+            TextButton(onClick={
+                haptic(l,MistHaptic.Confirm)
+                confirm=null;clearing=true
+                scope.launch{
+                    try{clearTemporaryCache(l,target);refresh++;l.notify("已清理${target.label}")}
+                    catch(e:CancellationException){throw e}
+                    catch(_:Exception){l.notify("清理未完成，请重试")}
+                    finally{clearing=false}
+                }
+            }){Text("清理")}
+        }
+    }){
+        Text("仅清理这一类可重新获取的临时缓存。主动缓存及本地漫画会保留。")
+    }
 }
 
 @Composable
@@ -411,6 +443,7 @@ fun Settings(l:Library,onSectionChange:(Boolean)->Unit={}){
             val title=when(section){
                 "appearance"->"外观设置"
                 "reading"->"阅读设置"
+                "sources"->"图源设置"
                 "storage"->"存储空间"
                 "backup"->"备份恢复"
                 "about"->"关于雾漫"
@@ -433,6 +466,8 @@ fun Settings(l:Library,onSectionChange:(Boolean)->Unit={}){
                         SettingsRow("外观设置",Icons.Outlined.Palette){section="appearance"}
                         SettingsDivider()
                         SettingsRow("阅读设置",Icons.Outlined.MenuBook){section="reading"}
+                        SettingsDivider()
+                        SettingsRow("图源设置",Icons.Outlined.Layers){section="sources"}
                     }
                     SettingsGroup {
                         SettingsRow("存储空间",Icons.Outlined.Storage){section="storage"}
@@ -445,12 +480,11 @@ fun Settings(l:Library,onSectionChange:(Boolean)->Unit={}){
                 }
                 "appearance"->AppearanceSettings(l)
                 "reading"->ReadingSettings43(l)
+                "sources"->SourceSettings(l)
                 "about"->{
                     AboutBrand(l)
                     SettingsGroup {
-                        // Development previews have no release-channel update contract yet.
-                        // Exposing a disabled entry avoids reporting a fake update result.
-                        SettingsRow("检查更新",Icons.Outlined.SystemUpdate,sub="正式版发布后开放",enabled=false){}
+                        ReleaseUpdateEntry50(l)
                         SettingsDivider()
                         SettingsRow("项目地址",Icons.Outlined.Code,"GitHub"){openProjectPage(l,ProjectUrl)}
                         SettingsDivider()
@@ -477,7 +511,7 @@ fun Settings(l:Library,onSectionChange:(Boolean)->Unit={}){
                         SettingsDivider()
                         SettingsToggle("自动备份",Icons.Outlined.CloudOff,l.autoBackup,"默认仅在本机保存；可使用指定文件夹",change=l::changeAutoBackup)
                         SettingsDivider()
-                        SettingsRow("导出备份",Icons.Outlined.Save,sub="收藏、历史、公开图源及设置"){
+                        SettingsRow("导出备份",Icons.Outlined.Save,sub="收藏、阅读进度、公开图源及设置"){
                             if(l.backupFolder.isBlank())export.launch("雾漫备份.json") else l.exportBackupToFolder()
                         }
                         SettingsDivider()
@@ -488,23 +522,32 @@ fun Settings(l:Library,onSectionChange:(Boolean)->Unit={}){
                     SettingsNote(if(l.lastBackupAt>0L)"本机最近成功："+java.text.DateFormat.getDateTimeInstance().format(java.util.Date(l.lastBackupAt)) else "尚未记录本机成功备份")
                     SettingsNote(if(l.lastExternalBackupAt>0L)"外部最近成功："+java.text.DateFormat.getDateTimeInstance().format(java.util.Date(l.lastExternalBackupAt)) else "尚未记录外部成功备份")
                     if(l.backupFailure.isNotBlank())SettingsNote(l.backupFailure)
-                    SettingsNote("备份不含账号凭据、请求头、临时变量、漫画文件或下载内容。请妥善保存文件。")
+                    SettingsNote("备份不含账号凭据、请求头、临时变量、漫画文件或缓存内容。请妥善保存文件。")
                 }
                 else->LaunchedEffect(section){section=""}
             }
         }
     }
     val report=preview
-    if(report!=null)AlertDialog(onDismissRequest={preview=null},title={Text("备份恢复预览")},
-        text={Column(verticalArrangement=Arrangement.spacedBy(7.dp)){
-            Text("图源 ${report.sources} · 收藏 ${report.books}")
-            Text("历史 ${report.history} · 书签 ${report.bookmarks}")
-            Text("设置 ${report.settings} 项")
-            if(report.skipped>0)Text("不安全或不可移植记录 ${report.skipped} 项已跳过。",color=mute)
-            Text("仅合并现有数据，保留本地作品与下载；备份中的有效偏好会更新本机设置。",fontSize=13.sp,color=mute)
-        }},confirmButton={TextButton(enabled=!l.importing&&!l.sourcesSaving,onClick={preview=null;l.restorePreviewedBackup(report)}){Text("确认恢复")}},
-        dismissButton={TextButton(onClick={preview=null}){Text("取消")}})
-    if(backupError)AlertDialog(onDismissRequest={backupError=false},title={Text("无法读取备份")},
-        text={Text("文件不存在、格式不受支持或数据不完整。未修改本机记录。")},
-        confirmButton={TextButton(onClick={backupError=false}){Text("知道了")}})
+    if(report!=null)CenteredGlassDialog50("备份恢复预览",{preview=null},footer={
+        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End){
+            TextButton(onClick={haptic(l);preview=null}){Text("取消")}
+            TextButton(enabled=!l.importing&&!l.sourcesSaving,onClick={
+                haptic(l,MistHaptic.Confirm);preview=null;l.restorePreviewedBackup(report)
+            }){Text("确认恢复")}
+        }
+    }){
+        Text("图源 ${report.sources} · 收藏 ${report.books}")
+        Text("阅读进度 ${report.history} · 书签 ${report.bookmarks}")
+        Text("设置 ${report.settings} 项")
+        if(report.skipped>0)Text("不安全或不可移植记录 ${report.skipped} 项已跳过。",color=mute)
+        Text("仅合并现有数据，保留本地作品与主动缓存；备份中的有效偏好会更新本机设置。",fontSize=13.sp,color=mute)
+    }
+    if(backupError)CenteredGlassDialog50("无法读取备份",{backupError=false},footer={
+        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End){
+            TextButton(onClick={haptic(l);backupError=false}){Text("知道了")}
+        }
+    }){
+        Text("文件不存在、格式不受支持或数据不完整。未修改本机记录。")
+    }
 }

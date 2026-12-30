@@ -9,6 +9,14 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
@@ -162,13 +170,12 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
     var selecting by remember{mutableStateOf(false)}
     var selection by remember{mutableStateOf<Set<String>>(emptySet())}
     var swipeId by remember{mutableStateOf<String?>(null)}
-    var detailId by remember{mutableStateOf<String?>(null)}
-    var detailRules by remember{mutableStateOf(false)}
     var editingId by remember{mutableStateOf<String?>(null)}
     var deleteConfirm by remember{mutableStateOf<Set<String>?>(null)}
     var showImport by remember{mutableStateOf(false)}
     var showSubscriptions by remember{mutableStateOf(false)}
-    var showBatch by remember{mutableStateOf(false)}
+    val batchMenu=LocalGlassMenu.current
+    var batchAnchor by remember{mutableStateOf(Rect.Zero)}
     var showProgress by remember{mutableStateOf(false)}
     var manualCheckIds by remember{mutableStateOf<Set<String>?>(null)}
     var manualFollowup by remember{mutableStateOf(false)}
@@ -195,10 +202,9 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
         if(view.isNotEmpty())listState.scrollToItem(0)
     }
     val mutableSources=!l.importing&&l.ready&&!l.sourcesSaving
-    val detail=providers.firstOrNull{it.id==detailId}
     val editing=providers.firstOrNull{it.id==editingId}
-    val anyModal=detail!=null||editing!=null||deleteConfirm!=null||showImport||showSubscriptions||
-        showBatch||showProgress||manualCheckIds!=null||showAi||groupAction!=null||l.previewImportReport!=null
+    val anyModal=editing!=null||deleteConfirm!=null||showImport||showSubscriptions||
+        showProgress||manualCheckIds!=null||showAi||groupAction!=null||l.previewImportReport!=null
     LaunchedEffect(l.sourceTestCompletion) {
         if(l.sourceTestCompletion!=seenCompletion) {
             seenCompletion=l.sourceTestCompletion
@@ -368,7 +374,7 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
                         onTap={when{
                             selecting->toggle(p.id)
                             swipeId!=null->swipeId=null
-                            else->{feedback();manualFollowup=false;detailId=p.id;detailRules=false}
+                            else->{feedback();manualFollowup=false;l.openSourceBrowse(p.id)}
                         }},
                         onLongPress={toggle(p.id)},
                         swipeOpen=swipeId==p.id,
@@ -395,61 +401,56 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
                     }
                     SourceAction(Icons.Rounded.DeleteOutline,"删除",Modifier.weight(1f),enabled=mutableSources&&selected.isNotEmpty(),
                         tint=MaterialTheme.colorScheme.error){deleteConfirm=selected}
-                    SourceAction(Icons.Rounded.MoreHoriz,"更多",Modifier.weight(1f),enabled=selected.isNotEmpty()){showBatch=true}
+                    SourceAction(Icons.Rounded.MoreHoriz,"更多",Modifier.weight(1f).onGloballyPositioned{batchAnchor=it.boundsInRoot()},enabled=selected.isNotEmpty()){
+                        val ids=selected
+                        batchMenu?.show(batchAnchor,"",buildList{
+                            if(l.ready)add(GlassMenuAction("校验所选",Icons.Rounded.Refresh){requestValidation(ids)})
+                            if(mutableSources&&providers.any{it.id in ids&&it.id in compatibleIds&&!it.active})
+                                add(GlassMenuAction("启用所选",Icons.Rounded.CheckCircle){l.setSourceEnabled(ids,true)})
+                            if(mutableSources&&providers.any{it.id in ids&&it.active})
+                                add(GlassMenuAction("停用所选",Icons.Rounded.PauseCircleOutline){l.setSourceEnabled(ids,false)})
+                            if(mutableSources){
+                                add(GlassMenuAction("置顶所选",Icons.Rounded.VerticalAlignTop){move(ids,true)})
+                                add(GlassMenuAction("置底所选",Icons.Rounded.VerticalAlignBottom){move(ids,false)})
+                            }
+                            add(GlassMenuAction("导出所选",Icons.Rounded.FileDownload){exportIds=ids;export.launch("雾漫所选图源.json")})
+                            add(GlassMenuAction("分享所选",Icons.Rounded.Share){
+                                scope.launch{
+                                    try{if(shareNativeSourcePack(ctx,l.providers.filter{it.id in ids})==0)l.notify("没有可安全分享的原生图源")}
+                                    catch(e:CancellationException){throw e}
+                                    catch(_:Exception){l.notify("分享失败，请尝试导出文件")}
+                                }
+                            })
+                            if(mutableSources)add(GlassMenuAction("加入分组",Icons.Rounded.FolderOpen){groupAction="add"})
+                            if(mutableSources&&providers.any{it.id in ids&&sourceGroups(it).isNotEmpty()})
+                                add(GlassMenuAction("移除分组",Icons.Rounded.FolderOpen){groupAction="remove"})
+                        },compact=true)
+                    }
                 }
             }
         }
     }
 
-    if(showImport)Panel("链接导入",{showImport=false}){
+    if(showImport)CenteredGlassDialog50("链接导入",{showImport=false}){
         Text("支持雾漫原生 JSON。保存后默认启用。"+if(l.smartSourceValidation)"新增图源会自动后台校验。" else "智能校验已关闭，可手动校验。",color=mute,fontSize=12.sp,modifier=Modifier.padding(bottom=7.dp))
         Field(l.sourceText,"粘贴图源链接"){l.sourceText=it}
         Button(onClick={showImport=false;l.prepareSourceImport()},modifier=Modifier.fillMaxWidth(),
             enabled=mutableSources&&l.sourceText.isNotBlank()){Text("导入")}
     }
     if(showAi)NativeSourceAiPanel(l){showAi=false}
-    if(showSubscriptions)Panel("图源订阅",{showSubscriptions=false}){
+    if(showSubscriptions)CenteredGlassDialog50("图源订阅",{showSubscriptions=false}){
         SourceSubscriptionManagement(l)
-    }
-    if(showBatch)Panel("所选图源 · ${selected.size}",{showBatch=false}){
-        Column(verticalArrangement=Arrangement.spacedBy(3.dp)){
-            ListMenuRow("校验所选",enabled=l.ready&&selected.isNotEmpty()){
-                showBatch=false;requestValidation(selected)
-            }
-            ListMenuRow("启用所选",enabled=mutableSources&&providers.any{it.id in selected&&it.id in compatibleIds&&!it.active}){
-                showBatch=false;l.setSourceEnabled(selected,true)
-            }
-            ListMenuRow("停用所选",enabled=mutableSources&&providers.any{it.id in selected&&it.active}){
-                showBatch=false;l.setSourceEnabled(selected,false)
-            }
-            ListMenuRow("置顶所选",enabled=mutableSources){showBatch=false;move(selected,true)}
-            ListMenuRow("置底所选",enabled=mutableSources){showBatch=false;move(selected,false)}
-            ListMenuRow("导出所选"){exportIds=selected;showBatch=false;export.launch("雾漫所选图源.json")}
-            ListMenuRow("分享所选"){
-                showBatch=false
-                val items=providers.filter{it.id in selected}
-                scope.launch{
-                    try{if(shareNativeSourcePack(ctx,items)==0)l.notify("没有可安全分享的原生图源")}
-                    catch(e:CancellationException){throw e}
-                    catch(_:Exception){l.notify("分享失败，请尝试导出文件")}
-                }
-            }
-            ListMenuRow("加入分组",enabled=mutableSources){showBatch=false;groupAction="add"}
-            ListMenuRow("移除分组",enabled=mutableSources&&providers.any{it.id in selected&&sourceGroups(it).isNotEmpty()}){
-                showBatch=false;groupAction="remove"
-            }
-        }
     }
     manualCheckIds?.let{ids->
         var keyword by remember(ids){mutableStateOf("")}
         val items=providers.filter{it.id in ids}
         // Avoid stacking dialogs over the source details sheet.
-        Panel("校验 ${items.size} 个图源",{manualCheckIds=null},footer={
+        CenteredGlassDialog50("校验 ${items.size} 个图源",{manualCheckIds=null},footer={
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
                 OutlinedButton(onClick={manualCheckIds=null},modifier=Modifier.weight(1f)){Text("取消")}
                 Button(onClick={
                     if(l.testSources(items,keyword)){
-                        manualFollowup=true;clearSelection();detailId=null
+                        manualFollowup=true;clearSelection()
                     }
                     manualCheckIds=null
                 },modifier=Modifier.weight(1f),enabled=items.isNotEmpty()&&l.ready){Text("开始校验")}
@@ -485,11 +486,11 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
     }}
     deleteConfirm?.let{ids->
         val removing=ids.intersect(allIds)
-        Panel("删除 ${removing.size} 个图源？",{deleteConfirm=null},footer={
+        CenteredGlassDialog50("删除 ${removing.size} 个图源？",{deleteConfirm=null},footer={
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
                 OutlinedButton(onClick={deleteConfirm=null},modifier=Modifier.weight(1f)){Text("取消")}
                 Button(onClick={
-                    haptic(l,MistHaptic.Warning);l.deleteSources(removing);deleteConfirm=null;detailId=null;filter="";searchExpanded=false
+                    haptic(l,MistHaptic.Warning);l.deleteSources(removing);deleteConfirm=null;filter="";searchExpanded=false
                     manualFollowup=false;chooseCategory(null,null)
                 },modifier=Modifier.weight(1f),enabled=removing.isNotEmpty()&&mutableSources,
                     colors=ButtonDefaults.buttonColors(containerColor=MaterialTheme.colorScheme.error)){Text("确认删除")}
@@ -532,10 +533,7 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
             }
         }
     }
-    detail?.takeIf{manualCheckIds==null}?.let{p->
-        if(detailRules)SourceDetail(l,p,{detailRules=false},onTest={requestValidation(setOf(p.id))},onDelete={detailId=null;deleteConfirm=setOf(p.id)})
-        else SourceBrowse(l,p,{detailId=null},{detailRules=true},{detailId=null;l.open(it)})
-    }
+
 }
 
 /** A selected category is a neutral check, not a cover-palette tint. */
@@ -568,7 +566,7 @@ private fun GroupSourcePanel(add:Boolean,groups:List<String>,close:()->Unit,subm
 }
 
 @Composable
-private fun SourcePresentationPanel(p:Provider,close:()->Unit,enabled:Boolean,save:(String,List<String>,String)->Unit){
+private fun SourcePresentationPanel(p:Provider,close:()->Unit,enabled:Boolean,onAdvanced:(()->Unit)?=null,save:(String,List<String>,String)->Unit){
     var name by rememberSaveable(p.id){mutableStateOf(sourceDisplayName(p))}
     var groups by rememberSaveable(p.id){mutableStateOf(sourceGroups(p).joinToString("，"))}
     var remark by rememberSaveable(p.id){mutableStateOf(sourceDisplayRemark(p))}
@@ -581,76 +579,7 @@ private fun SourcePresentationPanel(p:Provider,close:()->Unit,enabled:Boolean,sa
             Field(groups,"分组（多个用逗号隔开）"){groups=it.take(1600)}
             OutlinedTextField(remark,{remark=it.take(1000)},modifier=Modifier.fillMaxWidth(),label={Text("备注")},minLines=2,maxLines=5,shape=rounded)
             Text("仅修改显示信息，不改变站点和原始解析规则。",fontSize=12.sp,color=mute)
-        }
-    }
-}
-
-@Composable
-fun SourceRecordsPanel(l:Library,close:()->Unit){
-    CompositionLocalProvider(LocalSourceHaptics provides l.touch) {
-        SourceRecordsBody(l,close)
-    }
-}
-@Composable
-private fun SourceRecordsBody(l:Library,close:()->Unit){
-    val providers=l.providers
-    val health=l.sourceInfo
-    val feedback=sourceHaptic()
-    var recordTab by rememberSaveable{mutableIntStateOf(1)}
-    val exportAudit=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")){uri->
-        uri?.let{l.exportSourceAudit(it)}
-    }
-    Panel("图源与诊断",close,scrollBody=false,footer={
-        TextButton(onClick={exportAudit.launch("雾漫画源诊断.json")},modifier=Modifier.fillMaxWidth()){Text("导出诊断报告")}
-    }){
-        Column(Modifier.heightIn(max=560.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
-            Filters(listOf("导入记录","校验记录"),recordTab){recordTab=it}
-            LazyColumn(Modifier.fillMaxWidth().weight(1f,fill=false),verticalArrangement=Arrangement.spacedBy(6.dp)){
-                if(recordTab==0){
-                    if(l.sourceImportAudit.isEmpty())item {
-                        val legacy=l.lastImportDiagnostics
-                        if(legacy==null)Hint("暂无导入记录")
-                        else {
-                            Hint("旧版最近导入 · "+legacy.summary)
-                            Text("已过滤 ${legacy.rejectedCount} 项",color=mute,fontSize=12.sp)
-                            legacy.issues.take(25).forEach{issue->Text("${issue.name} · ${issue.reason}",color=mute,fontSize=12.sp)}
-                        }
-                    }
-                    items(l.sourceImportAudit,key={it.time}){record->ImportAuditCard(record)}
-                }else {
-                    if(health.isEmpty()&&l.sourceHealthArchive.isEmpty())item{Hint("暂无校验记录")}
-                    items(providers.filter{it.id in health},key={it.id}){p->
-                        var expanded by remember(p.id){mutableStateOf(false)}
-                        val h=health[p.id] ?: return@items
-                        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(card).padding(10.dp)){
-                            Row(Modifier.fillMaxWidth().clickable{expanded=!expanded},verticalAlignment=Alignment.CenterVertically){
-                                Column(Modifier.weight(1f)){
-                                    Text(sourceDisplayName(p),fontWeight=FontWeight.Medium,maxLines=1,overflow=TextOverflow.Ellipsis)
-                                    Text("${sourceCondition(l.sourceReasons[p.id],l.sourceReasons[p.id]==null,h).title} · ${h.detail}",fontSize=12.sp,color=mute,maxLines=2,overflow=TextOverflow.Ellipsis)
-                                }
-                                Icon(if(expanded)Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,"查看详情",tint=mute)
-                            }
-                            if(expanded)HealthAuditDetails(h)
-                        }
-                    }
-                    if(l.sourceHealthArchive.isNotEmpty())item{
-                        Text("已删除或旧版规则的最近记录",fontWeight=FontWeight.SemiBold,fontSize=13.sp,color=mute)
-                    }
-                    itemsIndexed(l.sourceHealthArchive,key={i,r->"archived-$i-${r.archivedAt}"}){_,r->
-                        var expanded by remember(r){mutableStateOf(false)}
-                        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(card).padding(10.dp)){
-                            Row(Modifier.fillMaxWidth().clickable{feedback();expanded=!expanded},verticalAlignment=Alignment.CenterVertically){
-                                Column(Modifier.weight(1f)){
-                                    Text(r.name,fontWeight=FontWeight.Medium,maxLines=1,overflow=TextOverflow.Ellipsis)
-                                    Text("${r.reason} · ${r.health.status} · ${sourceRecordTime(r.archivedAt)}",color=mute,fontSize=12.sp)
-                                }
-                                Icon(if(expanded)Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,"历史详情",tint=mute)
-                            }
-                            if(expanded){Text(r.health.detail,color=mute,fontSize=12.sp);HealthAuditDetails(r.health)}
-                        }
-                    }
-                }
-            }
+            onAdvanced?.let{ListMenuRow("编辑原生规则",action=it)}
         }
     }
 }
@@ -665,100 +594,75 @@ private fun toneTitle(tone:SourceHealthTone):String=when(tone){
 
 @Composable
 private fun NativeSourceAiPanel(l:Library,close:()->Unit){
-    var site by rememberSaveable{mutableStateOf("")}
+    var input by remember{mutableStateOf("")}
     var description by rememberSaveable{mutableStateOf("")}
-    // Do not put a potentially large pasted rule in the saved-instance-state Bundle.
-    var originalRules by remember{mutableStateOf("")}
+    var kindOverride by remember{mutableStateOf<AiSourceKind50?>(null)}
+    var advanced by rememberSaveable{mutableStateOf(false)}
+    var includeFeedback by rememberSaveable{mutableStateOf(false)}
+    var working by remember{mutableStateOf(false)}
     val ctx=LocalContext.current
-    Panel("AI 制源",close,footer={
+    val scope=rememberCoroutineScope()
+    val detected=remember(input){detectAiSourceKind50(input)}
+    val kind=kindOverride?:detected
+    val matching=remember(input,detected,l.providers,l.sourceInfo){
+        if(detected==AiSourceKind50.Website||detected==AiSourceKind50.UnknownLink){
+            val host=publicSourceWebsite(Provider(mapOf("bookSourceUrl" to input.trim())))?.let{Uri.parse(it).host}
+            host?.let{h->l.providers.singleOrNull{Uri.parse(it.host).host.equals(h,true)}}
+                ?.let{p->l.sourceInfo[p.id]}
+        }else null
+    }
+    CenteredGlassDialog50("AI 制源",close,footer={
         Button(onClick={
-            runCatching{
-                val prompt=nativeSourceAiPrompt(site.trim(),description,originalRules)
-                val clipboard=ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("雾漫原生制源提示词",prompt))
-            }.onSuccess{l.notify("制源提示词已复制")}.onFailure{l.notify("请检查网站地址与规则，移除账号、凭据等敏感字段后再试")}
-        },enabled=site.isNotBlank()||originalRules.isNotBlank(),modifier=Modifier.fillMaxWidth()){Text("复制 AI 制源提示词")}
+            if(working)return@Button
+            working=true
+            val raw=input
+            val type=kind
+            val profile=if(advanced)AiSourceProfile50.Advanced else AiSourceProfile50.Short
+            val note=description
+            val diagnostic=if(includeFeedback)aiDiagnosticSummary50(matching) else ""
+            scope.launch{
+                try{
+                    val prompt=withContext(Dispatchers.Default){aiSourcePromptFromInput50(raw,type,profile,note,diagnostic)}
+                    val clipboard=ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                    clipboard.setPrimaryClip(android.content.ClipData.newPlainText("雾漫原生制源提示词",prompt))
+                    l.notify("制源提示词已复制")
+                    close()
+                }catch(e:CancellationException){throw e}
+                catch(_:Exception){l.notify("无法生成提示词，请检查公开链接或原规则，移除敏感字段并尝试分批")}
+                finally{working=false}
+            }
+        },enabled=!working&&detected!=AiSourceKind50.Invalid&&kind !in setOf(AiSourceKind50.Invalid,AiSourceKind50.UnknownLink),
+            modifier=Modifier.fillMaxWidth()){Text(if(working)"正在生成…" else "确定并复制")}
     }){
-        Column(verticalArrangement=Arrangement.spacedBy(7.dp)){
-            Text("填写有权访问和制作图源的网站，或粘贴不含账号、凭据的原规则。只生成本地提示词，由你自行复制给 AI；不自动联网。生成的原生 JSON 需重新导入校验。",color=mute,fontSize=12.sp)
-            Field(site,"网站地址（选填）"){site=it.take(500)}
+        Text("粘贴有权访问的网站地址、其他图源链接或原规则。识别类型后本地生成提示词，不自动联网。",color=mute,fontSize=12.sp)
+        OutlinedTextField(input,{input=it.take(65_536);kindOverride=null},modifier=Modifier.fillMaxWidth(),
+            label={Text("网站地址或图源")},minLines=2,maxLines=4,shape=rounded)
+        if(detected==AiSourceKind50.UnknownLink||kindOverride!=null){
+            Text("确认链接类型",color=mute,fontSize=12.sp)
+            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(6.dp)){
+                FilterChip(selected=kind==AiSourceKind50.Website,onClick={kindOverride=AiSourceKind50.Website},label={Text("网站")})
+                FilterChip(selected=kind==AiSourceKind50.RuleLink,onClick={kindOverride=AiSourceKind50.RuleLink},label={Text("图源链接")})
+            }
+        }else if(detected==AiSourceKind50.Website||detected==AiSourceKind50.RuleLink){
+            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                Text(if(detected==AiSourceKind50.Website)"已识别为网站" else "已识别为图源链接",fontSize=12.sp,color=mute,
+                    modifier=Modifier.weight(1f))
+                TextButton(onClick={kindOverride=if(kind==AiSourceKind50.Website)AiSourceKind50.RuleLink else AiSourceKind50.Website}){
+                    Text("切换")
+                }
+            }
+        }else if(detected==AiSourceKind50.RulePayload)Text("已识别为原规则，复制前将隔离敏感字段",color=mute,fontSize=12.sp)
+        if(input.isNotBlank()&&detected==AiSourceKind50.Invalid)Text("请输入普通公网链接或 JSON 原规则。",color=MaterialTheme.colorScheme.error,fontSize=12.sp)
+        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+            Text("完整规则说明",fontSize=13.sp,modifier=Modifier.weight(1f))
+            Switch(advanced,{advanced=it})
+        }
+        if(advanced){
             Field(description,"补充说明（选填）"){description=it.take(500)}
-            OutlinedTextField(originalRules,{originalRules=it.take(65536)},modifier=Modifier.fillMaxWidth(),
-                label={Text("原图源规则（选填）")},minLines=3,maxLines=6,shape=rounded)
-        }
-    }
-}
-
-private fun sourceRecordTime(time:Long):String = if(time>0)
-    java.text.SimpleDateFormat("MM-dd HH:mm",java.util.Locale.ROOT).format(java.util.Date(time)) else "暂无"
-
-@Composable
-private fun ImportAuditCard(report:SourceImportAudit){
-    var expanded by remember(report.time){mutableStateOf(false)}
-    var page by remember(report.time){mutableIntStateOf(0)}
-    val pageSize=25
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(card).padding(10.dp)){
-        Row(Modifier.fillMaxWidth().clickable{expanded=!expanded},verticalAlignment=Alignment.CenterVertically){
-            Column(Modifier.weight(1f)){
-                Text("${report.phase} · ${sourceRecordTime(report.time)}",fontWeight=FontWeight.Medium)
-                Text(report.summary,color=mute,fontSize=12.sp)
-                if(report.reasonCounts.isNotEmpty())Text(report.reasonCounts.entries.joinToString(" · "){"${it.key} ${it.value}"},color=mute,fontSize=11.sp)
+            if(matching!=null)Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                Text("附加脱敏诊断阶段",fontSize=13.sp,modifier=Modifier.weight(1f))
+                Switch(includeFeedback,{includeFeedback=it})
             }
-            Icon(if(expanded)Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,"查看导入明细",tint=mute)
-        }
-        if(expanded){
-            report.entries.drop(page*pageSize).take(pageSize).forEach{entry->
-                HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant.copy(.2f),modifier=Modifier.padding(vertical=3.dp))
-                Text("#${entry.index} ${entry.name.ifBlank{"未知图源"}} · ${entry.result}",fontSize=13.sp,fontWeight=FontWeight.Medium)
-                Text("${entry.format} · ${entry.detail}",color=mute,fontSize=12.sp)
-            }
-            if(report.entries.size>pageSize)Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){
-                TextButton(onClick={page--},enabled=page>0){Text("上一页")}
-                TextButton(onClick={page++},enabled=(page+1)*pageSize<report.entries.size){Text("下一页")}
-            }
-            if(report.total>report.entries.size)Hint("另有 ${report.total-report.entries.size} 条重复或超出本地记录上限，见导入汇总。")
-        }
-    }
-}
-
-@Composable
-private fun HealthAuditDetails(health:SourceHealth){
-    val verified=maxOf(health.lastVerifiedAt,if(health.status=="正常")health.checkedAt else 0)
-    Text("最近校验：${sourceRecordTime(health.checkedAt)} · ${health.ms} ms",color=mute,fontSize=12.sp)
-    Text("最近联网样本成功：${sourceRecordTime(verified)}",color=mute,fontSize=12.sp)
-    Text("最近缓存解码：${sourceRecordTime(health.lastCachedAt)}",color=mute,fontSize=12.sp)
-    // Show the four dimensions even if a check stopped before later stages.
-    val dimensions=listOf("搜索" to "搜索","推荐" to "发现","目录" to "目录","画页" to "画页")
-    Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(6.dp)){
-        dimensions.forEach{(title,label)->
-            val latest=health.stages.filter{it.label==label}
-            val outcome=when{
-                latest.any{it.outcome=="预览"}->"预览"
-                latest.any{it.outcome=="需要授权"}->"需授权"
-                latest.any{it.outcome=="通过"}&&latest.any{it.outcome in setOf("失败","部分","暂不可达")}->"部分"
-                latest.any{it.outcome=="通过"}->"通过"
-                latest.any{it.outcome=="失败"}->"失败"
-                latest.any{it.outcome=="跳过"}->"未声明"
-                latest.isEmpty()->"未测"
-                else->"未确认"
-            }
-            Column(Modifier.weight(1f).clip(RoundedCornerShape(9.dp)).background(card.copy(.7f)).padding(vertical=6.dp),
-                horizontalAlignment=Alignment.CenterHorizontally){
-                Text(title,fontSize=11.sp,color=mute)
-                Text(outcome,fontSize=11.sp,fontWeight=FontWeight.Medium)
-            }
-        }
-    }
-    health.stages.forEach{stage->
-        Text("${stage.label} · ${stage.outcome} · ${stage.detail}",color=if(stage.outcome=="失败")MaterialTheme.colorScheme.error else mute,fontSize=12.sp)
-    }
-    val streak=health.attempts.asReversed().takeWhile(::deterministicContentAttempt).size
-    if(streak>0)Text("连续明确解析失败：$streak 次",color=mute,fontSize=12.sp)
-    if(health.attempts.size>1){
-        Text("最近检测",fontSize=13.sp,fontWeight=FontWeight.Medium,modifier=Modifier.padding(top=5.dp))
-        health.attempts.asReversed().drop(1).forEach{attempt->
-            Text("${sourceRecordTime(attempt.time)} · ${attempt.status} · ${attempt.detail}",color=mute,fontSize=12.sp)
-            attempt.stages.forEach{stage->Text("  ${stage.label} · ${stage.outcome} · ${stage.detail}",color=mute,fontSize=11.sp)}
         }
     }
 }
@@ -770,31 +674,29 @@ private fun SourceAction(icon:androidx.compose.ui.graphics.vector.ImageVector,la
     val ink=if(enabled)tint else mute.copy(.6f)
     Column(modifier.clip(RoundedCornerShape(14.dp)).clickable(enabled=enabled,role=Role.Button,onClick={feedback();action()})
         .padding(vertical=9.dp),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(3.dp)){
-        if(invertIcon)Row(Modifier.height(21.dp),verticalAlignment=Alignment.CenterVertically,
-            horizontalArrangement=Arrangement.spacedBy(2.dp)){
-            Icon(Icons.Rounded.RadioButtonChecked,null,tint=ink,modifier=Modifier.size(13.dp))
-            Icon(Icons.Rounded.RadioButtonUnchecked,null,tint=ink,modifier=Modifier.size(13.dp))
-        }else Icon(icon,null,tint=ink,modifier=Modifier.size(21.dp))
+        if(invertIcon)Icon(Icons.Rounded.SwapHoriz,null,tint=ink,modifier=Modifier.size(21.dp))
+        else Icon(icon,null,tint=ink,modifier=Modifier.size(21.dp))
         Text(label,fontSize=11.sp,maxLines=1,overflow=TextOverflow.Ellipsis,color=ink)
     }
 }
 
 @Composable
-private fun SourceSearchField(value:String,modifier:Modifier=Modifier,onFocus:(Boolean)->Unit={},changed:(String)->Unit){
+private fun SourceSearchField(value:String,modifier:Modifier=Modifier,onFocus:(Boolean)->Unit={},
+    placeholder:String="搜索图源",tag:String="source-search",onSubmit:(()->Unit)?=null,changed:(String)->Unit){
     val focus=LocalFocusManager.current
     val textColor=MaterialTheme.colorScheme.onSurface
     val feedback=sourceHaptic()
     BasicTextField(value,changed,modifier=modifier.height(46.dp).clip(RoundedCornerShape(16.dp))
-        .background(card.copy(.85f)).onFocusChanged{onFocus(it.isFocused)}.testTag("source-search"),singleLine=true,
+        .background(card.copy(.85f)).onFocusChanged{onFocus(it.isFocused)}.testTag(tag),singleLine=true,
         textStyle=TextStyle(color=textColor,fontSize=14.sp),cursorBrush=SolidColor(accent),
         keyboardOptions=KeyboardOptions(imeAction=ImeAction.Search),
-        keyboardActions=KeyboardActions(onSearch={focus.clearFocus()}),
+        keyboardActions=KeyboardActions(onSearch={focus.clearFocus();onSubmit?.invoke()}),
         decorationBox={innerTextField->
             Row(Modifier.fillMaxSize().padding(start=11.dp,end=5.dp),verticalAlignment=Alignment.CenterVertically,
                 horizontalArrangement=Arrangement.spacedBy(7.dp)){
                 Icon(Icons.Rounded.Search,null,tint=mute,modifier=Modifier.size(19.dp))
                 Box(Modifier.weight(1f),contentAlignment=Alignment.CenterStart){
-                    if(value.isEmpty())Text("搜索图源",color=mute,fontSize=13.sp,maxLines=1)
+                    if(value.isEmpty())Text(placeholder,color=mute,fontSize=13.sp,maxLines=1)
                     innerTextField()
                 }
                 if(value.isNotEmpty())IconButton(onClick={feedback();changed("")},modifier=Modifier.size(35.dp)){
@@ -975,14 +877,32 @@ private fun SourceCapabilities(p:Provider) {
 }
 
 @Composable
-private fun SourceBrowse(l:Library,p:Provider,close:()->Unit,details:()->Unit,open:(Book)->Unit){
+fun SourceBrowseScreen(l:Library){
+    val p=l.providers.firstOrNull{it.id==l.sourceBrowseId}
+    if(p==null){
+        Column(Modifier.fillMaxSize().padding(16.dp)){
+            Tool(Icons.Rounded.ArrowBack,"返回"){l.back()}
+            Hint("图源已删除")
+        }
+        return
+    }
+    CompositionLocalProvider(LocalSourceHaptics provides l.touch){SourceBrowse(l,p)}
+}
+
+@Composable
+private fun SourceBrowse(l:Library,p:Provider){
     val feeds by produceState<List<DiscoveryFeedRule>>(emptyList(),p.rules,p.active){
         value=withContext(Dispatchers.Default){runCatching{discoveryFeeds(p)}.getOrDefault(emptyList())}
     }
     val website=remember(p.rules){publicSourceWebsite(p)}
-    var chosenId by remember(p.id){mutableStateOf<String?>(null)}
+    var chosenId by rememberSaveable(p.id){mutableStateOf<String?>(null)}
     var search by rememberSaveable(p.id){mutableStateOf("")}
-    var submitted by remember(p.id){mutableStateOf("")}
+    var submitted by rememberSaveable(p.id){mutableStateOf("")}
+    var searchExpanded by rememberSaveable(p.id){mutableStateOf(submitted.isNotBlank())}
+    var searchFocused by remember{mutableStateOf(false)}
+    var showDiagnostics by remember{mutableStateOf(false)}
+    var editing by remember{mutableStateOf(false)}
+    var editRules by remember{mutableStateOf(false)}
     var retry by remember(p.id){mutableIntStateOf(0)}
     var page by remember(p.id){mutableIntStateOf(1)}
     var canMore by remember(p.id){mutableStateOf(false)}
@@ -990,152 +910,197 @@ private fun SourceBrowse(l:Library,p:Provider,close:()->Unit,details:()->Unit,op
     var busy by remember(p.id){mutableStateOf(false)}
     var error by remember(p.id){mutableStateOf("")}
     val chosen=feeds.firstOrNull{it.id==chosenId}?:feeds.firstOrNull()
-    val listState=rememberLazyListState()
+    val gridState=rememberLazyGridState()
     val feedback=sourceHaptic()
     val checked=l.sourceInfo[p.id]
     val canEnable=l.sourceReasons.containsKey(p.id)&&l.sourceReasons[p.id]==null
     val condition=sourceCondition(l.sourceReasons[p.id],canEnable,checked)
-    fun submit(){
-        if(search.isNotBlank()){feedback();page=1;submitted=search.trim();retry++}
+    val scope=rememberCoroutineScope()
+    val ctx=LocalContext.current
+    val focus=LocalFocusManager.current
+    val exportAudit=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")){uri->
+        uri?.let{l.exportSourceAudit(it)}
     }
+    val searchOpen by rememberUpdatedState(searchExpanded)
+    val editingSearch by rememberUpdatedState(searchFocused||search.isNotBlank()||submitted.isNotBlank())
+    val revealThreshold=with(LocalDensity.current){44.dp.toPx()}
+    val reveal=remember(gridState,revealThreshold){
+        object:NestedScrollConnection{
+            var amount=0f
+            override fun onPreScroll(available:Offset,source:NestedScrollSource):Offset{
+                if(source!=NestedScrollSource.UserInput||abs(available.x)>abs(available.y)){amount=0f;return Offset.Zero}
+                amount=when{
+                    !searchOpen&&!gridState.canScrollBackward&&available.y>0f->amount.coerceAtLeast(0f)+available.y
+                    searchOpen&&!editingSearch&&available.y<0f->amount.coerceAtMost(0f)+available.y
+                    else->0f
+                }
+                if(amount>=revealThreshold){searchExpanded=true;amount=0f}
+                if(amount<=-revealThreshold){searchExpanded=false;amount=0f}
+                return Offset.Zero
+            }
+            override suspend fun onPreFling(available:Velocity):Velocity{amount=0f;return Velocity.Zero}
+        }
+    }
+    fun submit(){
+        if(search.isNotBlank()){feedback();focus.clearFocus();page=1;submitted=search.trim();retry++}
+    }
+    fun closeSearch(){
+        focus.clearFocus();search="";submitted="";searchExpanded=false;page=1;retry++
+    }
+    BackHandler(enabled=searchExpanded&&!showDiagnostics&&!editing&&!editRules){closeSearch()}
     LaunchedEffect(chosen?.id,submitted,retry,page,p.rules,p.active){
-        if(page==1){books=emptyList();canMore=false}
-        error="";busy=false
         val query=submitted.takeIf(String::isNotBlank)
+        if(page==1){books=emptyList();canMore=false;gridState.scrollToItem(0)}
+        error="";busy=false
         val feed=chosen
         if(!p.active||(!p.searchUsable&&query!=null)||(!p.discoveryUsable&&query==null)||query==null&&feed==null)return@LaunchedEffect
         busy=true
         try{
-            val fresh=sourceToolNetwork{
-                if(query!=null)SourceRouter.search(p,query,page)
-                else SourceRouter.discover(p,requireNotNull(feed),page=page)
+            val result=sourceToolNetwork{
+                if(query!=null)SourceRouter.searchPage(p,query,page)
+                else requireNotNull(feed).let{selectedFeed->
+                    SearchPageResult(SourceRouter.discover(p,selectedFeed,page=page),discoveryCanRequestPage(p,selectedFeed,page+1))
+                }
             }
+            val fresh=withContext(Dispatchers.Default){result.books.mapNotNull(::normalizedComicBook).filter{it.sid==p.id}}
+            if(query==null&&feed!=null)l.noteBrowseRecommendation50(p,feed,fresh)
             val oldCount=books.size
-            books=(books+fresh).distinctBy{it.sid to it.url}
-            canMore=fresh.isNotEmpty()&&books.size>oldCount&&page<20&&
-                (query!=null||feed?.let{discoveryCanRequestPage(p,it,page+1)}==true)
+            books=(books+fresh).distinctBy{it.sid to it.url}.take(1600)
+            canMore=fresh.isNotEmpty()&&books.size>oldCount&&page<20&&books.size<1600&&result.hasNext
             if(books.isEmpty())error=if(query==null)"此栏目暂时没有漫画" else "未找到匹配漫画"
         }catch(e:CancellationException){throw e}
         catch(e:Exception){error=sourceDiagnostic(e.message);canMore=false}
         finally{busy=false}
     }
-    LaunchedEffect(books.size,page){if(page==1&&books.isNotEmpty())listState.scrollToItem(0)}
-    // Only a deliberate scroll into the list end triggers a new page. Avoid eager
-    // repeated loads when the first page is shorter than the viewport.
-    LaunchedEffect(listState,books.size,canMore,busy){
-        if(canMore&&!busy)snapshotFlow{
-            listState.isScrollInProgress&&listState.firstVisibleItemIndex>0&&
-                (listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index?:-1)>=books.lastIndex-2
+    // Bounded near-end paging. It also fills a short first screen; empty pages,
+    // duplicates and transport errors stop the observer until explicit retry.
+    LaunchedEffect(gridState,books.size,canMore,busy){
+        if(canMore&&!busy&&books.isNotEmpty())snapshotFlow{
+            val layout=gridState.layoutInfo
+            layout.totalItemsCount>=books.size&&
+                (layout.visibleItemsInfo.lastOrNull()?.index?:-1)>=books.lastIndex-2
         }.collect{atEnd->if(atEnd&&!busy&&canMore){canMore=false;page++}}
     }
-    Panel(sourceDisplayName(p),close,scrollBody=false){
-        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
-            Column(Modifier.weight(1f)){
-                Text(sourceStatusLabel(condition,l.sourceReasons[p.id],checked),color=conditionColor(condition,checked),fontSize=13.sp,fontWeight=FontWeight.Medium)
-                if(website!=null)Text(Uri.parse(website).host.orEmpty(),color=mute,fontSize=11.sp,maxLines=1)
+    Column(Modifier.fillMaxSize().testTag("source-browse-page")){
+        Row(Modifier.fillMaxWidth().padding(start=9.dp,end=12.dp,top=6.dp,bottom=4.dp),
+            verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(4.dp)){
+            Tool(Icons.Rounded.ArrowBack,"返回"){l.back()}
+            Text(sourceDisplayName(p),fontWeight=FontWeight.Bold,fontSize=22.sp,
+                modifier=Modifier.weight(1f),maxLines=1,overflow=TextOverflow.Ellipsis)
+            Bubble(Icons.Rounded.Info,"图源诊断"){showDiagnostics=true}
+            HeaderMenu49(Icons.Rounded.MoreHoriz,"更多"){
+                buildList{
+                    if(p.discoveryUsable&&p.readUsable){
+                        val included=l.recommendationIncluded50(p)
+                        add(GlassMenuAction(if(included)"移出推荐" else "加入推荐",
+                            if(included)Icons.Rounded.RemoveCircleOutline else Icons.Rounded.AddCircleOutline){l.updateRecommendationInclusion50(p,!included)})
+                        add(GlassMenuAction("设为首页",Icons.Rounded.Home){l.setHomeRecommendation50(p)})
+                    }
+                    if(p.active)add(GlassMenuAction("刷新栏目",Icons.Rounded.Refresh){page=1;retry++})
+                    add(GlassMenuAction("编辑图源",Icons.Rounded.Edit){editing=true})
+                    add(GlassMenuAction("分享图源",Icons.Rounded.Share){
+                        scope.launch{
+                            try{if(shareNativeSourcePack(ctx,listOf(p))==0)l.notify("没有可安全分享的原生图源")}
+                            catch(e:CancellationException){throw e}
+                            catch(_:Exception){l.notify("分享失败，请尝试导出文件")}
+                        }
+                    })
+                }
             }
-            Tool(Icons.Rounded.MoreHoriz,"规则与诊断"){details()}
         }
-        sourceDisplayRemark(p).takeIf{it.isNotBlank()}?.let{
-            Text(it,color=mute,fontSize=12.sp,maxLines=2,overflow=TextOverflow.Ellipsis)
+        Row(Modifier.fillMaxWidth().padding(horizontal=17.dp,vertical=4.dp),horizontalArrangement=Arrangement.spacedBy(7.dp),
+            verticalAlignment=Alignment.CenterVertically){
+            if(website!=null)Text(Uri.parse(website).host.orEmpty(),color=mute,fontSize=11.sp,
+                maxLines=1,overflow=TextOverflow.Ellipsis,modifier=Modifier.weight(1f,fill=false))
+            Text(sourceStatusLabel(condition,l.sourceReasons[p.id],checked),color=conditionColor(condition,checked),fontSize=11.sp,
+                maxLines=1,overflow=TextOverflow.Ellipsis)
+            Text(l.recommendationLabel50(p),color=mute,fontSize=11.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
         }
         if(!p.active){
             Hint("图源已停用")
             Button(onClick={l.setSourceEnabled(setOf(p.id),true)},enabled=canEnable&&!l.importing&&!l.sourcesSaving,
-                modifier=Modifier.fillMaxWidth().padding(top=8.dp)){Text("启用图源")}
+                modifier=Modifier.fillMaxWidth().padding(16.dp)){Text("启用图源")}
         }else{
-            if(p.searchUsable){
-                Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
-                    Field(search,"在此图源内搜索",Modifier.weight(1f),onEnter={submit()}){search=it.take(120)}
+            if(p.searchUsable&&searchExpanded){
+                Row(Modifier.fillMaxWidth().padding(horizontal=15.dp,vertical=5.dp),
+                    verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(5.dp)){
+                    SourceSearchField(search,Modifier.weight(1f),onFocus={searchFocused=it},
+                        placeholder="搜索此图源",tag="source-browse-search",onSubmit={submit()}){search=it.take(120)}
                     Tool(Icons.Rounded.Search,"搜索此图源",feedback=false){submit()}
+                    Tool(Icons.Rounded.Close,"收起搜索"){closeSearch()}
                 }
-                if(submitted.isNotEmpty())ListMenuRow("返回栏目"){submitted="";search="";page=1}
             }
             if(submitted.isEmpty()&&feeds.isNotEmpty()&&p.discoveryUsable){
-                Filters(feeds.map{it.title},feeds.indexOfFirst{it.id==chosen?.id}){index->chosenId=feeds[index].id;page=1}
-            }else if(submitted.isEmpty()&&feeds.isEmpty()){
-                Hint(if(p.searchUsable)"此图源没有推荐栏目，可以直接搜索" else "此图源暂不支持搜索或推荐")
+                Box(Modifier.padding(horizontal=13.dp,vertical=3.dp)){
+                    Filters(feeds.map{it.title},feeds.indexOfFirst{it.id==chosen?.id}){index->chosenId=feeds[index].id;page=1}
+                }
             }
-            if(books.isNotEmpty()||busy||error.isNotEmpty()){
-                LazyColumn(Modifier.fillMaxWidth().weight(1f,fill=false).heightIn(max=410.dp),state=listState,
-                    verticalArrangement=Arrangement.spacedBy(5.dp)){
-                    items(books,key={"${it.sid}|${it.url}"}){book->
-                        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp)).clickable{open(book)}
-                            .padding(vertical=4.dp,horizontal=4.dp),verticalAlignment=Alignment.CenterVertically,
-                            horizontalArrangement=Arrangement.spacedBy(10.dp)){
-                            Cover(l,book,Modifier.size(width=47.dp,height=64.dp))
-                            Column(Modifier.weight(1f)){
-                                Text(book.title,fontWeight=FontWeight.Medium,maxLines=2,overflow=TextOverflow.Ellipsis)
-                                if(book.author.isNotBlank())Text(book.author,color=mute,fontSize=12.sp,maxLines=1)
-                            }
-                            Icon(Icons.Rounded.ChevronRight,null,tint=mute)
-                        }
+            if(submitted.isEmpty()&&feeds.isEmpty()){
+                Row(Modifier.fillMaxWidth().padding(horizontal=17.dp),verticalAlignment=Alignment.CenterVertically){
+                    Text(if(p.searchUsable)"此图源没有推荐栏目" else "此图源暂不支持搜索或推荐",
+                        color=mute,fontSize=12.sp,modifier=Modifier.weight(1f))
+                    if(p.searchUsable&&!searchExpanded)TextButton(onClick={searchExpanded=true}){Text("搜索")}
+                }
+            }
+            LazyVerticalGrid(
+                columns=GridCells.Fixed(3),state=gridState,
+                modifier=Modifier.fillMaxWidth().weight(1f).testTag("source-browse-grid").nestedScroll(reveal)
+                    .semantics{
+                        if(p.searchUsable)customActions=listOf(CustomAccessibilityAction(
+                            if(searchExpanded)"收起图源内搜索" else "展开图源内搜索"){
+                            if(searchExpanded)closeSearch() else searchExpanded=true;true
+                        })
+                    },
+                contentPadding=PaddingValues(start=14.dp,end=14.dp,top=6.dp,bottom=18.dp),
+                horizontalArrangement=Arrangement.spacedBy(9.dp),verticalArrangement=Arrangement.spacedBy(13.dp)
+            ){
+                items(books,key={"${it.sid}|${it.url}"}){book->
+                    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(11.dp)).clickable{feedback();l.open(book)},
+                        verticalArrangement=Arrangement.spacedBy(5.dp)){
+                        Cover(l,book,Modifier.fillMaxWidth().aspectRatio(.72f).clip(RoundedCornerShape(11.dp)))
+                        Text(book.title,fontSize=12.sp,maxLines=2,overflow=TextOverflow.Ellipsis,fontWeight=FontWeight.Medium)
                     }
-                    if(busy)item{LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical=8.dp))}
-                    if(error.isNotBlank())item{
+                }
+                if(busy)item(span={GridItemSpan(3)}){LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical=8.dp))}
+                if(error.isNotBlank())item(span={GridItemSpan(3)}){
+                    Column(horizontalAlignment=Alignment.CenterHorizontally){
                         Text(error,color=mute,fontSize=13.sp)
                         TextButton(onClick={retry++}){Text("重试")}
                     }
-                    if(canMore&&!busy)item{
-                        TextButton(onClick={canMore=false;page++},modifier=Modifier.fillMaxWidth()){Text("继续浏览")}
-                    }
-                    if(!canMore&&!busy&&error.isBlank()&&books.isNotEmpty())item{
-                        Text("到底了～",color=mute,fontSize=12.sp,modifier=Modifier.fillMaxWidth().padding(vertical=8.dp),textAlign=androidx.compose.ui.text.style.TextAlign.Center)
-                    }
+                }
+                if(!canMore&&!busy&&error.isBlank()&&books.isNotEmpty())item(span={GridItemSpan(3)}){
+                    Text("到底了～",color=mute,fontSize=12.sp,modifier=Modifier.fillMaxWidth().padding(vertical=8.dp),
+                        textAlign=androidx.compose.ui.text.style.TextAlign.Center)
                 }
             }
         }
     }
+    if(showDiagnostics)CenteredGlassDialog50("图源诊断",{showDiagnostics=false}){
+        ListMenuRow("导出诊断"){showDiagnostics=false;exportAudit.launch("雾漫画源诊断.json")}
+        ListMenuRow("刷新诊断",enabled=l.ready&&p.active){showDiagnostics=false;l.testSources(listOf(p))}
+    }
+    if(editing)SourcePresentationPanel(p,{editing=false},!l.importing&&!l.sourcesSaving,
+        onAdvanced={editing=false;editRules=true}){name,groups,remark->
+        l.persistSources(l.providers.map{if(it.id==p.id)sourceWithPresentation(it,name,groups,remark)else it})
+        editing=false
+    }
+    if(editRules)SourceDetail(l,p,{editRules=false})
 }
 
 @Composable
-private fun SourceDetail(l:Library,p:Provider,close:()->Unit,onTest:()->Unit,onDelete:()->Unit){
-    var diagnostics by remember(p.id){mutableStateOf(true)}
-    var edit by remember(p.id){mutableStateOf(false)}
+private fun SourceDetail(l:Library,p:Provider,close:()->Unit){
+    var edit by remember(p.id){mutableStateOf(true)}
     var debug by remember(p.id){mutableStateOf(false)}
     var ruleKey by remember(p.id){mutableIntStateOf(0)}
     val keys=listOf("ruleSearchUrl","ruleSearchList","ruleSearchName","ruleSearchNoteUrl","ruleSearchCoverUrl",
         "ruleChapterUrl","ruleChapterList","ruleChapterName","ruleContentUrl","ruleBookContent",
         "ruleRecommendUrl","ruleRecommendList","ruleRecommendName","ruleRecommendNoteUrl","ruleRecommendCoverUrl")
     var drafts by remember(p.id){mutableStateOf(keys.associateWith{p[it]})}
-    val compatible=l.sourceReasons.containsKey(p.id)&&l.sourceReasons[p.id]==null
-    val reason=l.sourceReasons[p.id]
-    val health=l.sourceInfo[p.id]
-    val condition=sourceCondition(reason,compatible,health)
-    val discoveryRecords=l.discoveryDiagnostics[p.id].orEmpty()
-    val warnings by produceState<List<String>>(emptyList(),p.rules,diagnostics){
-        value=if(diagnostics)withContext(Dispatchers.IO){runCatching{p.compatibilityWarnings}.getOrDefault(emptyList())}else emptyList()
-    }
     val draftProvider=remember(p,drafts){editedSourceRules(p,drafts)}
-    Panel("规则与诊断",close){
+    Panel("编辑原生规则",close){
         Column(verticalArrangement=Arrangement.spacedBy(6.dp)){
             Text(sourceDisplayName(p),fontSize=16.sp,fontWeight=FontWeight.SemiBold)
-            Text(condition.title,color=conditionColor(condition,health),fontSize=14.sp,fontWeight=FontWeight.SemiBold)
-            Text(p.host,color=mute,fontSize=12.sp,maxLines=2,overflow=TextOverflow.Ellipsis)
-            originalSourceGroup(p).takeIf(String::isNotBlank)?.let{Text("原始分组：$it",color=mute,fontSize=12.sp,maxLines=2,overflow=TextOverflow.Ellipsis)}
-            if(condition==SourceCondition.NativePending)Text("当前原生解析器不支持此规则，不代表网站已失效。",color=mute,fontSize=12.sp)
             SourceCapabilities(p)
-            if(compatible)Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
-                TextButton(onClick=onTest,enabled=l.ready){Text("手动校验图源")}
-                TextButton(onClick={l.setSourceEnabled(setOf(p.id),!p.active)},enabled=!l.importing&&!l.sourcesSaving){
-                    Text(if(p.active)"停用" else "启用")
-                }
-            }
-            ListMenuRow(if(diagnostics)"收起检测记录" else "检测记录"){diagnostics=!diagnostics}
-            if(diagnostics){
-                reason?.let{Hint(it)}
-                health?.let{Hint("${it.detail} · ${it.ms} ms");HealthAuditDetails(it)}
-                if(reason==null&&health==null)Hint("暂无检测记录")
-                if(warnings.isNotEmpty())Hint(warnings.joinToString("；",prefix="部分规则被忽略："))
-                HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant.copy(.35f))
-                Text("推荐栏目诊断",fontSize=13.sp,fontWeight=FontWeight.Medium)
-                if(discoveryRecords.isEmpty())Text("暂无推荐检测记录",color=mute,fontSize=12.sp)
-                discoveryRecords.take(8).forEach{entry->
-                    Text("${entry.title} · ${entry.result}",fontSize=12.sp,color=mute)
-                }
-                if(p.active&&SourceCapability.DISCOVER in SourceRouter.capabilities(p))
-                    TextButton(onClick={l.retryDiscovery(p.id)}){Text("手动重试推荐")}
-            }
             ListMenuRow(if(edit)"收起规则编辑" else "编辑规则"){edit=!edit}
             if(edit){
                 Filters(listOf("搜索地址","搜索列表","标题","链接","封面","目录地址","章节","章节名","章节链接","图片",
@@ -1152,7 +1117,6 @@ private fun SourceDetail(l:Library,p:Provider,close:()->Unit,onTest:()->Unit,onD
             }
             ListMenuRow(if(debug)"收起制源调试器" else "制源调试器"){debug=!debug}
             if(debug)SourceDebugger(draftProvider)
-            ListMenuRow("删除此图源",destructive=true,enabled=!l.importing&&!l.sourcesSaving){onDelete()}
         }
     }
 }

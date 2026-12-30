@@ -1168,14 +1168,23 @@ internal fun safeRegex(pattern: String): com.google.re2j.Pattern {
 
 /** Bounded declarative JSONPath filter subset. No expression language or script execution. */
 private fun interface JsonPredicate { fun matches(node:JsonElement):Boolean }
+private data class FilterPathPart(val key:String?=null,val index:Int?=null)
 private data class SafeJsonFilter(
-    val keys:List<String>,val op:String,val expected:JsonElement?=null,val regex:com.google.re2j.Pattern?=null,
+    val keys:List<FilterPathPart>,val op:String,val expected:JsonElement?=null,val regex:com.google.re2j.Pattern?=null,
 ) : JsonPredicate {
     override fun matches(node:JsonElement):Boolean {
         var actual=node
-        for(key in keys) {
-            if(!actual.isJsonObject)return false
-            actual=actual.asJsonObject.get(key) ?: return false
+        for(part in keys){
+            if(part.index!=null){
+                if(!actual.isJsonArray)return false
+                val array=actual.asJsonArray
+                val position=if(part.index<0)array.size()+part.index else part.index
+                if(position !in 0 until array.size())return false
+                actual=array[position]
+            }else {
+                if(!actual.isJsonObject)return false
+                actual=actual.asJsonObject.get(part.key) ?: return false
+            }
         }
         return when(op) {
             "exists" -> !actual.isJsonNull
@@ -1209,10 +1218,39 @@ private fun jsonBracketEnd(raw:String,start:Int):Int {
 }
 
 private fun parseAtomicJsonFilter(expression:String):SafeJsonFilter {
-    val match=Regex("""^\s*@\.([\p{L}\p{N}_-]{1,64}(?:\.[\p{L}\p{N}_-]{1,64}){0,7})\s*(.*?)\s*$""")
-        .matchEntire(expression) ?: error("JSONPath 仅支持固定字段过滤")
-    val keys=match.groupValues[1].split('.')
-    val tail=match.groupValues[2].trim()
+    // Fixed paths support ordinary named fields, quoted properties containing
+    // dots/spaces, and explicit array indexes. They are never computed.
+    val text=expression.trim()
+    require(text.startsWith('@')){"JSONPath 仅支持固定字段过滤"}
+    val keys=mutableListOf<FilterPathPart>()
+    val fieldName=Regex("""[\p{L}\p{N}_-]{1,64}""")
+    var pos=1
+    while(pos<text.length){
+        when(text[pos]){
+            '.' -> {
+                val match=fieldName.find(text,pos+1)?.takeIf{it.range.first==pos+1}
+                    ?:error("JSONPath 固定字段无效")
+                keys+=FilterPathPart(key=match.value)
+                pos=match.range.last+1
+            }
+            '[' -> {
+                val end=jsonBracketEnd(text,pos)
+                val part=text.substring(pos+1,end).trim()
+                if(part.matches(Regex("-?\\d{1,6}")))keys+=FilterPathPart(index=part.toInt())
+                else {
+                    require(part.length in 2..130&&part.first() in listOf('\'', '"')&&part.last()==part.first()){"JSONPath 固定索引无效"}
+                    val key=unquote(part)
+                    require(key.length in 1..128&&!key.any(Char::isISOControl)){"JSONPath 固定字段无效"}
+                    keys+=FilterPathPart(key=key)
+                }
+                pos=end+1
+            }
+            else -> break
+        }
+        require(keys.size<=8){"JSONPath 固定字段路径过深"}
+    }
+    require(keys.isNotEmpty()){"JSONPath 固定字段缺失"}
+    val tail=text.substring(pos).trim()
     if(tail.isEmpty())return SafeJsonFilter(keys,"exists")
     if(tail.startsWith("=~")) {
         val pattern=tail.drop(2).trim()
@@ -1384,11 +1422,52 @@ private fun withVariables(text: String, vars: Map<String,String>): String =
         encode(value)
     }
 
+/** Access-state evidence for the specific JSON branch consumed as actual
+ * picture data. Identity links preserve selected ancestors across explicit
+ * pipeline stages, without scanning unrelated siblings or storing them.
+ * Only active while extracting chapter pages; catalog/search may legitimately
+ * enumerate locked titles. Never persist these links or source response values. */
+private class SelectedPageAccess {
+    val parents=java.util.IdentityHashMap<JsonElement,JsonElement>()
+    var metadataDepth=0
+}
+private val selectedPageAccess=ThreadLocal<SelectedPageAccess>()
+internal fun <T> withSelectedPageAccess(block:()->T):T {
+    if(selectedPageAccess.get()!=null)return block()
+    selectedPageAccess.set(SelectedPageAccess())
+    return try{block()}finally{selectedPageAccess.remove()}
+}
+internal fun linkSelectedPageData(parent:Any,child:Any) {
+    val scope=selectedPageAccess.get()?:return
+    if(parent !is JsonElement||child !is JsonElement||parent===child||child.isJsonNull)return
+    if(scope.parents.containsKey(child))return
+    require(scope.parents.size<200_000){"画页数据来源关系超出安全边界"}
+    scope.parents[child]=parent
+}
+/** A filter/sort/dedup selector is metadata, not a picture extraction;
+ * defer the access check until the selected picture branch is consumed. */
+internal fun <T> selectedPageMetadata(block:()->T):T {
+    val scope=selectedPageAccess.get()?:return block()
+    scope.metadataDepth++
+    return try{block()}finally{scope.metadataDepth--}
+}
+internal fun checkSelectedPageAccess(node:Any) {
+    val scope=selectedPageAccess.get()?:return
+    if(scope.metadataDepth>0||node !is JsonElement)return
+    var current:JsonElement?=node
+    var steps=0
+    while(current!=null){
+        require(++steps<=128){"画页数据来源关系不明确"}
+        detectSourcePageRestriction(current)?.let{throw SourceAccessException(it)}
+        current=scope.parents[current]
+    }
+}
+
 object Rules {
     private val plainResponses=java.util.Collections.synchronizedMap(java.util.WeakHashMap<Document,String>())
     fun root(text: String): Any {
-        val first=text.trimStart()
-        if(first.startsWith("{") || first.startsWith("["))return boundedResponseJson(text)
+        val first=text.trimStart().removePrefix("\uFEFF").trimStart()
+        if(first.startsWith("{") || first.startsWith("["))return boundedResponseJson(first)
             ?: error("JSON 响应不完整、格式无效或超出安全边界")
         val doc=Jsoup.parse(text)
         // Only bounded non-HTML raw response text is retained for strict JSONP or
@@ -1396,17 +1475,21 @@ object Rules {
         if(!first.startsWith("<") && text.length<=2_000_000)plainResponses[doc]=text
         return doc
     }
-    internal fun pipelineRawText(node:Any):String? = when(node) {
-        is Document -> plainResponses[node] ?: node.outerHtml()
-        is Element -> node.outerHtml()
-        is JsonPrimitive -> node.asString
-        is JsonElement -> node.toString()
-        is String -> node
-        else -> null
+    internal fun pipelineRawText(node:Any):String? {
+        checkSelectedPageAccess(node)
+        return when(node) {
+            is Document -> plainResponses[node] ?: node.outerHtml()
+            is Element -> node.outerHtml()
+            is JsonPrimitive -> node.asString
+            is JsonElement -> node.toString()
+            is String -> node
+            else -> null
+        }
     }
 
     private data class JsonSlice(val start:Int?,val end:Int?,val stride:Int)
-    private data class JsonPathStep(val recursive:Boolean,val key:String="",val filter:JsonPredicate?=null,val slice:JsonSlice?=null,val union:List<String>?=null)
+    private data class JsonPathKey(val key:String,val literal:Boolean=false)
+    private data class JsonPathStep(val recursive:Boolean,val key:String="",val filter:JsonPredicate?=null,val slice:JsonSlice?=null,val union:List<JsonPathKey>?=null,val literal:Boolean=false)
     private fun jsonTokens(raw: String): List<JsonPathStep> {
         val path = raw.removePrefix("$")
         require(path.isEmpty()||path.startsWith(".")||path.startsWith("[")){"JSONPath 根后需要字段或索引"}
@@ -1439,11 +1522,11 @@ object Rules {
                         require(!recursive) { "不支持递归联合索引" }
                         val keys=splitOuter(key,listOf(",")).map(String::trim)
                         require(keys.size<=32 && keys.all{it.matches(Regex("-?\\d{1,6}")) || it.length in 2..130 && it.first() in listOf('\'', '"') && it.last()==it.first()}) {"JSONPath 联合索引无效"}
-                        out+=JsonPathStep(false,union=keys.map(::unquote))
+                        out+=JsonPathStep(false,union=keys.map{JsonPathKey(unquote(it),it.first() in listOf('\'', '"'))})
                     } else {
                         require(key == "*" || key.matches(Regex("-?\\d{1,6}")) ||
                             (key.length >= 2 && key.first() in listOf('\'', '"') && key.last() == key.first())) { "不支持的 JSONPath 索引" }
-                        out+=JsonPathStep(recursive,unquote(key))
+                        out+=JsonPathStep(recursive,unquote(key),literal=key.first() in listOf('\'', '"'))
                     }
                     recursive = false
                     i = end + 1
@@ -1464,14 +1547,22 @@ object Rules {
         return out
     }
 
-    private fun children(j: JsonElement): List<JsonElement> = when {
-        j.isJsonArray -> j.asJsonArray.take(MAX_NODES)
-        j.isJsonObject -> j.asJsonObject.entrySet().take(MAX_NODES).map { it.value }
-        else -> emptyList()
+    private fun children(j:JsonElement,strict:Boolean=false):List<JsonElement> {
+        val count=when{
+            j.isJsonArray->j.asJsonArray.size()
+            j.isJsonObject->j.asJsonObject.size()
+            else->0
+        }
+        if(strict)require(count<=MAX_NODES){"JSONPath 子项超过安全上限"}
+        return when {
+            j.isJsonArray -> j.asJsonArray.take(MAX_NODES)
+            j.isJsonObject -> j.asJsonObject.entrySet().take(MAX_NODES).map { it.value }
+            else -> emptyList()
+        }
     }
 
-    private fun select(j: JsonElement, key: String): List<JsonElement> = when {
-        key == "*" -> children(j)
+    private fun select(j:JsonElement,key:String,literal:Boolean=false,strict:Boolean=false):List<JsonElement> = when {
+        key=="*"&&!literal -> children(j,strict)
         j.isJsonObject -> listOfNotNull(j.asJsonObject.get(key))
         j.isJsonArray -> listOfNotNull(key.toIntOrNull()?.let {
             val i = if (it < 0) j.asJsonArray.size() + it else it
@@ -1481,18 +1572,25 @@ object Rules {
     }
 
     internal fun validateDataPath(path:String) { require(path.startsWith('$')); jsonTokens(path) }
-    internal fun dataPath(root:JsonElement,path:String):List<JsonElement> = json(root,path)
+    internal fun dataPath(root:JsonElement,path:String,strict:Boolean=false,checkMissingAccess:Boolean=false):List<JsonElement> =
+        json(root,path,strict,checkMissingAccess)
 
-    private fun json(root: JsonElement, path: String): List<JsonElement> {
-        var nodes = listOf(root)
-        for (step in jsonTokens(path)) {
-            val next = ArrayList<JsonElement>()
-            if (!step.recursive) {
-                for (node in nodes) {
+    private fun json(root:JsonElement,path:String,strict:Boolean=false,checkMissingAccess:Boolean=false):List<JsonElement> {
+        var nodes=listOf(root)
+        for(step in jsonTokens(path)) {
+            val next=ArrayList<JsonElement>()
+            fun append(result:List<JsonElement>) {
+                if(strict)require(result.size<=MAX_NODES-next.size){"JSONPath 选择器结果超出安全上限"}
+                next+=result.take(MAX_NODES-next.size)
+            }
+            if(!step.recursive) {
+                var missing=0
+                for(node in nodes){
+                    if(Thread.currentThread().isInterrupted)throw java.util.concurrent.CancellationException("JSONPath 已取消")
                     val result=step.filter?.let { filter ->
-                        if(node.isJsonArray)children(node).filter(filter::matches)
+                        if(node.isJsonArray)children(node,strict).filter(filter::matches)
                         else listOf(node).filter(filter::matches)
-                    } ?: step.slice?.let { (start,end,stride) ->
+                    } ?: step.slice?.let {(start,end,stride)->
                         if(!node.isJsonArray)emptyList() else {
                             val array=node.asJsonArray;val n=array.size()
                             val ascending=stride>0
@@ -1500,32 +1598,60 @@ object Rules {
                                 (if(i<0)n+i else i).coerceIn(if(ascending)0 else -1,if(ascending)n else n-1)
                             val first=index(start,if(ascending)0 else n-1)
                             val last=index(end,if(ascending)n else -1)
-                            generateSequence(first){it+stride}.takeWhile{if(ascending)it<last else it>last}
-                                .take(MAX_NODES).map{array[it]}.toList()
+                            val selected=generateSequence(first){it+stride}.takeWhile{if(ascending)it<last else it>last}
+                                .take(MAX_NODES+if(strict)1 else 0).map{array[it]}.toList()
+                            if(strict)require(selected.size<=MAX_NODES){"JSONPath 切片结果超出安全上限"}
+                            selected
                         }
-                    } ?: step.union?.flatMap { select(node,it) } ?: select(node,step.key)
-                    next += result.take(MAX_NODES-next.size)
-                    if (next.size >= MAX_NODES) break
+                    } ?: step.union?.let{keys->
+                        val selected=keys.map{select(node,it.key,it.literal,strict)}
+                        if(strict)require(selected.all{it.isNotEmpty()}){"JSONPath 联合索引存在缺失项"}
+                        selected.flatten()
+                    } ?: select(node,step.key,step.literal,strict)
+                    // Filters and slices explicitly choose subsets. Ordinary field
+                    // projection over multiple records must not silently skip a
+                    // missing required field or null and claim a complete chapter.
+                    if(step.filter==null&&step.slice==null&&result.isEmpty())missing++
+                    // A data owner can explicitly deny access while returning
+                    // no page field. A selected necessary projection must not
+                    // fall through to unrelated images on that denial.
+                    if(checkMissingAccess&&step.filter==null&&step.slice==null&&
+                        (result.isEmpty()||result.any{it.isJsonNull}))checkSelectedPageAccess(node)
+                    result.forEach{linkSelectedPageData(node,it)}
+                    append(result)
+                    if(!strict&&next.size>=MAX_NODES)break
                 }
-            } else {
+                if(strict&&next.isNotEmpty())require(missing==0&&next.none{it.isJsonNull}){"JSONPath 必要字段存在缺失或空值"}
+            }else {
                 var visited=0
-                fun walk(node: JsonElement, depth: Int) {
-                    if (depth > 32 || next.size >= MAX_NODES || visited++ >= MAX_NODES) return
-                    next += select(node,step.key).take(MAX_NODES-next.size)
-                    for (child in children(node)) {
-                        if(next.size >= MAX_NODES || visited >= MAX_NODES) break
+                fun walk(node:JsonElement,depth:Int){
+                    if(Thread.currentThread().isInterrupted)throw java.util.concurrent.CancellationException("JSONPath 已取消")
+                    if(depth>32||visited>=MAX_NODES||next.size>=MAX_NODES){
+                        if(strict)error("JSONPath 递归达到安全上限，结果未确认完整")
+                        return
+                    }
+                    visited++
+                    val matches=select(node,step.key,step.literal,strict)
+                    matches.forEach{linkSelectedPageData(node,it)}
+                    append(matches)
+                    for(child in children(node,strict)){
+                        if(!strict&&(next.size>=MAX_NODES||visited>=MAX_NODES))break
+                        linkSelectedPageData(node,child)
                         walk(child,depth+1)
                     }
                 }
-                for (node in nodes) walk(node,0)
+                for(node in nodes)walk(node,0)
             }
-            nodes = next
+            nodes=next
         }
-        val result = ArrayList<JsonElement>()
-        for (n in nodes) {
-            if (n.isJsonArray) result.addAll(n.asJsonArray.take(MAX_NODES-result.size))
-            else result.add(n)
-            if (result.size >= MAX_NODES) break
+        val result=ArrayList<JsonElement>()
+        for(n in nodes){
+            val values=if(n.isJsonArray)children(n,strict) else listOf(n)
+            if(checkMissingAccess&&values.isEmpty())checkSelectedPageAccess(n)
+            values.forEach{linkSelectedPageData(n,it)}
+            if(strict)require(values.size<=MAX_NODES-result.size&&values.none{it.isJsonNull}){"JSONPath 最终结果超限或含空值"}
+            result.addAll(values.take(MAX_NODES-result.size))
+            if(!strict&&result.size>=MAX_NODES)break
         }
         return result.filterNot { it.isJsonNull }
     }
@@ -1538,7 +1664,7 @@ object Rules {
         else -> if (node.hasAttr(raw)) node.attr(raw) else node.selectFirst(raw)?.text().orEmpty()
     }
 
-    private fun step(root: Any, raw: String, list: Boolean, pageUrl:String): List<Any> {
+    private fun step(root: Any, raw: String, list: Boolean, pageUrl:String,strict:Boolean=false): List<Any> {
         val jsonHint=raw.startsWith("@json:", true)
         val xpathHint=raw.startsWith("@xpath:", true)
         val cssHint=raw.startsWith("@css:", true)
@@ -1558,7 +1684,9 @@ object Rules {
         if (path.startsWith("http://",true) || path.startsWith("https://",true)) return listOf(path)
         if (path.startsWith("$") || jsonHint || (root is JsonElement && !cssHint && !xpathHint)) {
             if(root !is JsonElement) return emptyList()
-            return json(root, if(path.startsWith("$")) path else "$."+path)
+            return json(root, if(path.startsWith("$")) path else "$."+path,strict,checkMissingAccess=true).also{values->
+                if(!list)values.forEach(::checkSelectedPageAccess)
+            }
         }
         if (root !is Element) return emptyList()
         if (xpathHint || path.startsWith("/") || path.startsWith("./")) {
@@ -1572,14 +1700,17 @@ object Rules {
                 // Use the same node extractor and take the first value, matching
                 // XPath scalar conversion semantics; no arbitrary scalar execution.
                 val extracted=if(inner.startsWith('@'))root.attr(inner.drop(1))
-                    else step(root,"@xpath:"+inner,false,pageUrl).firstOrNull()?.toString().orEmpty()
+                    else step(root,"@xpath:"+inner,false,pageUrl,strict).firstOrNull()?.toString().orEmpty()
                 return listOf(if(path.startsWith("normalize-space("))
                     extracted.replace(Regex("\\s+")," ").trim() else extracted)
             }
             val tail = Regex("""/(?:@([\w:-]+)|text\(\))$""").find(path)
             val selector = path.removeSuffix(tail?.value.orEmpty())
             val result = if(selector.isBlank() || selector==".") listOf(root)
-            else root.selectXpath(if(root !is Document && selector.startsWith("//")) ".$selector" else selector).take(MAX_NODES)
+            else root.selectXpath(if(root !is Document && selector.startsWith("//")) ".$selector" else selector).let {
+                if(strict)require(it.size<=MAX_NODES){"XPath 结果超限"}
+                it.take(MAX_NODES)
+            }
             if (tail == null) return if(list) result else result.map{it.text()}
             return result.map{if(tail.groupValues[1].isEmpty())it.text() else it.attr(tail.groupValues[1])}
         }
@@ -1604,6 +1735,7 @@ object Rules {
                 else -> q.removePrefix("tag.")
             }
             val selected=ArrayList<Element>()
+            var missing=0
             for (n in nodes) {
                 val hits=n.select(css)
                 val a=hits.filterNot{it===n}.ifEmpty{hits.toList()}
@@ -1614,9 +1746,12 @@ object Rules {
                     index?.groupValues?.get(1)=="!"->a.filterIndexed{n,_->n!=resolved}
                     else->listOfNotNull(a.getOrNull(resolved))
                 }
+                if(batch.isEmpty())missing++
+                if(strict)require(batch.size<=MAX_NODES-selected.size){"CSS 结果超限"}
                 selected+=batch.take(MAX_NODES-selected.size)
-                if(selected.size>=MAX_NODES)break
+                if(!strict&&selected.size>=MAX_NODES)break
             }
+            if(strict&&selected.isNotEmpty())require(missing==0){"CSS 必要子项存在缺失"}
             nodes=selected
         }
         return if(list)nodes else nodes.map{attr(it,attribute)}
@@ -1648,12 +1783,14 @@ object Rules {
                         parseNativePipeline(path).apply(node,list,variables,pageUrl,strict)
                     }else if(nativePiece) {
                         val native=parseNativeValueRule(path)
-                        val selected=if(native.select=="@raw")listOf(if(node is Element)node.outerHtml() else node.toString())
-                            else values(node,native.select,false,variables,pageUrl).map{it.toString()}
+                        val selected=if(native.select=="@raw"){
+                            checkSelectedPageAccess(node)
+                            listOf(if(node is Element)node.outerHtml() else node.toString())
+                        }else values(node,native.select,false,variables,pageUrl,strict).map{it.toString()}
                         native.apply(selected)
                     }else if(structuredRulePrefix(path))
-                        applyStructuredSelection(node,parseStructuredSelection(path),list,variables,pageUrl)
-                    else step(node,path,list,pageUrl)
+                        applyStructuredSelection(node,parseStructuredSelection(path),list,variables,pageUrl,strict)
+                    else step(node,path,list,pageUrl,strict)
                     if(strict){
                         require(values.size+result.size<MAX_NODES){"选择器达到安全上限，无法确认结果完整"}
                         require(pieces.size==1||values.isNotEmpty()){"合并选择器的一部分没有结果"}
@@ -2143,13 +2280,18 @@ object Network {
     /** Shared by the live catalog route and bounded offline fixtures. */
     internal fun catalogEntries(s:Provider,pageNode:Any,pageAddress:String,vars:Map<String,String>,publicMode:Boolean):List<Chapter> {
         if(publicMode)detectSourcePageRestriction(pageNode)?.let{throw SourceAccessException(it)}
-        val strict=publicMode||s["ruleChapterNextUrl"].isNotBlank()||s["ruleChapterList"].startsWith(PIPELINE_PREFIX,true)
+        val strict=publicMode||s["ruleChapterNextUrl"].isNotBlank()||listOf(PIPELINE_PREFIX,DATA_RULE_PREFIX,NODES_RULE_PREFIX).any{s["ruleChapterList"].contains(it,true)}
         val selected=Rules.values(pageNode,s["ruleChapterList"],true,vars,pageAddress,strict)
         return selected.mapIndexedNotNull{i,n->
             val cv=Rules.variables(n,listOf(s["ruleChapterName"],s.contentUrlRule),vars)
             val observed=Rules.value(n,s["ruleChapterName"],cv)
             val name=observed.ifBlank{"第 ${i+1} 话"}
-            val url=absolute(pageAddress,Rules.value(n,s.contentUrlRule,cv,pageAddress))
+            val url=if(strict){
+                val links=Rules.values(n,s.contentUrlRule,false,cv,pageAddress,true)
+                    .map{absolute(pageAddress,it.toString())}.distinct()
+                require(links.size==1&&links.single().isNotBlank()){"公开目录章节地址缺失、无效或存在多个不同地址"}
+                links.single()
+            }else absolute(pageAddress,Rules.value(n,s.contentUrlRule,cv,pageAddress))
             if(url.isEmpty())null else Chapter(name,url,sourceHeaders(s,s.contentUrlRule,pageAddress),cv,syntheticName=observed.isBlank())
         }.also{chapters->
             if(strict)require(chapters.size==selected.size){"公开目录存在无效章节地址"}
@@ -2181,8 +2323,8 @@ object Network {
             .let{rows->
                 if(s["ruleChapterNextUrl"].isBlank()&&structured.isBlank())rows
                 else rows.distinctBy{chapter->chapter.url to chapter.name}.also{distinct->
-                    if(structured.isNotBlank()&&parsePublicPaging(structured).mode=="offset")
-                        require(distinct.size==rows.size){"公开偏移目录出现重复条目，完整性未确认"}
+                    if(structured.isNotBlank()&&parsePublicPaging(structured).let{it.mode=="offset"||it.itemTotalRule.isNotBlank()})
+                        require(distinct.size==rows.size){"公开分页目录出现重复条目，完整性未确认"}
                 }
             }
         require(chapters.isNotEmpty()) { "未解析到章节，请检查图源" }
@@ -2190,10 +2332,10 @@ object Network {
     }
 
     /** The actual page-extraction path, shared with synthetic fixtures. */
-    internal fun pageReferences(s:Provider,pageNode:Any,pageAddress:String,inherited:Map<String,String>,publicMode:Boolean):List<Pair<String,String>> {
+    internal fun pageReferences(s:Provider,pageNode:Any,pageAddress:String,inherited:Map<String,String>,publicMode:Boolean):List<Pair<String,String>> = withSelectedPageAccess {
         detectSourcePageRestriction(pageNode)?.let { throw SourceAccessException(it) }
         val vars=Rules.variables(pageNode,listOf(s["ruleBookContent"]),inherited)
-        val strict=publicMode||s["ruleContentNextUrl"].isNotBlank()||s["ruleBookContent"].contains(PIPELINE_PREFIX,true)
+        val strict=publicMode||s["ruleContentNextUrl"].isNotBlank()||listOf(PIPELINE_PREFIX,DATA_RULE_PREFIX,NODES_RULE_PREFIX).any{s["ruleBookContent"].contains(it,true)}
         val selected=if(isPublicDomProjection(s))selectLiteralDomPageValues(s,pageNode,pageAddress,vars)
             else Rules.values(pageNode,s["ruleBookContent"],false,vars,pageAddress,strict)
         val refs=selected.mapNotNull { value ->
@@ -2201,7 +2343,7 @@ object Network {
             absolute(pageAddress,raw).takeIf{it.isNotBlank()}?.let{raw to pageAddress}
         }
         if(strict)require(refs.size==selected.size && refs.isNotEmpty() && refs.size<MAX_NODES){"公开画页规则返回无效地址或未取得图片"}
-        return refs.also{SourceNetworkTrace.selection(selected.size,it.size,it.size)}
+        refs.also{SourceNetworkTrace.selection(selected.size,it.size,it.size)}
     }
 
     fun pages(s:Provider,b:Book,c:Chapter):List<String> {
@@ -2224,18 +2366,19 @@ object Network {
             { next,ref -> fetch(next,ref,s,s["ruleContentNextUrl"],paging=true,pipelineOrigin=origin) },::parse)
         val base=flow.address
         val output=if(resolve!=null) {
-            resolveIntermediatePages(references,base,{ intermediate,address ->
+            resolveIntermediatePages(references,base,{ intermediate,address -> withSelectedPageAccess {
                 val vars=Rules.variables(intermediate,listOf(resolve),flow.variables)
                 val headers=sourceHeaders(s,resolve,address)
-                Rules.values(intermediate,resolve,false,vars,address).map{picture(address,it.toString(),headers)}
-                    .filter{it.isNotBlank()}
-            }, { next,ref -> fetch(next,ref,s,s["ruleBookContent"],paging=true,pipelineOrigin=s.host) })
+                Rules.values(intermediate,resolve,false,vars,address,true).map{raw->
+                    picture(address,raw.toString(),headers).also{require(it.isNotBlank()){"中间画页存在无效图片地址"}}
+                }
+            } }, { next,ref -> fetch(next,ref,s,s["ruleBookContent"],paging=true,pipelineOrigin=s.host) })
         }else references.map{(raw,address)->
             picture(address,raw,sourceHeaders(s,s["ruleBookContent"],address))
         }.filter{it.isNotBlank()}
         return (if(s["ruleContentNextUrl"].isBlank()&&structured.isBlank())output else output.distinct().also{distinct->
-            if(structured.isNotBlank()&&parsePublicPaging(structured).mode=="offset")
-                require(distinct.size==output.size){"公开偏移画页出现重复条目，完整性未确认"}
+            if(structured.isNotBlank()&&parsePublicPaging(structured).let{it.mode=="offset"||it.itemTotalRule.isNotBlank()})
+                require(distinct.size==output.size){"公开分页画页出现重复条目，完整性未确认"}
         }).also{require(it.isNotEmpty()){"没有可读图片"}}
     }
 }

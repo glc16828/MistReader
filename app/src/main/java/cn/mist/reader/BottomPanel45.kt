@@ -59,6 +59,7 @@ private data class PanelRequest(
     val colorScheme: ColorScheme?,
     val scrollBody: Boolean,
     val centered: Boolean,
+    val heightFraction: Float?,
     val footer: (@Composable ColumnScope.() -> Unit)?,
     val body: @Composable ColumnScope.() -> Unit,
     // Reader uses its neutral dark theme and source screens have their own
@@ -156,13 +157,14 @@ fun Panel(
     colorScheme: ColorScheme? = null,
     scrollBody: Boolean = true,
     centered: Boolean = false,
+    heightFraction: Float? = null,
     footer: (@Composable ColumnScope.() -> Unit)? = null,
     body: @Composable ColumnScope.() -> Unit,
 ) {
     val coordinator = checkNotNull(LocalPanelCoordinator.current) { "Panel requires PanelOverlayHost" }
     val parent = LocalPanelParent.current
     val request = rememberUpdatedState(
-        PanelRequest(title, close, containerColor, contentColor, colorScheme, scrollBody, centered,
+        PanelRequest(title, close, containerColor, contentColor, colorScheme, scrollBody, centered, heightFraction,
             footer, body, currentCompositionLocalContext)
     )
     val entry = remember(coordinator, parent) { PanelEntry(request, parent) }
@@ -249,7 +251,13 @@ private fun PanelLayer(request: PanelRequest, active: Boolean) {
                     Surface(
                         modifier = Modifier.align(if(request.centered) Alignment.Center else Alignment.BottomCenter)
                             .then(if(request.centered) Modifier.padding(horizontal=22.dp,vertical=6.dp).widthIn(max=400.dp) else Modifier.widthIn(max=640.dp))
-                            .fillMaxWidth().heightIn(max = maxPanelHeight)
+                            .fillMaxWidth().then(request.heightFraction?.let { fraction ->
+                                // A fixed reader viewport on ordinary screens; leave legible space
+                                // for controls in short landscape/IME viewports.
+                                val target=(maxHeight*fraction.coerceIn(.4f,.9f))
+                                    .coerceAtLeast(minOf(maxPanelHeight,220.dp)).coerceAtMost(maxPanelHeight)
+                                Modifier.height(target)
+                            } ?: Modifier.heightIn(max = maxPanelHeight))
                             .testTag(if (active) "panel-surface" else "covered-panel-surface")
                             .semantics { if (active) paneTitle = request.title }
                             .focusProperties { exit = { FocusRequester.Cancel } }

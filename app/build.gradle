@@ -12,8 +12,8 @@ android {
         applicationId 'cn.mist.reader.next'
         minSdk 34
         targetSdk 35
-        versionCode 22
-        versionName '4.9.0'
+        versionCode 23
+        versionName '5.0.0'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
     buildTypes {
@@ -29,7 +29,8 @@ android {
         preview {
             initWith release
             applicationIdSuffix '.preview.stable'
-            versionNameSuffix '-preview'
+            // Preserve the existing distributed application ID and certificate.
+            // This build is the 5.0 stable channel.
             signingConfig signingConfigs.debug
             matchingFallbacks = ['release']
         }
