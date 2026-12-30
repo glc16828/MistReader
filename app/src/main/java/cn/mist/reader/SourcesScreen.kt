@@ -981,8 +981,9 @@ private fun SourceBrowse(l:Library,p:Provider){
     // One overlapping page with a next signal is allowed, even when the
     // displayed count does not change. Two repeats, empty pages, limits and
     // errors stop; explicit retry retains the failed page.
-    LaunchedEffect(gridState,page,books.size,canMore,busy,editRules){
-        if(!editRules&&canMore&&!busy&&books.isNotEmpty())snapshotFlow{
+    val draftChanged502=search.trim()!=submitted
+    LaunchedEffect(gridState,page,books.size,canMore,busy,editRules,draftChanged502){
+        if(!draftChanged502&&!editRules&&canMore&&!busy&&books.isNotEmpty())snapshotFlow{
             val layout=gridState.layoutInfo
             layout.totalItemsCount>=books.size&&
                 (layout.visibleItemsInfo.lastOrNull()?.index?:-1)>=books.lastIndex-2
@@ -1043,6 +1044,9 @@ private fun SourceBrowse(l:Library,p:Provider){
                     Tool(Icons.Rounded.Close,"收起搜索"){closeSearch()}
                 }
             }
+            if(draftChanged502&&searchExpanded)Text(
+                if(submitted.isBlank())"当前显示栏目内容；点击搜索提交关键词" else "当前结果：$submitted · 点击搜索更新",
+                color=mute,fontSize=12.sp,modifier=Modifier.padding(horizontal=17.dp,vertical=4.dp))
             if(submitted.isEmpty()&&feeds.isNotEmpty()&&p.discoveryUsable){
                 Box(Modifier.padding(horizontal=13.dp,vertical=3.dp)){
                     Filters(feeds.map{it.title},feeds.indexOfFirst{it.id==chosen?.id}){index->chosenId=feeds[index].id;page=1}
@@ -1078,7 +1082,7 @@ private fun SourceBrowse(l:Library,p:Provider){
                 if(error.isNotBlank())item(span={GridItemSpan(3)}){
                     Column(horizontalAlignment=Alignment.CenterHorizontally){
                         Text(error,color=mute,fontSize=13.sp)
-                        TextButton(onClick={retry++}){Text("重试")}
+                        TextButton(enabled=!draftChanged502,onClick={retry++}){Text("重试")}
                     }
                 }
                 if(pagination.stop!=SourceBrowseStop501.More&&!busy&&error.isBlank()&&books.isNotEmpty())item(span={GridItemSpan(3)}){

@@ -109,7 +109,13 @@ internal class SourceDeclarationSafetyMemo {
         return safe
     }
 }
-internal val portableRuleFields=setOf(
+// Fixed, non-executable metadata emitted by legacy source importers. Preserve
+// safe scalar values (including test keyword) so the existing full identity
+// remains unchanged; unknown declarations still fail closed.
+internal val portableLegacyMetadata502=setOf("checkKeyWord","checkKeyword","sourceTestKeyword",
+    "ruleTestKeyword","testKeyword","customOrder","bookSourceOrder","weight","lastUpdateTime",
+    "respondTime","bookSourceEnabled","enabledExplore","enableExplore","serialNumber","version")
+internal val portableRuleFields=portableLegacyMetadata502+setOf(
     "bookSourceDisplayName","sourceDisplayGroup","sourceDisplayRemark","sourceDisplayPinned","bookSourceName","bookSourceUrl","sourceName","sourceUrl","bookSourceType","sourceType","type",
     "sourceRemark","sourceGroup","bookSourceGroup","bookSourceComment","httpUserAgent",
     "ruleSearchRequestSteps","ruleChapterRequestSteps","ruleContentRequestSteps","ruleSearchPaging","ruleChapterPaging","ruleContentPaging","ruleImageResolve","ruleSearchNextUrl","rulePageRender","ruleHydrationScript","ruleHydrationBinding","ruleHydrationArray","ruleSearchUrl","ruleSearchMethod","ruleSearchBody","ruleSearchContentType","ruleSearchQueryMode","ruleSearchIndexPages",
@@ -135,7 +141,8 @@ private fun nativeWrapper(p:Provider):JsonObject? {
     if(!p.usable || isRetiredPlugin(p)) return null
     val rules=p.rules.filterKeys{it !in setOf("sourceImportFormat","sourceImportNote")}
     if(rules.size !in 1..256 || rules.any{(key,value)->key.length !in 1..100 ||
-        (key !in portableRuleFields && !portableDiscoveryRule.matches(key)) || sensitiveKey(key) || !safeDeclaration(value)})return null
+        (key !in portableRuleFields && !portableDiscoveryRule.matches(key)) || sensitiveKey(key) || !safeDeclaration(value) ||
+        (key in portableLegacyMetadata502 && (value.length>256 || !portableText(value)))})return null
     val wrapper=JsonObject().apply {
         addProperty("format","mist-source");addProperty("version",2)
         add("rules",JsonObject().apply{rules.forEach{(key,value)->addProperty(key,value)}})
@@ -255,18 +262,20 @@ internal fun sanitizeImportedProvider(p:Provider,memo:SourceDeclarationSafetyMem
     return p.copy(rules=fields)
 }
 
-data class NativeSourcePackExport(val json:String,val exported:Int,val skipped:Int)
+data class NativeSourcePackExport(val json:String,val exported:Int,val skipped:Int,
+    val duplicates:Int=0,val incompatible:Int=0)
 /** Export eligible static original declarations only; unsupported old records and
  * unresolved/sensitive rules are retained in local backup, never in portable pack. */
 fun exportNativeSourcePackReport(items:List<Provider>):NativeSourcePackExport {
     require(items.size<=12_000){"图源条目超过限制"}
     val sources=JsonArray()
-    items.distinctBy{it.remoteIdentity}.forEach{p->
+    val distinct=items.distinctBy{it.remoteIdentity}
+    distinct.forEach{p->
         if(Thread.currentThread().isInterrupted)throw java.util.concurrent.CancellationException("已取消转换")
         nativeWrapper(p)?.let(sources::add)
     }
     val pack=JsonObject().apply{addProperty("format","mist-source-pack");addProperty("version",2);add("sources",sources)}
-    return NativeSourcePackExport(pack.toString(),sources.size(),items.size-sources.size())
+    return NativeSourcePackExport(pack.toString(),sources.size(),items.size-sources.size(),items.size-distinct.size,distinct.size-sources.size())
 }
 fun exportNativeSourcePack(items:List<Provider>):String=exportNativeSourcePackReport(items).json
 

@@ -410,6 +410,8 @@ internal fun ReaderPage(
                     onSuccess = {
                         loading = false
                         autoAttempt = 0
+                        if(l.screen==Screen.Reader&&l.readerWindowRevision==mountedRevision&&l.current.id==mountedBook)
+                            l.reportCachedPageSuccess502(path)
                         if(l.screen==Screen.Reader && l.readerWindowRevision==mountedRevision && l.current.id==mountedBook)latestDecoded(true)
                         checkProof?.let { (sourceId,fingerprint)->
                             l.markSourcePageDecoded(sourceId,fingerprint,

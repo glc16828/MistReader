@@ -364,8 +364,13 @@ class Main : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        if(::lib.isInitialized)lib.checkAutomaticUpdate502()
+    }
     override fun onStop() {
         if (::lib.isInitialized) {
+            lib.stopAutomaticUpdate502()
             flushReaderProgress(lib)
             lib.flushHistory()
             if(isFinishing)lib.endReadingSession()

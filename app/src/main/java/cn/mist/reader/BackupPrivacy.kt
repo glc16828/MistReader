@@ -33,7 +33,7 @@ internal fun portableText(value:String):Boolean {
  * Keep a small set of older metadata names, and resolve old paging aliases into
  * the canonical declaration rather than retaining shadowed executable text. */
 private val backupOnlySourceFields=setOf(
-    "sourceImportFormat","checkKeyWord","sourceTestKeyword","ruleTestKeyword","testKeyword"
+    "sourceImportFormat"
 )
 private val legacyPagingFields=setOf("ruleChapterUrlNext","ruleContentUrlNext")
 

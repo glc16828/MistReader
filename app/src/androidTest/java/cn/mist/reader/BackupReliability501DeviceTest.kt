@@ -109,7 +109,13 @@ class BackupReliability501DeviceTest {
                     lib.flushHistory();flushReaderProgress(lib)
                 }
                 await(scenario,"remove fixture providers"){!it.sourcesSaving&&it.providers.none{p->sources.any{src->src.id==p.id}}}
-                scenario.onActivity{lib.restorePreviewedBackup(preview)}
+                scenario.onActivity{
+                    val extra=Book("backup502-blocked","恢复期间新增",sid=sources[0].id,url="$host/blocked")
+                    lib.restorePreviewedBackup(preview)
+                    assertTrue(lib.restoreMutationBusy502)
+                    lib.addFavoriteBook49(extra)
+                    assertFalse(lib.shelf.any{it.id==extra.id})
+                }
                 await(scenario,"restore commit"){!it.importing&&!it.sourcesSaving&&it.providers.map{p->p.id}.containsAll(sources.map{p->p.id})}
                 scenario.onActivity{
                     assertEquals(newer.time,lib.readingSpotFor(a)?.time)

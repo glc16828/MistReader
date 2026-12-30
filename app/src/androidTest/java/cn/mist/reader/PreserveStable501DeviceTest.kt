@@ -43,14 +43,14 @@ class PreserveStable501DeviceTest {
 
     @Test fun seedBaseline(){
         val baseline=InstrumentationRegistry.getArguments().getString("migration501Seed")
-        assumeTrue(baseline=="49"||baseline=="50")
+        assumeTrue(baseline=="49"||baseline=="50"||baseline=="501")
         ActivityScenario.launch(Main::class.java).use{s->
             waitReady(s)
             s.onActivity{host->
                 assertEquals("cn.mist.reader.next.preview.stable",host.packageName)
                 @Suppress("DEPRECATION") val pkg=host.packageManager.getPackageInfo(host.packageName,0)
-                assertEquals(if(baseline=="49")22L else 23L,pkg.longVersionCode)
-                assertEquals(if(baseline=="49")"4.9.0-preview" else "5.0.0",pkg.versionName)
+                assertEquals(when(baseline){"49"->22L;"50"->23L;else->24L},pkg.longVersionCode)
+                assertEquals(when(baseline){"49"->"4.9.0-preview";"50"->"5.0.0";else->"5.0.1"},pkg.versionName)
                 val l=host.lib
                 val d=File(l.files,folder).apply{mkdirs()}
                 val cachedPages=(0..3).map{i->File(d,i.toString()).apply{
@@ -70,7 +70,8 @@ class PreserveStable501DeviceTest {
                     .putString("marks",gson.toJson(listOf(markedSpot)))
                     .putString("shelfCoverOverrides",gson.toJson(mapOf(favorite.id to cover)))
                     .putBoolean("readerAutoCrop",true).putBoolean("readerShowStatusBar",false)
-                    .putBoolean("readerShowTime",baseline=="49").putBoolean("readerShowPageNumber",baseline=="50").commit())
+                    .putBoolean("readerShowTime",baseline=="49").putBoolean("readerShowPageNumber",baseline=="50")
+                    .apply{if(baseline=="501")putBoolean("readerShowBottomInfo",true) else remove("readerShowBottomInfo")}.commit())
                 storeReaderScrollFor(l,favorite.id,chapter,favoriteSpot.page,1400)
                 flushReaderProgress(l)
                 assertEquals(1400,readerScrollForBook(l,favorite.id,chapter,favoriteSpot.page))
@@ -88,8 +89,8 @@ class PreserveStable501DeviceTest {
             waitReady(s);s.onActivity{host->
                 assertEquals("cn.mist.reader.next.preview.stable",host.packageName)
                 @Suppress("DEPRECATION") val pkg=host.packageManager.getPackageInfo(host.packageName,0)
-                assertEquals(24L,pkg.longVersionCode)
-                assertEquals("5.0.1",pkg.versionName)
+                assertEquals(25L,pkg.longVersionCode)
+                assertEquals("5.0.2",pkg.versionName)
                 val l=host.lib
                 assertEquals(favorite.id,l.shelf.single{it.id==favorite.id}.id)
                 assertEquals(2,l.readingSpotFor(favorite)?.page)

@@ -199,6 +199,28 @@ class CacheReliability501DeviceTest {
         }
     }
 
+    @Test fun decodedRetryClearsOnlyItsOwnFailedPage(){
+        val provider=fixtureProvider();val book=fixtureBook(provider)
+        val folder=UUID.randomUUID().toString()
+        val row=Saved(book,chapter,folder,2,1,0)
+        ActivityScenario.launch(Main::class.java).use{s->
+            await(s,"ready"){it.ready}
+            s.onActivity{h->
+                val l=h.lib
+                val original=l.saved
+                try{
+                    l.saved=original+row
+                    l.reportCachedPageFailure501("/local/$folder/0")
+                    l.reportCachedPageFailure501("/local/$folder/1")
+                    l.reportCachedPageSuccess502("/local/$folder/0")
+                    assertEquals(false,l.cacheIntegrity501[folder])
+                    l.reportCachedPageSuccess502("/local/$folder/1")
+                    assertNull(l.cacheIntegrity501[folder])
+                }finally{l.saved=original}
+            }
+        }
+    }
+
     @Test fun continuePausedTaskWhileSecondTaskIsRunning(){
         val provider=fixtureProvider();val book=fixtureBook(provider)
         val chapterB=chapter.copy(name="测试第2话",url=chapter.url+"-2")

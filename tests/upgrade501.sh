@@ -3,7 +3,8 @@ set -euo pipefail
 case "${1:-}" in
   49) revision=ae411d6b1f2d109f9bb81ead2d50f81f075c93a9; old_code=22; old_name=4.9.0-preview ;;
   50) revision=667ddc3cacf0332832a920bf65d1ddfe57445379; old_code=23; old_name=5.0.0 ;;
-  *) echo 'usage: upgrade501.sh 49|50' >&2; exit 2 ;;
+  501) revision=43d243c208a74114e5784797a66fc6fe6248718b; old_code=24; old_name=5.0.1 ;;
+  *) echo 'usage: upgrade501.sh 49|50|501' >&2; exit 2 ;;
 esac
 from="$1"
 reports="app/build/upgrade501-$from"
@@ -89,9 +90,9 @@ cp "$current_gradle_backup" app/build.gradle
 ./gradlew --no-daemon :app:assemblePreview
 
 # This is a direct upgrade from the old minified package to the real minified
-# 5.0.1 build, NOT a launch after first migrating the testable variant.
+# 5.0.2 build, NOT a launch after first migrating the testable variant.
 adb install -r app/build/outputs/apk/preview/app-preview.apk | tee "$reports/minified-install.txt"
-launch_minified minified 24 5.0.1
+launch_minified minified 25 5.0.2
 adb shell am force-stop "$pkg"
 python tests/verify_upgrade501_data.py "$reports/minified-fixture.json" --compare | tee "$reports/minified-data.txt"
 
@@ -109,4 +110,8 @@ fi
 # Leave the actual minified application installed; verify final launcher.
 adb shell am force-stop "$pkg"
 adb install -r app/build/outputs/apk/preview/app-preview.apk | tee "$reports/final-minified-install.txt"
-launch_minified final-minified 24 5.0.1
+launch_minified final-minified 25 5.0.2
+if [ "$from" = 501 ]; then
+    mkdir -p "$reports/showcase"
+    adb exec-out screencap -p > "$reports/showcase/01-home.png"
+fi

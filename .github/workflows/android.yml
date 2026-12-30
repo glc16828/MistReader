@@ -158,13 +158,13 @@ jobs:
           path: app/build/upgrade49/*.txt
           if-no-files-found: ignore
 
-  upgrade-49-50-to-501-stable:
+  upgrade-49-50-501-to-502-stable:
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
-        baseline: [49, 50]
+        baseline: [49, 50, 501]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -196,4 +196,5 @@ jobs:
             app/build/upgrade501-${{ matrix.baseline }}/*.txt
             app/build/upgrade501-${{ matrix.baseline }}/minified-fixture.json
             app/build/upgrade501-${{ matrix.baseline }}/signed-fixture/
+            app/build/upgrade501-${{ matrix.baseline }}/showcase/
           if-no-files-found: ignore

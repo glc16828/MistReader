@@ -234,7 +234,7 @@ fun flushReaderProgress(l: Library) {
     val cache = progressCaches[l] ?: return
     cache.pending?.let(progressHandler::removeCallbacks)
     cache.pending = null
-    if(l.rebindMutationBusy501)return
+    if(l.readingMutationBusy502)return
     cache.sync(l)
     if (!cache.scrollDirty && !cache.ratioDirty) return
     val edit = l.prefs.edit()
@@ -301,7 +301,7 @@ internal fun projectReboundScrolls501(l:Library,spot:Spot?,offset:Int):String {
 }
 
 fun storeReaderScrollFor(l: Library, bookId: String, chapter: Chapter, page: Int, offset: Int) {
-    if (l.incognito || l.rebindMutationBusy501) return
+    if (l.incognito || l.readingMutationBusy502) return
     // Do not record viewport offsets for an unowned chapter before a genuine
     // decoded page has established the single recent resume position.
     if(l.history.none{it.book.id==bookId&&chapterKey(it.chapter)==chapterKey(chapter)} &&

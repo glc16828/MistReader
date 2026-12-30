@@ -260,7 +260,10 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     private var orphanRecoveryJob49:Job?=null
     internal var rebindMutationBusy501 by mutableStateOf(false)
         private set
-    internal val shelfMutationBusy501:Boolean get()=cacheMutationBusy501||rebindMutationBusy501
+    internal var restoreMutationBusy502 by mutableStateOf(false)
+        private set
+    internal val readingMutationBusy502:Boolean get()=rebindMutationBusy501||restoreMutationBusy502||deletingLocalCopy
+    internal val shelfMutationBusy501:Boolean get()=cacheMutationBusy501||readingMutationBusy502
     private val orphanRecoveryLock49=Mutex()
     private val recoveredFavoriteAliases49=linkedMapOf<Pair<String,String>,Book>()
     private var favoriteCatalogs49=decodeValue<Map<String,List<Chapter>>>(
@@ -448,7 +451,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         (shelf+retainedLocalBooks+history.map{it.book}+marks.map{it.book})
             .filter{it.local&&it.id.matches(Regex("[0-9]+"))&&it.pages?.isNotEmpty()==true}
             .distinctBy{it.id}
-    private var deletingLocalCopy=false
+    private var deletingLocalCopy by mutableStateOf(false)
     var saved by mutableStateOf(decode<Saved>(prefs.getString("saved", "[]")!!))
     var providers by mutableStateOf<List<Provider>>(emptyList())
     var ready by mutableStateOf(false)
@@ -568,6 +571,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 pendingCacheCleanup501=prefs.getStringSet("pendingCacheCleanup501",emptySet()).orEmpty()
                     .filter(::validCacheFolder501).toSet()
                 committedCacheCleanup501=pendingCacheCleanup501
+                pendingLocalCleanup502=prefs.getStringSet("pendingLocalCleanup502",emptySet()).orEmpty().filter(::validLocalCopyId502).toSet()
             }
             val loaded=withContext(writes) {
                 var warning=""
@@ -694,6 +698,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     }
 
     private fun compactProgress50(keepLatest:Boolean=!dockResumeCleared50) {
+        if(restoreMutationBusy502||deletingLocalCopy)return
         val compact=compactReadingSpotsWithKeys501(history,readingOwners501.get(shelf,retainedLocalBooks,saved),
             keepLatest,readingOwnerKeys501)
         if(compact!=history){
@@ -736,6 +741,54 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     fun toggle(key: String, on: Boolean) {
         prefs.edit().putBoolean(key, on).apply()
         if(key!="native3") scheduleBackup()
+    }
+
+    internal var automaticUpdate502 by mutableStateOf(prefs.getBoolean("automaticUpdate502",true))
+        private set
+    internal var automaticReleaseOffer502 by mutableStateOf<ReleaseOffer50?>(null)
+        private set
+    private var automaticUpdateJob502:Job?=null
+    fun changeAutomaticUpdate502(enabled:Boolean){
+        automaticUpdate502=enabled
+        prefs.edit().putBoolean("automaticUpdate502",enabled).apply()
+        if(!enabled){automaticUpdateJob502?.cancel();automaticReleaseOffer502=null}
+        else {
+            prefs.edit().putBoolean("automaticUpdateSeen502",true).apply()
+            checkAutomaticUpdate502()
+        }
+    }
+    internal fun stopAutomaticUpdate502(){
+        automaticUpdateJob502?.cancel()
+        automaticUpdateJob502=null
+    }
+    internal fun checkAutomaticUpdate502(){
+        if(!prefs.getBoolean("automaticUpdateSeen502",false)){
+            // First run, including upgrades from old versions: no network.
+            prefs.edit().putBoolean("automaticUpdateSeen502",true).apply()
+            return
+        }
+        if(!automaticUpdate502||automaticUpdateJob502?.isActive==true)return
+        automaticUpdateJob502=scope.launch{
+            delay(1500)
+            if(!ready||!automaticUpdate502||!host.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED))return@launch
+            val now=System.currentTimeMillis()
+            if(!automaticCheckDue502(now,prefs.getLong("automaticUpdateAttempt502",0L)))return@launch
+            try{
+                val installed=withContext(Dispatchers.IO){installedRelease50(host)}
+                // The release channel is the exact stable package and public
+                // maintainer certificate. Debug/test apps never auto-network.
+                if(installed.packageName!="cn.mist.reader.next.preview.stable"||
+                    installed.signerDigests!=setOf("a679c14066d985f24e169e2ccf6adb7a30bff180c04d295e745161b1754b8f3c"))return@launch
+                if(!automaticUpdate502)return@launch
+                prefs.edit().putLong("automaticUpdateAttempt502",now).apply()
+                val found=withTimeoutOrNull(20_000){ReleaseTransport50().check(installed)}
+                if(automaticUpdate502&&found!=null&&automaticReleaseOffer502?.version!=found.version){
+                    automaticReleaseOffer502=found
+                    notify("雾漫 ${found.version} 已发行，可前往关于雾漫查看")
+                }
+            }catch(e:CancellationException){throw e}
+            catch(_:Exception){/* automatic errors are silent; manual check remains available */}
+        }
     }
 
     fun notify(text: String) {
@@ -1002,6 +1055,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     }
 
     fun addCategory(name: String) {
+        if(readingMutationBusy502){notify("正在恢复或保存记录，请稍后");return}
         val n = name.trim().take(60)
         if (n.isBlank() || n in categories || categories.size >= 100) return
         categories = categories + n
@@ -1009,14 +1063,14 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     }
 
     fun deleteCategory(name: String) {
-        if(rebindMutationBusy501)return
+        if(readingMutationBusy502)return
         categories = categories.filterNot { it == name }
         bookMeta = bookMeta.mapValues { (_, m) -> m.copy(categories = m.categories - name) }
         saveMeta()
     }
 
     fun setCategories(books: List<Book>, names: List<String>) {
-        if(rebindMutationBusy501)return
+        if(readingMutationBusy502)return
         val allowed = names.filter { it in categories }.distinct()
         val copy = bookMeta.toMutableMap()
         books.forEach { b -> copy[b.id] = (copy[b.id] ?: BookMeta()).copy(categories = allowed) }
@@ -1025,7 +1079,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     }
 
     fun setStatus(books: List<Book>, status: String) {
-        if(rebindMutationBusy501)return
+        if(readingMutationBusy502)return
         require(status in listOf("待看", "在看", "已完结"))
         val copy = bookMeta.toMutableMap()
         books.forEach { b -> copy[b.id] = (copy[b.id] ?: BookMeta()).copy(status = status) }
@@ -1034,7 +1088,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     }
 
     fun markChapters(book: Book, chapters: List<Chapter>, read: Boolean) {
-        if(rebindMutationBusy501)return
+        if(readingMutationBusy502)return
         if (incognito) return
         val old = bookMeta[book.id] ?: BookMeta()
         val keys = chapters.map(::chapterKey).filter { it.isNotBlank() }.toSet()
@@ -1049,7 +1103,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     }
 
     private fun noteCatalog(book: Book, chapters: List<Chapter>): Int {
-        if (incognito || rebindMutationBusy501 || chapters.isEmpty()) return 0
+        if (incognito || readingMutationBusy502 || chapters.isEmpty()) return 0
         val favorite=shelf.firstOrNull{sameOwnedBook(it,book)}
         if(favorite!=null){
             // A search card may omit authors, while its detail catalogue knows
@@ -1289,7 +1343,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     /** Selected/manual refresh checks only the selected works; automatic attempts visit
      * at most eight works per interval with a rotating cursor and stop on metered links. */
     fun clearShelfUpdateReminders50(ids:Set<String>){
-        if(rebindMutationBusy501)return
+        if(readingMutationBusy502)return
         val eligible=shelf.filter{it.id in ids}.map{it.id}.toSet()
         if(eligible.isEmpty())return
         bookMeta=bookMeta.mapValues{(id,meta)->if(id in eligible)meta.copy(updates=emptySet()) else meta}
@@ -1298,7 +1352,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     }
 
     fun updateShelf(ids:Set<String>?=null, automatic:Boolean=false) {
-        if(updating||shelf.isEmpty())return
+        if(updating||shelf.isEmpty()||restoreMutationBusy502||deletingLocalCopy)return
         if(incognito){if(!automatic)notify("当前会话暂不更新收藏记录");return}
         fun eligibleProvider(b:Book)=providers.firstOrNull{it.id==b.sid&&it.active&&it.readUsable}
         val candidates=shelf.filter{it.sid.isNotBlank()&&it.pages==null&&
@@ -1666,7 +1720,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     }
 
     fun changeIncognito(value: Boolean) {
-        if(rebindMutationBusy501)return
+        if(readingMutationBusy502)return
         if(incognito==value)return
         if(!incognito)flushHistory()
         val visibleRead=screen==Screen.Reader && actualReadingRequest==requestId &&
@@ -1972,12 +2026,20 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     internal fun restorePreviewedBackup(preview: BackupPreview) = restoreFrom { preview.backup }
 
     private fun restoreFrom(load: () -> ReaderBackup) {
-        if (importing || sourcesSaving || !ready || shelfMutationBusy501) { notify("数据正在保存，请稍后恢复");return }
+        if (importing || sourcesSaving || !ready || shelfMutationBusy501 || transfer?.isActive==true) { notify("数据或缓存正在保存，请稍后恢复");return }
+        val gate=ShelfIndexCoordinator501.begin()?:run{notify("数据正在保存，请稍后恢复");return}
         flushHistory()
         flushReaderProgress(this)
         importing = true
-        scope.launch {
+        restoreMutationBusy502=true
+        updateJob?.cancel()
+        orphanRecoveryJob49?.cancel()
+        scope.launch(NonCancellable) {
             try {
+                // Drain old queued writes before taking the rollback snapshot.
+                // The same process gate excludes a recreated Activity until
+                // the durable source/shelf/preference transaction is complete.
+                withContext(writes){Unit}
                 val backup = withContext(Dispatchers.IO) { normalizeOwnedBackup(load()) }
                 // Add/merge rather than remove existing data. Keep local books and downloads untouched.
                 val oldSnapshot = backupSnapshot()
@@ -1990,7 +2052,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 val newHistory = compactReadingSpots50(history+backup.history,newShelf+retainedLocalBooks+saved.map{it.book},!dockResumeCleared50)
                 val newMarks = (marks + backup.marks).distinctBy { Triple(it.book.sid to it.book.id, chapterKey(it.chapter), it.page) }
                 val newCats = (categories + backup.categories).distinct().take(100)
-                val newMetadata = (backup.metadata + bookMeta)
+                val newMetadata = mergeRestoredMetadata502(bookMeta,backup.metadata)
                 val mergedScrolls=withContext(Dispatchers.Default){
                     mergeRestoredScrolls501(oldPreferences["reader.scrolls"] as? String,
                         backup.settings["reader.scrolls"]?.takeIf{it.isJsonPrimitive&&it.asJsonPrimitive.isString}?.asString,
@@ -2068,7 +2130,10 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 notify("恢复完成，已合并图源与书架")
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { notify("恢复失败，本机记录已尽量保留") }
-            finally { importing=false }
+            finally {
+                restoreMutationBusy502=false;importing=false
+                ShelfIndexCoordinator501.finish(gate)
+            }
         }
     }
 
@@ -2121,7 +2186,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     }
 
     fun clearDockResume50(){
-        if(rebindMutationBusy501)return
+        if(readingMutationBusy502)return
         if(incognito){sessionReadingSpot=null;sessionReadingOffset=0;return}
         dockResumeCleared50=true
         prefs.edit().putBoolean("dockResumeCleared50",true).apply()
@@ -2211,7 +2276,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     }
 
     fun saveHistory(lastVisiblePage: Int = pos,forceRecord:Boolean=false,terminalVisibleDecoded:Boolean=false) {
-        if (rebindMutationBusy501 || screen!=Screen.Reader || actualReadingRequest!=requestId || actualReadingBook?.id!=current.id ||
+        if (readingMutationBusy502 || screen!=Screen.Reader || actualReadingRequest!=requestId || actualReadingBook?.id!=current.id ||
             pages.isEmpty() || part !in chapters.indices) return
         // Clock corrections must never make a just-read item look older than
         // a retained favorite. Ties retain the newly observed first entry.
@@ -2266,7 +2331,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     }
 
     fun flushHistory() {
-        if(rebindMutationBusy501)return
+        if(readingMutationBusy502)return
         historySaveJob?.cancel()
         historySaveJob=null
         if(ready)persistHistoryNow()
@@ -2370,7 +2435,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     }
 
     fun addLinkedFavorite(book:Book):Boolean{
-        if(!ready||shelfMutationBusy501){notify("正在保存收藏，请稍后");return false}
+        if(!ready||shelfMutationBusy501||importing){notify("正在保存收藏，请稍后");return false}
         if(canonicalFavoriteUrl(book.url)==null||normalizedComicBook(book)==null||
             providers.none{it.id==book.sid&&it.active&&it.readUsable}){notify("图源已失效，请重新识别");return false}
         if(shelf.any{sameOwnedBook(it,book)||it.sid==book.sid&&canonicalFavoriteUrl(it.url)==canonicalFavoriteUrl(book.url)}){
@@ -2381,7 +2446,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     }
 
     internal fun addFavoriteBook49(book:Book) {
-        if(!ready||shelfMutationBusy501){notify("正在保存缓存与收藏，请稍后");return}
+        if(!ready||shelfMutationBusy501||importing){notify("正在保存缓存与收藏，请稍后");return}
         if(shelf.any{sameOwnedBook(it,book)})return
         shelf=listOf(book)+shelf
         keep("shelf",shelf)
@@ -2402,45 +2467,70 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     }
 
     /** Only used by the dedicated, confirmed delete-local-copy action. */
+    internal var pendingLocalCleanup502 by mutableStateOf(
+        prefs.getStringSet("pendingLocalCleanup502",emptySet()).orEmpty().filter(::validLocalCopyId502).toSet())
+        private set
+    private var localCleanupJob502:Job?=null
+    internal fun retryLocalCleanup502(){
+        if(shelfMutationBusy501||!ready||pendingLocalCleanup502.isEmpty()||localCleanupJob502?.isActive==true)return
+        localCleanupJob502=scope.launch{cleanupLocalCopies502()}
+    }
+    private suspend fun cleanupLocalCopies502(){
+        val eligible=pendingLocalCleanup502.filter{candidate->localCopies.none{it.id==candidate}}
+        val cleaned=withContext(Dispatchers.IO){eligible.filterTo(linkedSetOf()){eraseLocalCopy502(files,it)}}
+        if(cleaned.isNotEmpty()){
+            val remaining=pendingLocalCleanup502-cleaned
+            if(withContext(writes+NonCancellable){prefs.edit().putStringSet("pendingLocalCleanup502",remaining).commit()})
+                pendingLocalCleanup502=remaining
+        }
+    }
     fun deleteLocalCopy() {
         val b=current
-        if(!b.local || !b.id.matches(Regex("[0-9]+")) || deletingLocalCopy || shelfMutationBusy501)return
+        if(!b.local || !validLocalCopyId502(b.id) || deletingLocalCopy || shelfMutationBusy501||importing||!ready)return
+        val gate=ShelfIndexCoordinator501.begin()?:run{notify("正在保存记录，请稍后");return}
+        flushHistory();flushReaderProgress(this)
         deletingLocalCopy=true
-        scope.launch {
+        scope.launch(NonCancellable){
+            var committed=false
             try{
-                val removed=withContext(Dispatchers.IO){
-                    val dir=File(files,b.id)
-                    // Owned import dir, not an original SAF file or arbitrary path.
-                    dir.canonicalFile.parentFile==files.canonicalFile &&
-                        !java.nio.file.Files.isSymbolicLink(dir.toPath()) &&
-                        (!dir.exists()||dir.deleteRecursively())
+                localCleanupJob502?.join()
+                val previous=mapOf("shelf" to gson.toJson(shelf),"retainedLocalBooks" to gson.toJson(retainedLocalBooks),
+                    "recent" to gson.toJson(history),"marks" to gson.toJson(marks),"bookMeta" to gson.toJson(bookMeta))
+                val nextShelf=shelf.filterNot{it.id==b.id}
+                val nextLocal=retainedLocalBooks.filterNot{it.id==b.id}
+                val nextHistory=history.filterNot{sameOwnedBook(it.book,b)}
+                val nextMarks=marks.filterNot{sameOwnedBook(it.book,b)}
+                val nextMeta=bookMeta-b.id
+                val beforeJournal=pendingLocalCleanup502
+                val afterJournal=beforeJournal+b.id
+                val next=mapOf("shelf" to gson.toJson(nextShelf),"retainedLocalBooks" to gson.toJson(nextLocal),
+                    "recent" to gson.toJson(nextHistory),"marks" to gson.toJson(nextMarks),"bookMeta" to gson.toJson(nextMeta))
+                committed=withContext(writes){
+                    fun write(rows:Map<String,String>,journal:Set<String>):Boolean{
+                        val editor=prefs.edit().putStringSet("pendingLocalCleanup502",journal)
+                        rows.forEach{(key,value)->editor.putString(key,value)}
+                        return editor.commit()
+                    }
+                    commitLocalCopyIndex502(previous,next,beforeJournal,afterJournal,::write)
                 }
-                if(!removed){notify("本地副本删除失败");return@launch}
-                shelf=shelf.filterNot{it.id==b.id}
-                retainedLocalBooks=retainedLocalBooks.filterNot{it.id==b.id}
-                history=history.filterNot{sameOwnedBook(it.book,b)}
-                historyDirty=true;historyRevision++
+                if(!committed){notify("本地副本记录保存失败，原文件已保留");return@launch}
+                shelf=nextShelf;retainedLocalBooks=nextLocal;history=nextHistory;marks=nextMarks;bookMeta=nextMeta
+                historySavedSnapshot=nextHistory;historyDirty=false;historyRevision++
                 if(sessionReadingSpot?.book?.id==b.id){sessionReadingSpot=null;sessionReadingOffset=0}
-                marks=marks.filterNot{sameOwnedBook(it.book,b)}
-                results=results.filterNot{it.id==b.id}
-                val collection=shelf; val local=retainedLocalBooks;val bookmarks=marks
-                flushHistory()
-                withContext(writes+NonCancellable){
-                    prefs.edit().putString("shelf",gson.toJson(collection))
-                        .putString("retainedLocalBooks",gson.toJson(local))
-                        .putString("marks",gson.toJson(bookmarks)).commit()
-                }
+                results=results.filterNot{it.id==b.id};pendingLocalCleanup502=afterJournal
+                cleanupLocalCopies502()
                 scheduleBackup()
-                if(current.id==b.id && screen==Screen.Detail)back()
-                notify("已删除应用内副本")
-            }catch(e:CancellationException){throw e}
-            catch(_:Exception){notify("本地副本删除失败")}
-            finally{deletingLocalCopy=false}
+                notify(if(b.id in pendingLocalCleanup502)"记录已移除，文件待清理；可在离线缓存重试" else "已删除应用内副本")
+            }catch(e:Exception){notify(if(committed)"记录已移除，文件可稍后重试清理" else "本地副本删除失败，未删除文件")}
+            finally{
+                deletingLocalCopy=false;ShelfIndexCoordinator501.finish(gate)
+                if(committed&&current.id==b.id&&screen==Screen.Detail)back()
+            }
         }
     }
 
     fun mark() {
-        if(rebindMutationBusy501)return
+        if(readingMutationBusy502)return
         if(incognito||part !in chapters.indices||pages.isEmpty())return
         val spot = Spot(current, chapters[part], pos, pages.size)
         val rest =
@@ -2473,7 +2563,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     }
 
     fun go(dest: Screen) {
-        if(rebindMutationBusy501)return
+        if(readingMutationBusy502)return
         if (dest == screen) { sheet = ""; return }
         if(dest==Screen.Search){
             // Back navigation uses navigate() instead: the exact result set and
@@ -2495,7 +2585,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     }
 
     fun back() {
-        if(rebindMutationBusy501)return
+        if(readingMutationBusy502)return
         if (sheet.isNotEmpty()) { sheet = ""; return }
         if (screen == Screen.Home) {
             val now = android.os.SystemClock.elapsedRealtime()
@@ -2615,7 +2705,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
      * request records progress only when the actual Reader view decodes a page. */
     private data class SmartReaderTarget(
         val provider:Provider,val book:Book,val chapters:List<Chapter>,val chapter:Chapter,
-        val pages:List<String>,val position:ReaderPosition
+        val pages:List<String>,val position:ReaderPosition,val destinationBefore:Spot?,val preserveDestination:Boolean
     )
 
     private fun smartSourceAllowed(p:Provider):Boolean =
@@ -2631,7 +2721,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         val oldProvider=providers.firstOrNull{it.id==original.sid} ?: return false
         fun stillCurrent()= generation==loadingGeneration && requestId==initialRequest && screen==Screen.Reader &&
             current.id==original.id && current.sid==original.sid && part==visiblePart && sheet.isEmpty() &&
-            readerSmartSwitch && !incognito && !offlineOnly &&
+            readerSmartSwitch && !incognito && !offlineOnly && !readingMutationBusy502 &&
             host.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) &&
             (!requireNoDecoded || pages.isEmpty() || actualReadingRequest!=initialRequest || actualReadingBook?.id!=original.id)
         fun providerCurrent(p:Provider)=providers.any{it.id==p.id && it.rules==p.rules && smartSourceAllowed(it)}
@@ -2663,19 +2753,29 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                     val data=withTimeoutOrNull(5_000L){boundedSourceHealthIO{SourceRouter.catalog(provider,candidate)}} ?: continue
                     if(data.first.id!=candidate.id || data.first.sid!=provider.id ||
                         alternativeMatch(original,data.first)!=AlternativeMatch.Confirmed)continue
-                    val chapter=equivalentChapter(failedChapter,oldChapters,data.second) ?: continue
+                    val equivalent=equivalentChapter(failedChapter,oldChapters,data.second) ?: continue
+                    val destinationBefore=history.firstOrNull{sameOwnedBook(it.book,data.first)}
+                    val originalSpot=history.firstOrNull{sameOwnedBook(it.book,original)}
+                    val destination=newerDestinationSpot501(originalSpot,destinationBefore)
+                    // Do not destroy a destination's existing newer resume.
+                    // Missing destination chapter is not authority to rewind.
+                    val chapter=if(destination!=null)
+                        matchedDestinationChapter501(destination,data.second) ?: continue
+                        else equivalent
                     if(!stillCurrent() || !providerCurrent(provider))return@withTimeoutOrNull null
                     val items=withTimeoutOrNull(6_000L){boundedSourceHealthIO{SourceRouter.pages(provider,data.first,chapter)}} ?: continue
                     val unique=items.distinct()
                     if(items.isEmpty() || items.any{!it.startsWith("/img?")})continue
-                    val position=switchedReaderPosition(requestedPage,requestedOffset,oldCount,items.size)
+                    val position=if(destination!=null) switchedReaderPosition(destination.page,
+                        readerScrollForBook(this@Library,data.first.id,destination.chapter,destination.page),destination.total,items.size)
+                        else switchedReaderPosition(requestedPage,requestedOffset,oldCount,items.size)
                     val path=items[position.page]
                     val evidence=withTimeoutOrNull(6_000L){boundedSourceHealthIO{
                         decodeHealthProbeImage(Network.imageBytesForProbe(path))
                     }} ?: continue
                     if(!evidence.isSubstantive(unique.size==1))continue
                     if(!stillCurrent() || !providerCurrent(provider))return@withTimeoutOrNull null
-                    return@withTimeoutOrNull SmartReaderTarget(provider,data.first,data.second,chapter,items,position)
+                    return@withTimeoutOrNull SmartReaderTarget(provider,data.first,data.second,chapter,items,position,destinationBefore,destination!=null)
                 }catch(e:CancellationException){throw e}
                 catch(_:Exception){/* failed/locked candidate; never guessed or committed */}
             }
@@ -2696,10 +2796,12 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
             }
             return false
         }
-        if(!providerCurrent(result.provider)||!providerCurrent(oldProvider))return false
+        if(!providerCurrent(result.provider)||!providerCurrent(oldProvider)||
+            history.firstOrNull{sameOwnedBook(it.book,result.book)}!=result.destinationBefore)return false
         // No suspension from the final guard through the UI commit.
         saveHistory();flushHistory()
-        val rebound=commitFavoriteRebound49(original,result.book,result.chapters,oldChapters,result.chapter,result.pages.size)
+        val rebound=if(result.preserveDestination)false else
+            commitFavoriteRebound49(original,result.book,result.chapters,oldChapters,result.chapter,result.pages.size)
         currentCoroutineContext().ensureActive()
         if(!stillCurrent())return false
         current=result.book
@@ -2715,7 +2817,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         readerWindowRevision++
         readerRefreshRequestId=-1
         applyReaderOverrides(this,result.book.id)
-        notify("已智能切换至 ${result.provider.name}，"+if(rebound)"已匹配收藏进度，原离线缓存保留" else "原收藏与缓存保留")
+        notify("已智能切换至 ${result.provider.name}，"+if(rebound)"已匹配收藏进度，原离线缓存保留" else if(result.preserveDestination)"保留原收藏，并继续目标源较新进度" else "原收藏与缓存保留")
         return true
     }
 
@@ -2775,7 +2877,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
 
     fun open(b: Book, resume: Boolean = false, offline: Boolean = false, target: Spot? = null,
              targetOffset:Int?=null,skipDetail:Boolean=false) {
-        if(rebindMutationBusy501)return
+        if(readingMutationBusy502)return
         val directResume=(resume || target!=null) && screen!=Screen.Detail && screen!=Screen.Reader
         val immediate=skipDetail && target!=null
         val destination=if(immediate)Screen.Reader else Screen.Detail
@@ -2868,7 +2970,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     }
 
     fun read(i: Int, p: Int = 0, offset: Int = 0, refresh:Boolean=false,directResume:Boolean=false) {
-        if(rebindMutationBusy501)return
+        if(readingMutationBusy502)return
         if (i !in chapters.indices) {
             notify("已到章节边界")
             return
@@ -3357,7 +3459,9 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                         it.writer().use { w -> w.write(result.json) }
                     }
                 }
-                notify("已导出 ${result.exported} 条原生图源"+if(result.skipped>0)" · 跳过 ${result.skipped} 条未适配/重复规则" else "")
+                notify("已导出 ${result.exported} 条原生图源"+
+                    (if(result.duplicates>0)" · 重复 ${result.duplicates} 条" else "")+
+                    (if(result.incompatible>0)" · 不可安全移植 ${result.incompatible} 条" else ""))
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { notify("导出失败，请检查文件与存储空间") }
         }
@@ -3667,6 +3771,20 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         }
     }
 
+    // Success can repair this exact page's failure evidence, but does not
+    // imply the entire chapter has been decoded or verified yet.
+    internal fun reportCachedPageSuccess502(path:String){
+        if(!path.startsWith("/local/"))return
+        val folder=path.removePrefix("/local/").substringBefore('/')
+        val index=path.substringAfterLast('/').toIntOrNull()?:return
+        val failed=cachedDecodeFailures501[folder]?:return
+        if(!saved.any{it.folder==folder&&index in 0 until it.count}||!failed.remove(index))return
+        if(failed.isEmpty()){
+            cachedDecodeFailures501.remove(folder)
+            cacheIntegrity501=cacheIntegrity501-folder
+        }
+    }
+
     internal fun damagedSavedForPath501(path:String):Saved? {
         if(!path.startsWith("/local/"))return null
         val folder=path.removePrefix("/local/").substringBefore('/')
@@ -3722,6 +3840,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     }
 
     internal fun retryCacheCleanup501(){
+        retryLocalCleanup502()
         if(shelfMutationBusy501||screen==Screen.Reader||pendingCacheCleanup501.isEmpty()||cacheCleanupJob501?.isActive==true)return
         cacheCleanupJob501=scope.launch{cleanupOrphans501()}
     }

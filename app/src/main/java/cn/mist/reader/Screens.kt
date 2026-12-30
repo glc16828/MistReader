@@ -1119,13 +1119,12 @@ fun Search(l: Library) {
 fun Downloads(l: Library) {
     var checkRevision by remember{mutableIntStateOf(0)}
     var checking by remember{mutableStateOf(false)}
-    var checkedRevision by remember{mutableIntStateOf(-1)}
-    LaunchedEffect(l.saved,checkRevision){
+    // Automatic checks are bounded to visible rows. An explicit check
+    // snapshots the current list once; adding one task does not restart it.
+    LaunchedEffect(checkRevision){
+        if(checkRevision==0)return@LaunchedEffect
         checking=true
-        try{
-            l.checkCacheRecords501(l.saved,all=checkedRevision!=checkRevision)
-            checkedRevision=checkRevision
-        }finally{checking=false}
+        try{l.checkCacheRecords501(l.saved.toList(),all=true)}finally{checking=false}
     }
     val integrity=l.cacheIntegrity501
     val complete=l.saved.filter{integrity[it.folder]==true}
@@ -1134,9 +1133,9 @@ fun Downloads(l: Library) {
         Header(l,"离线缓存")
         Column(inset){
             Option("仅 Wi-Fi 缓存",l.wifiOnly,"暂停后可继续缓存",l::changeWifiOnly)
-            if(l.pendingCacheCleanup501.isNotEmpty()){
+            if(l.pendingCacheCleanup501.isNotEmpty()||l.pendingLocalCleanup502.isNotEmpty()){
                 Row(verticalAlignment=Alignment.CenterVertically){
-                    Box(Modifier.weight(1f)){Small("${l.pendingCacheCleanup501.size} 项文件待清理")}
+                    Box(Modifier.weight(1f)){Small("${l.pendingCacheCleanup501.size+l.pendingLocalCleanup502.size} 项文件待清理")}
                     Link("重试清理"){l.retryCacheCleanup501()}
                 }
             }
@@ -1176,6 +1175,10 @@ fun Downloads(l: Library) {
                     }
                 }
                 items(l.saved,key={it.folder}){saved->
+                    LaunchedEffect(saved,checking){
+                        if(!checking&&l.cacheIntegrity501[saved.folder]==null)
+                            l.checkCacheRecord501(saved,deep=true)
+                    }
                     Glass(Modifier.fillMaxWidth(),radius=22.dp,panel=true){
                     Row(Modifier.fillMaxWidth().clickable{l.openDownloaded(saved)}.padding(14.dp),
                         verticalAlignment=Alignment.CenterVertically){
@@ -1252,24 +1255,20 @@ fun Dialogs(l: Library) {
                     "local" -> "移除本地副本和书签？原文件将保留。"
                     else -> "清理临时图片缓存？"
                 }
-            AlertDialog(
-                onDismissRequest = close,
-                title = { Text(msg) },
-                confirmButton = {
-                    Link("确定") {
+            CenteredGlassDialog50("确认操作",close,showClose=false,footer={
+                Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End){
+                    TextButton(onClick=close){Text("取消")}
+                    TextButton(onClick={
                         close()
-                        when (sheet) {
-                            "clearSources" -> l.persistSources(emptyList())
-                            "clearSaved" -> l.erase(l.saved)
-                            "local" -> l.deleteLocalCopy()
-                            else -> {
-                                l.clearImageCache()
-                            }
+                        when(sheet){
+                            "clearSources"->l.persistSources(emptyList())
+                            "clearSaved"->l.erase(l.saved)
+                            "local"->l.deleteLocalCopy()
+                            else->l.clearImageCache()
                         }
-                    }
-                },
-                dismissButton = { Link("取消", close) },
-            )
+                    },enabled=!l.shelfMutationBusy501){Text("确定",color=MaterialTheme.colorScheme.error)}
+                }
+            }){Text(msg)}
         }
         else -> ReaderDialogs(l)
     }

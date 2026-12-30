@@ -483,6 +483,9 @@ fun Settings(l:Library,onSectionChange:(Boolean)->Unit={}){
                     SettingsGroup {
                         ReleaseUpdateEntry50(l)
                         SettingsDivider()
+                        SettingsToggle("自动检查更新",Icons.Outlined.SystemUpdate,l.automaticUpdate502,
+                            "进入应用时最多每天一次，不自动下载"){l.changeAutomaticUpdate502(it)}
+                        SettingsDivider()
                         SettingsRow("项目地址",Icons.Outlined.Code,"GitHub"){openProjectPage(l,ProjectUrl)}
                         SettingsDivider()
                         SettingsRow("开源许可",Icons.Outlined.Description,"GPL-3.0"){openProjectPage(l,"$ProjectUrl/blob/main/LICENSE")}
@@ -542,7 +545,7 @@ fun Settings(l:Library,onSectionChange:(Boolean)->Unit={}){
         if(report.skippedProgress>0)Text("跳过阅读进度 ${report.skippedProgress} 项（例如对应缓存已不存在）。",color=mute)
         report.sourceIssues.take(20).forEach{Text(it,fontSize=13.sp,color=mute)}
         if(report.sourceIssues.size>20)Text("另有 ${report.sourceIssues.size-20} 项图源未满足备份条件。",fontSize=13.sp,color=mute)
-        Text("仅合并现有数据，保留本地作品与主动缓存；按较新的记录恢复页码与页内位置。有效偏好会更新本机设置。",fontSize=13.sp,color=mute)
+        Text("仅合并现有数据，保留本地作品与主动缓存；按较新的记录恢复页码与页内位置。已有本地章节的已读/未读标记优先，补充新章节标记。有效偏好会更新本机设置。",fontSize=13.sp,color=mute)
     }
     if(backupError)CenteredGlassDialog50("无法读取备份",{backupError=false},footer={
         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End){

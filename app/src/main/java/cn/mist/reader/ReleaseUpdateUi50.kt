@@ -47,7 +47,7 @@ internal fun archiveRelease50(context:Context,file:File):ArchiveRelease50{
 private data class ReadyUpdate50(val offer:ReleaseOffer50,val file:File)
 
 /** Only an explicit click on '检查更新', '获取更新包', or '安装更新' can start an operation.
- * Composition/startup does not check the network. The application never performs silent install.
+ * Foreground automatic metadata checks are managed separately by Library. Only manual action downloads or installs.
  * The cached APK is not part of a reader's chapter cache and not included in backups. */
 @Composable
 internal fun ReleaseUpdateEntry50(l:Library) {
@@ -146,11 +146,14 @@ internal fun ReleaseUpdateEntry50(l:Library) {
         }
     }
 
-    SettingsRow("检查更新",Icons.Outlined.SystemUpdate,value=if(busy)"处理中…" else null){
+    SettingsRow("检查更新",Icons.Outlined.SystemUpdate,value=if(busy)"处理中…" else l.automaticReleaseOffer502?.let{"新版本 ${it.version}"}){
         open=true
         if(!busy) {
             if(ready!=null){status="安装包已验证，等待你确认安装。"}
-            else check()
+            else if(l.automaticReleaseOffer502!=null){
+                offer=l.automaticReleaseOffer502
+                status="发现新版本 ${offer?.version}"
+            }else check()
         }
     }
     if(open)Panel("版本更新",{operation?.cancel();open=false},centered=true,showClose=false){
