@@ -8,14 +8,88 @@ internal fun compactReadingSpots50(
     retained: List<Book>,
     keepLatest: Boolean = true,
 ): List<Spot> {
-    val owners = retained.map { canonicalOwnedBook(it).let { b -> b.sid to b.id } }.toSet()
-    val sorted = spots.filter { it.total > 0 && it.page >= 0 && chapterKey(it.chapter).isNotBlank() }
-        .sortedByDescending { it.time }
-        .distinctBy { canonicalOwnedBook(it.book).let { b -> b.sid to b.id } }
-    val latest = if (keepLatest) sorted.firstOrNull() else null
-    return sorted.filter {
-        it == latest || canonicalOwnedBook(it.book).let { b -> (b.sid to b.id) in owners }
+    val keys=ReadingOwnerKeys501()
+    return compactReadingSpotsWithKeys501(spots,retained.mapTo(HashSet(),keys::key),keepLatest,keys)
+}
+
+/** Memoize the exact input to canonicalOwnedBook, not a title or URL alone.
+ * The bounded cache is scoped to the Library or a one-shot compaction. A book
+ * arriving with changed source/id/url is not mistaken for the previous owner. */
+internal class ReadingOwnerKeys501(private val capacity:Int=8192) {
+    private data class FingerprintInput(val sid:String,val url:String)
+    private val canonical=object:LinkedHashMap<FingerprintInput,String>(16,.75f,true){
+        override fun removeEldestEntry(eldest:MutableMap.MutableEntry<FingerprintInput,String>?)=size>capacity
     }
+    internal var digestComputations=0
+        private set
+    fun key(book:Book):Pair<String,String>{
+        val nativeRemote=!book.local&&book.pages==null&&book.sid.isNotBlank()&&book.url.isNotBlank()&&
+            (book.id.startsWith("source48:")||book.id.endsWith("|"+book.url))
+        val id=if(nativeRemote)canonical.getOrPut(FingerprintInput(book.sid,book.url)){
+            digestComputations++
+            ownedBookId(book.sid,book.url)
+        }else book.id
+        return book.sid to id
+    }
+}
+
+/** Library replaces these list snapshots on membership changes. Rebuild only
+ * when the snapshots change, including restored/imported ownership. */
+internal class ReadingOwners501(private val keys:ReadingOwnerKeys501){
+    private var oldShelf:List<Book>?=null
+    private var oldLocal:List<Book>?=null
+    private var oldSaved:List<Saved>?=null
+    private var owners:Set<Pair<String,String>> = emptySet()
+    private var rawIds:Set<String> = emptySet()
+    internal var rebuilds=0
+        private set
+    fun get(shelf:List<Book>,local:List<Book>,saved:List<Saved>):Set<Pair<String,String>> {
+        if(shelf!==oldShelf||local!==oldLocal||saved!==oldSaved){
+            val books=shelf.asSequence()+local.asSequence()+saved.asSequence().map{it.book}
+            val all=books.toList()
+            owners=all.mapTo(HashSet(),keys::key)
+            rawIds=all.mapTo(HashSet()){it.id}
+            oldShelf=shelf;oldLocal=local;oldSaved=saved;rebuilds++
+        }
+        return owners
+    }
+    fun ids(shelf:List<Book>,local:List<Book>,saved:List<Saved>):Set<String> {
+        get(shelf,local,saved)
+        return rawIds
+    }
+}
+
+internal fun compactReadingSpotsWithKeys501(
+    spots:List<Spot>,owners:Set<Pair<String,String>>,keepLatest:Boolean,keys:ReadingOwnerKeys501
+):List<Spot>{
+    // Normal hot path already comes in descending time order. Sort only when a
+    // restore/other producer passes an unordered list. Preserve stable tie order.
+    val sorted=if((1 until spots.size).any{spots[it-1].time<spots[it].time})
+        spots.sortedByDescending{it.time} else spots
+    val seen=HashSet<Pair<String,String>>()
+    val result=ArrayList<Spot>()
+    var first=true
+    for(spot in sorted){
+        if(spot.total<=0||spot.page<0||chapterKey(spot.chapter).isBlank())continue
+        val key=keys.key(spot.book)
+        if(!seen.add(key))continue
+        if((first&&keepLatest)||key in owners)result.add(spot)
+        first=false
+    }
+    return result
+}
+
+internal data class ReadingAdvance501(val spots:List<Spot>,val retired:List<Spot>)
+
+internal fun advanceReadingSpots501(spot:Spot,previous:List<Spot>,owners:Set<Pair<String,String>>,keys:ReadingOwnerKeys501):ReadingAdvance501 {
+    val currentKey=keys.key(spot.book)
+    val next=compactReadingSpotsWithKeys501(listOf(spot)+previous.filter{keys.key(it.book)!=currentKey},owners,true,keys)
+    val nextKeys=next.mapTo(HashSet()){keys.key(it.book) to chapterKey(it.chapter)}
+    val removed=previous.filter{old->
+        val key=keys.key(old.book)
+        key !in owners&&(key to chapterKey(old.chapter)) !in nextKeys
+    }
+    return ReadingAdvance501(next,removed)
 }
 
 /** No fallback to a much older collection when the actual latest source fails. */

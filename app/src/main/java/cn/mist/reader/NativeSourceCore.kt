@@ -83,7 +83,7 @@ internal fun boundedSourceJson(raw: String): JsonElement {
 }
 
 private val sensitiveField=Regex("(?i)(?:^|[^a-z0-9_])(?:authorization|auth|access[_-]?token|refresh[_-]?token|token|cookie|set-cookie|password|passwd|session(?:id)?|secret|api[_-]?key|signature|sig|credential|jwt)\\s*[\"']?\\s*[:=]|https?://[^/\\s?#]*@|\\b(?:bearer|basic)\\s+[a-z0-9+/=_-]{8,}")
-private fun safeDeclaration(value:String):Boolean {
+internal fun safeDeclaration(value:String):Boolean {
     if(value.length>65_536 || Provider.unsafe.containsMatchIn(value))return false
     var s=value
     repeat(3){
@@ -109,7 +109,7 @@ internal class SourceDeclarationSafetyMemo {
         return safe
     }
 }
-private val portableRuleFields=setOf(
+internal val portableRuleFields=setOf(
     "bookSourceDisplayName","sourceDisplayGroup","sourceDisplayRemark","sourceDisplayPinned","bookSourceName","bookSourceUrl","sourceName","sourceUrl","bookSourceType","sourceType","type",
     "sourceRemark","sourceGroup","bookSourceGroup","bookSourceComment","httpUserAgent",
     "ruleSearchRequestSteps","ruleChapterRequestSteps","ruleContentRequestSteps","ruleSearchPaging","ruleChapterPaging","ruleContentPaging","ruleImageResolve","ruleSearchNextUrl","rulePageRender","ruleHydrationScript","ruleHydrationBinding","ruleHydrationArray","ruleSearchUrl","ruleSearchMethod","ruleSearchBody","ruleSearchContentType","ruleSearchQueryMode","ruleSearchIndexPages",
@@ -120,7 +120,7 @@ private val portableRuleFields=setOf(
     "ruleSearchBookList","ruleSearchBookName","ruleSearchBookUrl","ruleSearchDetailUrl","ruleSearchBookCoverUrl","ruleSearchBookAuthor",
     "ruleCatalogList","ruleCatalogName","ruleChapterLink","ruleChapterContentUrl","rulePageList","ruleImageList",
     "recommendUrl","rankUrl","categoryUrl","updateUrl","exploreUrl","findUrl","discoverUrl","discoveryUrl")
-private val portableDiscoveryRule=Regex("rule(?:Recommend|Recommendation|Rank|Ranking|Category|Classification|Update|Latest|Find|Discover|Discovery|Explore)(?:Url|NextUrl|Paging|RequestSteps|List|BookList|Name|BookName|BookTitle|NoteUrl|BookUrl|DetailUrl|InfoUrl|BookNoteUrl|BookDetailUrl|CoverUrl|Cover|BookCoverUrl|Author|BookAuthor)")
+internal val portableDiscoveryRule=Regex("rule(?:Recommend|Recommendation|Rank|Ranking|Category|Classification|Update|Latest|Find|Discover|Discovery|Explore)(?:Url|NextUrl|Paging|RequestSteps|List|BookList|Name|BookName|BookTitle|NoteUrl|BookUrl|DetailUrl|InfoUrl|BookNoteUrl|BookDetailUrl|CoverUrl|Cover|BookCoverUrl|Author|BookAuthor)")
 /** Similarity is for explanation only, never identity or automatic merging.
  * Unknown declarations and access hints remain in the exact fingerprint. */
 internal fun suspectedSourceKey(p:Provider):String = stableRulesFingerprint(

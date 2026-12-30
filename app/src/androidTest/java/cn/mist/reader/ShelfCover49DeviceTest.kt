@@ -95,8 +95,7 @@ class ShelfCover49DeviceTest {
             var folder:java.io.File?=null
             var oldMetaJson:String?=null
             try{
-                s.onActivity{host->
-                    val l=host.lib
+                runLibraryRebindTest501(s){l->
                     oldPrivacy=l.incognito;oldShelf=l.shelf;oldHistory=l.history
                     oldMarks=l.marks;oldSaved=l.saved
                     oldMetaJson=l.prefs.getString("bookMeta",null)

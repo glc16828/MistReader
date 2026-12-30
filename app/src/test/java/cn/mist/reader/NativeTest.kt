@@ -149,6 +149,8 @@ class NativeTest {
         ui.waitUntil(12000){!ui.activity.lib.sourcesSaving}
         ui.onNodeWithText("删除").performClick()
         ui.onNodeWithText("删除 2 个图源？").assertExists()
+        ui.onNodeWithTag("panel-surface").assertIsDisplayed()
+        ui.onNodeWithContentDescription("关闭窗口").assertDoesNotExist()
         ui.onNodeWithText("取消").performClick()
         ui.runOnIdle { assertEquals(2,ui.activity.lib.providers.size) }
         ui.onNodeWithContentDescription("退出选择").performClick()
@@ -166,7 +168,10 @@ class NativeTest {
         // not in the compact user-facing diagnostics menu.
         ui.onNodeWithContentDescription("更多").performClick()
         ui.onNodeWithText("编辑图源").performClick()
+        ui.onNodeWithTag("panel-surface").assertIsDisplayed()
         ui.onNodeWithText("编辑原生规则").performScrollTo().performClick()
+        ui.onNodeWithTag("source-rule-editor").assertIsDisplayed()
+        ui.onNodeWithTag("panel-surface").assertDoesNotExist()
         ui.onNodeWithText("制源调试器").assertExists().performScrollTo().performClick()
         ui.onNodeWithText("开始分步调试").assertExists()
         ui.onNodeWithText("搜索",substring=false).assertExists()
@@ -309,8 +314,7 @@ class NativeTest {
             assertFalse(ui.activity.lib.incognito)
             assertTrue(ui.activity.lib.readerShowStatusBar)
             assertFalse(ui.activity.lib.readerAutoCrop)
-            assertFalse(ui.activity.lib.readerShowTime)
-            assertFalse(ui.activity.lib.readerShowPageNumber)
+            assertFalse(ui.activity.lib.readerShowBottomInfo)
             assertFalse(ui.activity.lib.readerVolumePaging)
         }
         ui.onNodeWithText("外观设置").performClick()

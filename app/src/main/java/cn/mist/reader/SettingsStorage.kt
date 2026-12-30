@@ -24,7 +24,7 @@ private fun folderBytes(root:File):Long = runCatching {
 
 internal suspend fun storageBreakdown(l:Library):StorageBreakdown {
     // Snapshot Compose state on the calling UI thread. Only filesystem accounting runs off-main.
-    val downloadFolders=(l.saved.map{it.folder}+l.queue.map{it.id})
+    val downloadFolders=(l.saved.map{it.folder}+l.queue.map{it.id}+l.pendingCacheCleanup501)
         .filter{it.matches(Regex("[a-f0-9-]{36}"))}.distinct()
     val localFolders=l.localCopies.map{it.id}.filter{it.matches(Regex("[0-9]+"))}.distinct()
     val files=l.files

@@ -10,7 +10,7 @@ internal val portablePreferenceKeys = setOf(
     "appearance_palette","appearance_compact","appearance_search_merged","appearance_pure_black","reader.profile","reader.bookProfiles",
     "reader.scrolls","reader.ratios","cacheLimitMb","searchConcurrency","shelfSort",
     "interfaceHaptics","reduceMotionPreference",
-    "resumeOnStartup","remindFavorite","readerAlwaysOn","readerShowStatusBar","readerShowTime","readerShowPageNumber","readerAutoCrop","readerVolumePaging","readerSmartSwitch","smartSourceValidation"
+    "resumeOnStartup","remindFavorite","readerAlwaysOn","readerShowStatusBar",ReaderBottomInfoKey501,"readerShowTime","readerShowPageNumber","readerAutoCrop","readerVolumePaging","readerSmartSwitch","smartSourceValidation"
 )
 
 private val credentialAssignment = Regex(
@@ -29,36 +29,41 @@ internal fun portableText(value:String):Boolean {
     return true
 }
 
-private val ruleFields = setOf(
-    "bookSourceName","bookSourceUrl","sourceName","sourceUrl","bookSourceType","sourceType","sourceImportFormat",
-    "bookSourceGroup","sourceRemark","checkKeyWord","sourceTestKeyword","ruleTestKeyword","testKeyword","httpUserAgent","ruleSearchQueryMode","ruleSearchIndexPages",
-    "ruleSearchUrl","searchUrl","ruleSearchMethod","ruleSearchBody","ruleSearchContentType","ruleSearchList",
-    "ruleSearchBookList","searchList","ruleSearchName","ruleSearchBookName","searchName","ruleSearchNoteUrl",
-    "ruleSearchBookUrl","ruleSearchDetailUrl","searchBookUrl","ruleSearchCoverUrl","ruleSearchBookCoverUrl","searchCoverUrl",
-    "ruleSearchAuthor","ruleSearchBookAuthor","searchAuthor","ruleChapterUrl","ruleIntroduce","ruleChapterList",
-    "ruleCatalogList","chapterList","ruleChapterName","ruleCatalogName","chapterName","ruleContentUrl","ruleChapterLink",
-    "ruleChapterContentUrl","chapterLink","ruleBookContent","rulePageList","ruleImageList","bookContent",
-    "ruleChapterNextUrl","ruleContentNextUrl","ruleBookContentDecoder","ruleImageResolve","ruleSearchNextUrl","rulePageRender","ruleChapterPaging","ruleContentPaging","ruleSearchPaging","ruleSearchRequestSteps","ruleChapterRequestSteps","ruleContentRequestSteps","bookSourceDisplayName","sourceDisplayGroup","sourceDisplayRemark","sourceDisplayPinned","bookSourceComment","recommendUrl","rankUrl","categoryUrl","updateUrl",
-    "exploreUrl","findUrl","discoverUrl","discoveryUrl"
+/** Native exports and backups use the same declaration list and value validation.
+ * Keep a small set of older metadata names, and resolve old paging aliases into
+ * the canonical declaration rather than retaining shadowed executable text. */
+private val backupOnlySourceFields=setOf(
+    "sourceImportFormat","checkKeyWord","sourceTestKeyword","ruleTestKeyword","testKeyword"
 )
-private val publicFeedField = Regex("""rule(?:Recommend|Recommendation|Rank|Ranking|Category|Classification|Update|Latest|Find|Discover|Discovery|Explore)(?:Url|NextUrl|Paging|RequestSteps|List|BookList|Name|BookName|BookTitle|NoteUrl|BookUrl|DetailUrl|InfoUrl|BookNoteUrl|BookDetailUrl|CoverUrl|Cover|BookCoverUrl|Author|BookAuthor)?""")
+private val legacyPagingFields=setOf("ruleChapterUrlNext","ruleContentUrlNext")
 
-/** Unknown storage fields never cross the export boundary. An inline header or credential
- * in a retained rule excludes that provider rather than creating a subtly broken source. */
-private fun portableProvider(p:Provider):Provider? {
-    if(isRetiredPlugin(p))return null
-    // Resolve legacy paging only through the engine's declarative validation. An
-    // explicitly supplied modern rule wins, and unsupported legacy scripts are ignored.
-    val filtered=p.rules.filterKeys{ it in ruleFields || publicFeedField.matches(it) }.toMutableMap()
+private data class PortableProviderResult(val provider:Provider?=null,val issue:String?=null)
+private fun portableProviderResult(p:Provider):PortableProviderResult {
+    fun skip(reason:String)=PortableProviderResult(issue=reason)
+    if(isRetiredPlugin(p))return skip("旧插件规则不可备份")
+    val filtered=p.rules.filterKeys{key->
+        key !in legacyPagingFields &&
+            (key in portableRuleFields || key in backupOnlySourceFields || portableDiscoveryRule.matches(key))
+    }.toMutableMap()
+    // Explicit modern declarations win; adopt only a validated declarative alias.
     for(key in listOf("ruleChapterNextUrl","ruleContentNextUrl")) {
         if(filtered[key].isNullOrBlank()) p[key].takeIf(String::isNotBlank)?.let { filtered[key]=it }
     }
-    if(filtered.values.any{ !portableText(it) || it.contains("@header:",ignoreCase=true) || Provider.unsafe.containsMatchIn(it) })return null
-    if(!portableText(p.id))return null
-    val normalized=p.copy(rules=filtered)
+    if(filtered.values.any{ !portableText(it) || it.contains("@header:",ignoreCase=true) || !safeDeclaration(it) })
+        return skip("含敏感、外部脚本或不可移植声明")
+    if(!portableText(p.id))return skip("图源标识含敏感信息")
+    val normalized=if(filtered==p.rules)p else p.copy(rules=filtered)
     val copy=if(normalized.id==p.id)normalized else normalized.copy(stableId=p.id.takeIf { normalized.validStableSourceId(it) })
-    if(copy.name.isBlank() || copy.host.isBlank() || copy.id!=p.id)return null
-    return copy
+    if(copy.name.isBlank() || copy.host.isBlank() || copy.id!=p.id)return skip("图源标识不完整")
+
+    // Older backups could retain the render mode but silently omit the required
+    // hydration declarations. Do not restore these as apparently usable entries.
+    if(copy["rulePageRender"].trim()==HYDRATION_DOM_MODE && hydrationDomRuleIssue(copy)!=null)
+        return skip("公开 JSON 装载规则缺项或无效，请从原始图源重新导入")
+    if(copy.searchUsable!=p.searchUsable || copy.discoveryUsable!=p.discoveryUsable ||
+        copy.catalogUsable!=p.catalogUsable || copy.readUsable!=p.readUsable)
+        return skip("备份字段变化影响可用能力，请从原始图源重新导入")
+    return PortableProviderResult(copy)
 }
 
 private fun portableBook(b:Book):Book? {
@@ -74,16 +79,23 @@ private fun portableSpot(s:Spot):Spot? {
 }
 
 internal fun portableSettings(values:Map<String,JsonElement>):Map<String,JsonElement> =
-    values.filter{(k,v)->k in portablePreferenceKeys && v.isJsonPrimitive && (!v.asJsonPrimitive.isString || portableText(v.asString))}
+    normalizeReaderBottomInfoBackup501(values).filter{(k,v)->k in portablePreferenceKeys && v.isJsonPrimitive && (!v.asJsonPrimitive.isString || portableText(v.asString))}
         .mapNotNull{(k,v)->
             if(k.startsWith("reader.")) {
                 if(!v.asJsonPrimitive.isString)null else safeReaderSetting(k,v.asString)?.let{k to com.google.gson.JsonPrimitive(it)}
             } else if(v.asJsonPrimitive.isString)null else k to v
         }.toMap()
 
-internal fun portableBackup(backup:ReaderBackup):ReaderBackup {
+/** Restore cache-owned remote progress only when ownership exists on this device.
+ * No local paths or cached image files are ever included as portable content. */
+internal fun portableBackup(backup:ReaderBackup,retained:List<Book> = emptyList()):ReaderBackup =
+    portableBackupWithProviders501(backup,retained,backup.providers.mapNotNull{portableProviderResult(it).provider})
+
+private fun portableBackupWithProviders501(backup:ReaderBackup,retained:List<Book>,providers:List<Provider>):ReaderBackup {
     val shelf=backup.shelf.mapNotNull(::portableBook)
-    val ids=shelf.mapTo(hashSetOf()){it.id}
+    val retainedPublic=retained.mapNotNull(::portableBook)
+    val spots=compactReadingSpots50(backup.history.mapNotNull(::portableSpot),shelf+retainedPublic)
+    val ids=(shelf+retainedPublic).mapTo(hashSetOf()){it.id}
     val metadata=backup.metadata.filterKeys{it in ids}.mapValues{(_,m)->
         val read=m.read.filter(::portableText).toSet()
         val known=m.known.filter(::portableText).toSet()
@@ -91,10 +103,14 @@ internal fun portableBackup(backup:ReaderBackup):ReaderBackup {
         val updates=m.updates.filter(::portableText).toSet().intersect(seen)-read
         m.copy(read=read,known=known,seen=seen,updates=updates,chapterCount=known.size,unread=(known-read).size)
     }
+    val settings=portableSettings(backup.settings).toMutableMap()
+    settings["reader.scrolls"]?.takeIf{it.isJsonPrimitive && it.asJsonPrimitive.isString}?.let {
+        settings["reader.scrolls"]=com.google.gson.JsonPrimitive(portableBackupScrolls501(it.asString,spots,backup.history))
+    }
     return backup.copy(
-        providers=backup.providers.mapNotNull(::portableProvider),
-        shelf=shelf,history=compactReadingSpots50(backup.history.mapNotNull(::portableSpot),shelf),marks=backup.marks.mapNotNull(::portableSpot),
-        metadata=metadata,settings=portableSettings(backup.settings)
+        providers=providers,
+        shelf=shelf,history=spots,marks=backup.marks.mapNotNull(::portableSpot),
+        metadata=metadata,settings=settings
     )
 }
 
@@ -106,13 +122,26 @@ internal data class BackupPreview(
     val bookmarks:Int,
     val settings:Int,
     val skipped:Int,
+    val sourceIssues:List<String> = emptyList(),
+    val skippedProgress:Int = 0,
 ) {
+    val coverage:String get() = "图源 $sources · 收藏 $books · 阅读进度 $history · 书签 $bookmarks · 设置 $settings 项"+
+        if(skipped>0)"；跳过 $skipped 项" else ""
     companion object {
-        fun of(raw:ReaderBackup):BackupPreview {
-            val clean=portableBackup(raw)
+        fun of(raw:ReaderBackup,retained:List<Book> = emptyList()):BackupPreview {
+            val results=raw.providers.map{it to portableProviderResult(it)}
+            val clean=portableBackupWithProviders501(raw,retained,results.mapNotNull{it.second.provider})
             val omitted=raw.providers.size-clean.providers.size+raw.shelf.size-clean.shelf.size+
                 raw.history.size-clean.history.size+raw.marks.size-clean.marks.size
-            return BackupPreview(clean,clean.providers.size,clean.shelf.size,clean.history.size,clean.marks.size,clean.settings.size,omitted)
+            val issues=results.mapNotNull { (p,result)->
+                result.issue?.let { reason->
+                    val name=auditText(p.name,80).takeIf { portableText(it) && it.isNotBlank() } ?: "未命名图源"
+                    "$name：$reason"
+                }
+            }
+            return BackupPreview(clean,clean.providers.size,clean.shelf.size,clean.history.size,
+                clean.marks.size,clean.settings.size,omitted,issues,
+                (raw.history.size-clean.history.size).coerceAtLeast(0))
         }
     }
 }

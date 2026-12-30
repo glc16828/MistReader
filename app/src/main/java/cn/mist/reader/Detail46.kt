@@ -30,7 +30,8 @@ fun Detail(l:Library){
     val history=l.readingSpotFor(b)
     val read=l.bookMeta[b.id]?.read.orEmpty()
     val chapters=l.chapters
-    val downloads=remember(l.saved,b.id,b.sid){l.saved.asSequence().filter{sameOwnedBook(it.book,b)}.map{chapterKey(it.chapter)}.toSet()}
+    val downloads=remember(l.saved,b.id,b.sid){l.saved.asSequence().filter{sameOwnedBook(it.book,b)}.associateBy{chapterKey(it.chapter)}}
+    LaunchedEffect(downloads){l.checkCacheRecords501(downloads.values.toList(),all=false)}
     val currentKey=history?.chapter?.let(::chapterKey)
     fun feedback(long:Boolean=false){haptic(l,if(long)MistHaptic.Confirm else MistHaptic.Tap)}
     var reverse by rememberSaveable(b.id){mutableStateOf(false)}
@@ -138,7 +139,7 @@ fun Detail(l:Library){
                 val c=chapters[i]
                 val key=chapterKey(c)
                 val current=key==currentKey
-                val saved=key in downloads
+                val saved=downloads[key]
                 val finished=key in read
                 Row(Modifier.fillMaxWidth().heightIn(min=50.dp).clip(RoundedCornerShape(14.dp))
                     .background(if(current)accent.copy(alpha=.10f) else Color.Transparent)
@@ -154,7 +155,11 @@ fun Detail(l:Library){
                             lineHeight=19.sp,maxLines=2,overflow=TextOverflow.Ellipsis)
                         if(current&&history!=null)Text("读至第 ${history.page+1} 页",fontSize=11.sp,color=accent.copy(alpha=.80f))
                     }
-                    if(saved)Icon(Icons.Rounded.OfflinePin,"已缓存",tint=accent,modifier=Modifier.size(18.dp))
+                    if(saved!=null)when(l.cacheIntegrity501[saved.folder]){
+                        true->Icon(Icons.Rounded.OfflinePin,"已缓存",tint=accent,modifier=Modifier.size(18.dp))
+                        false->Text("缓存不完整",color=Color(0xffb47727),fontSize=11.sp)
+                        null->Icon(Icons.Rounded.OfflinePin,"缓存待检查",tint=mute,modifier=Modifier.size(18.dp))
+                    }
                     if(current)Icon(Icons.Rounded.PlayArrow,"当前阅读",tint=accent,modifier=Modifier.size(18.dp))
                     else if(finished)Icon(Icons.Rounded.Check,"已读",tint=mute.copy(alpha=.60f),modifier=Modifier.size(16.dp))
                 }

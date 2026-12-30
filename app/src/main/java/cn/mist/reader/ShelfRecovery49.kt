@@ -83,3 +83,32 @@ internal fun reboundSpot49(old:Spot,target:Book,chapter:Chapter,newCount:Int):Sp
     val position=switchedReaderPosition(old.page,0,old.total,newCount)
     return old.copy(book=target,chapter=chapter,page=position.page,total=newCount)
 }
+
+
+/** A manual chapter selection is not evidence of equivalence. The old spot
+ * may be dropped by progress compaction once its shelf row is replaced, so do
+ * not permit that membership change until the original spot can be mapped.
+ * Explicit reset is an independent, visible user decision. */
+internal fun permitsFavoriteRebound501(old:Spot?,mapped:Spot?,confirmedReset:Boolean):Boolean =
+    old==null||mapped!=null||confirmedReset
+
+/** Newer destination progress wins. Never rewind it solely because another
+ * source has been selected. The destination catalogue must still identify the
+ * recorded chapter before its saved position is used. */
+internal fun newerDestinationSpot501(old:Spot?,target:Spot?):Spot? =
+    target?.takeIf{it.total>0&&it.page in 0 until it.total&&(old==null||it.time>=old.time)}
+
+internal fun matchedDestinationChapter501(spot:Spot,catalog:List<Chapter>):Chapter? =
+    catalog.singleOrNull{chapterKey(it)==chapterKey(spot.chapter)&&
+        chapterIdentity(it.name)==chapterIdentity(spot.chapter.name)}
+
+
+/** SharedPreferences may update memory even when commit returns false. Reapply
+ * the original complete snapshot; no caller may publish the proposed records
+ * unless the checked replacement was durable. */
+internal fun commitReboundPreference501(before:Map<String,String>,after:Map<String,String>,
+                                        write:(Map<String,String>)->Boolean):Boolean{
+    if(runCatching{write(after)}.getOrDefault(false))return true
+    runCatching{write(before)}
+    return false
+}

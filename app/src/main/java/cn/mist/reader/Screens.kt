@@ -887,14 +887,14 @@ fun Shelf(l: Library,onSelectionModeChanged:(Boolean)->Unit={}) {
             item{Hint("收藏与已有进度已保留。可在作品详情中更换图源，或下拉重新检查。")}
         }
     }
-    if(removing&&selecting&&!preview)Panel("删除 ${validSelection.size} 部收藏？",{removing=false},centered=true,footer={
+    if(removing&&selecting&&!preview)Panel("删除 ${validSelection.size} 部收藏？",{removing=false},centered=true,showClose=false,footer={
         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End){
             Link("取消"){removing=false}
             TextButton(onClick={
                 haptic(l,MistHaptic.Warning)
                 l.deleteFavorites50(validSelection)
                 removing=false;selected=emptySet()
-            }){Text("确认删除",color=MaterialTheme.colorScheme.error)}
+            },enabled=!l.cacheMutationBusy501){Text("确认删除",color=MaterialTheme.colorScheme.error)}
         }
     }){
         Text("此操作将同时删除这些作品已主动缓存的章节及缓存任务。本地原文件和应用内导入的漫画副本不会删除。",
@@ -1003,6 +1003,9 @@ fun Search(l: Library) {
     var choice by remember(l.searchRevision49){mutableStateOf<Pair<List<Book>,Boolean>?>(null)}
     var grouped by remember(l.searchRevision49){mutableStateOf<List<SearchCard49>>(emptyList())}
     val focusRequester=remember{FocusRequester()}
+    // The root saves the Search page when a detail takes over. A new session
+    // gets its own stable key and therefore starts at row zero.
+    val gridState=key(l.searchRevision49){rememberLazyGridState()}
     val keyboard=LocalSoftwareKeyboardController.current
     val focus=LocalFocusManager.current
     val preview=LocalNavigationPreview.current
@@ -1036,11 +1039,11 @@ fun Search(l: Library) {
         Header(l,"搜索")
         Column(inset){
             Row(verticalAlignment=Alignment.CenterVertically){
-                Field(l.query,"漫画名或关键词",Modifier.weight(1f).focusRequester(focusRequester).testTag("manga-search-field"),{submit()}){l.query=it.take(160)}
+                Field(l.query,"漫画名或关键词",Modifier.weight(1f).focusRequester(focusRequester).testTag("manga-search-field"),{submit()},l::editSearchQuery501)
                 if(l.pending==0)Link("搜索"){submit()}else Link("停止"){l.stopSearch49()}
             }
             if(l.pending>0)LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
-            val initial=l.searchPage==0||l.query.isBlank()
+            val initial=l.searchPage==0||l.query.isBlank()||normalizeSearchWord49(l.query)!=l.activeQuery
             val showHistory=(initial||l.query.isBlank())&&!l.incognito&&l.searchHistory49.isNotEmpty()
             if(showHistory) {
                 Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
@@ -1065,7 +1068,7 @@ fun Search(l: Library) {
                 else if(grouped.isEmpty()&&l.pending==0&&l.results.isEmpty())Hint(
                     if(l.searchFailureCount49>0)"没有找到漫画，部分图源请求失败。可重试或换个关键词。"
                     else "没有找到可在雾漫中阅读的漫画，可以换个关键词。")
-                LazyVerticalGrid(gridCols,
+                LazyVerticalGrid(gridCols,state=gridState,modifier=Modifier.testTag("manga-search-results"),
                     contentPadding=PaddingValues(bottom=30.dp),horizontalArrangement=Arrangement.spacedBy(12.dp),
                     verticalArrangement=Arrangement.spacedBy(16.dp)){
                     items(if(initial)emptyList()else grouped,key={it.key}){entry->
@@ -1114,10 +1117,29 @@ fun Search(l: Library) {
 
 @Composable
 fun Downloads(l: Library) {
+    var checkRevision by remember{mutableIntStateOf(0)}
+    var checking by remember{mutableStateOf(false)}
+    var checkedRevision by remember{mutableIntStateOf(-1)}
+    LaunchedEffect(l.saved,checkRevision){
+        checking=true
+        try{
+            l.checkCacheRecords501(l.saved,all=checkedRevision!=checkRevision)
+            checkedRevision=checkRevision
+        }finally{checking=false}
+    }
+    val integrity=l.cacheIntegrity501
+    val complete=l.saved.filter{integrity[it.folder]==true}
+    val damaged=l.saved.count{integrity[it.folder]==false}
     Column {
         Header(l,"离线缓存")
         Column(inset){
             Option("仅 Wi-Fi 缓存",l.wifiOnly,"暂停后可继续缓存",l::changeWifiOnly)
+            if(l.pendingCacheCleanup501.isNotEmpty()){
+                Row(verticalAlignment=Alignment.CenterVertically){
+                    Box(Modifier.weight(1f)){Small("${l.pendingCacheCleanup501.size} 项文件待清理")}
+                    Link("重试清理"){l.retryCacheCleanup501()}
+                }
+            }
             if(l.queue.isNotEmpty()){
                 Row(verticalAlignment=Alignment.CenterVertically){
                     Heading("任务队列 · ${l.queue.size}",Modifier.weight(1f))
@@ -1143,16 +1165,26 @@ fun Downloads(l: Library) {
                 item{
                     Row(verticalAlignment=Alignment.CenterVertically){
                         Heading("已缓存",Modifier.weight(1f))
-                        Small("${l.saved.size} 话 · ${l.saved.sumOf{it.bytes}/1048576} MB")
+                        Small("${complete.size} 话 · ${l.saved.sumOf{it.bytes}/1048576} MB")
                         if(l.saved.isNotEmpty())Link("清空"){l.sheet="clearSaved"}
                     }
                     if(l.saved.isEmpty())Hint("从作品详情选择要缓存的章节。")
+                    else Row(verticalAlignment=Alignment.CenterVertically){
+                        Small(if(checking)"正在检查缓存…" else "待修复 $damaged 话")
+                        Spacer(Modifier.weight(1f))
+                        if(!checking)Link("检查缓存"){checkRevision++}
+                    }
                 }
                 items(l.saved,key={it.folder}){saved->
                     Glass(Modifier.fillMaxWidth(),radius=22.dp,panel=true){
                     Row(Modifier.fillMaxWidth().clickable{l.openDownloaded(saved)}.padding(14.dp),
                         verticalAlignment=Alignment.CenterVertically){
-                        Column(Modifier.weight(1f)){Line(saved.book.title,true);Small("${saved.chapter.name} · ${saved.count} 页")}
+                        Column(Modifier.weight(1f)){
+                            Line(saved.book.title,true);Small("${saved.chapter.name} · ${saved.count} 页")
+                            if(integrity[saved.folder]==false)Text("缓存不完整",fontSize=12.sp,color=MaterialTheme.colorScheme.error)
+                            else if(integrity[saved.folder]==null)Small("待检查缓存")
+                        }
+                        if(integrity[saved.folder]==false)Link("修复本话"){l.repairCachedChapter501(saved)}
                         Link("删除"){l.erase(listOf(saved))}
                     }
                     }
@@ -1177,7 +1209,7 @@ fun Dialogs(l: Library) {
     when (val sheet = l.sheet) {
         "" -> Unit
         "link-favorite"->LinkedFavoritePanel(l,close)
-        "clear-dock-resume"->Panel("清除最近续读？",close,centered=true,footer={
+        "clear-dock-resume"->Panel("清除最近续读？",close,centered=true,showClose=false,footer={
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End){
                 Link("取消",close)
                 Button(onClick={l.clearDockResume50();close()}){Text("清除")}
@@ -1242,7 +1274,7 @@ fun Dialogs(l: Library) {
         else -> ReaderDialogs(l)
     }
     if(l.sheet.isEmpty())l.favoritePrompt?.let{book->
-        Panel("喜欢这个故事吗？",{l.confirmFavoritePrompt(false)},centered=true,footer={
+        Panel("喜欢这个故事吗？",{l.confirmFavoritePrompt(false)},centered=true,showClose=false,footer={
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End){
                 Link("暂不收藏"){l.confirmFavoritePrompt(false)}
                 Button(onClick={l.confirmFavoritePrompt(true)}){Text("加入收藏")}

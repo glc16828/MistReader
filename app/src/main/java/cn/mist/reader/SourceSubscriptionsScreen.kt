@@ -46,8 +46,8 @@ fun SourceSubscriptionManagement(l:Library){
                     }
                     Box{
                         Tool(Icons.Rounded.MoreHoriz,"订阅更多"){menu=true}
-                        // Native popup belongs to the focused dialog window, not the root
-                        // backdrop overlay (whose coordinates are in another window).
+                        // Keep this popup anchored to its row within the bounded
+                        // modal scroll body, rather than the page's menu host.
                         DropdownMenu(expanded=menu,onDismissRequest={menu=false}){
                             DropdownMenuItem(text={Text("刷新订阅")},enabled=allowed,onClick={menu=false;l.refreshSourceSubscription(item.url)})
                             DropdownMenuItem(text={Text("复制链接")},onClick={

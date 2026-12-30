@@ -24,6 +24,9 @@ class LocalFavorite42Test {
         ui.runOnIdle {
             l.shelf=listOf(book)
             l.removeFavorites(setOf(id))
+        }
+        ui.waitUntil(5000){!l.cacheMutationBusy501&&l.shelf.none{it.id==id}}
+        ui.runOnIdle {
             assertFalse(l.shelf.any{it.id==id})
             assertTrue(l.localCopies.any{it.id==id})
             assertTrue(page.exists())

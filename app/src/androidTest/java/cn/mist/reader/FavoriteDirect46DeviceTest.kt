@@ -47,6 +47,9 @@ class FavoriteDirect46DeviceTest{
             activity.onActivity{h->
                 h.lib.back()
                 h.lib.removeFavorites(setOf(book.id,fresh.id))
+            }
+            await(activity){!it.cacheMutationBusy501&&it.shelf.none{row->row.id in setOf(book.id,fresh.id)}}
+            activity.onActivity{h->
                 h.lib.history=h.lib.history.filterNot{it.book.id in setOf(book.id,fresh.id)}
                 h.lib.flushHistory()
                 h.lib.changeReadingPreference("remindFavorite",true)

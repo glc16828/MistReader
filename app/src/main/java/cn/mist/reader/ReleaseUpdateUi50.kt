@@ -153,7 +153,7 @@ internal fun ReleaseUpdateEntry50(l:Library) {
             else check()
         }
     }
-    if(open)Panel("版本更新",{operation?.cancel();open=false},centered=true){
+    if(open)Panel("版本更新",{operation?.cancel();open=false},centered=true,showClose=false){
         Text(status,fontSize=14.sp)
         offer?.let{
             Text("正式版 ${it.version} · ${"%.1f".format(it.bytes/1048576.0)} MB",

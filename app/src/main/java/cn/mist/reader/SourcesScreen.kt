@@ -445,7 +445,7 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
         var keyword by remember(ids){mutableStateOf("")}
         val items=providers.filter{it.id in ids}
         // Avoid stacking dialogs over the source details sheet.
-        CenteredGlassDialog50("校验 ${items.size} 个图源",{manualCheckIds=null},footer={
+        CenteredGlassDialog50("校验 ${items.size} 个图源",{manualCheckIds=null},showClose=false,footer={
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
                 OutlinedButton(onClick={manualCheckIds=null},modifier=Modifier.weight(1f)){Text("取消")}
                 Button(onClick={
@@ -486,7 +486,7 @@ private fun SourcesBody(l: Library,onSelectionModeChanged:(Boolean)->Unit) {
     }}
     deleteConfirm?.let{ids->
         val removing=ids.intersect(allIds)
-        CenteredGlassDialog50("删除 ${removing.size} 个图源？",{deleteConfirm=null},footer={
+        CenteredGlassDialog50("删除 ${removing.size} 个图源？",{deleteConfirm=null},showClose=false,footer={
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
                 OutlinedButton(onClick={deleteConfirm=null},modifier=Modifier.weight(1f)){Text("取消")}
                 Button(onClick={
@@ -570,14 +570,17 @@ private fun SourcePresentationPanel(p:Provider,close:()->Unit,enabled:Boolean,on
     var name by rememberSaveable(p.id){mutableStateOf(sourceDisplayName(p))}
     var groups by rememberSaveable(p.id){mutableStateOf(sourceGroups(p).joinToString("，"))}
     var remark by rememberSaveable(p.id){mutableStateOf(sourceDisplayRemark(p))}
-    Panel("编辑图源",close,footer={
-        Button(onClick={save(name,groups.split('，',',').map(String::trim).filter(String::isNotEmpty),remark)},
-            enabled=enabled&&name.isNotBlank(),modifier=Modifier.fillMaxWidth()){Text("保存")}
+    CenteredGlassDialog50("编辑图源",close,showClose=false,footer={
+        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
+            OutlinedButton(onClick=close,modifier=Modifier.weight(1f)){Text("取消")}
+            Button(onClick={save(name,groups.split('，',',').map(String::trim).filter(String::isNotEmpty),remark)},
+                enabled=enabled&&name.isNotBlank(),modifier=Modifier.weight(1f)){Text("保存")}
+        }
     }){
         Column(verticalArrangement=Arrangement.spacedBy(7.dp)){
             Field(name,"显示名称"){name=it.take(100)}
             Field(groups,"分组（多个用逗号隔开）"){groups=it.take(1600)}
-            OutlinedTextField(remark,{remark=it.take(1000)},modifier=Modifier.fillMaxWidth(),label={Text("备注")},minLines=2,maxLines=5,shape=rounded)
+            OutlinedTextField(remark,{remark=it.take(1000)},modifier=Modifier.fillMaxWidth().testTag("source-edit-remark"),label={Text("备注")},minLines=2,maxLines=5,shape=rounded)
             Text("仅修改显示信息，不改变站点和原始解析规则。",fontSize=12.sp,color=mute)
             onAdvanced?.let{ListMenuRow("编辑原生规则",action=it)}
         }
@@ -904,12 +907,14 @@ private fun SourceBrowse(l:Library,p:Provider){
     var editing by remember{mutableStateOf(false)}
     var editRules by remember{mutableStateOf(false)}
     var retry by remember(p.id){mutableIntStateOf(0)}
-    var page by remember(p.id){mutableIntStateOf(1)}
-    var canMore by remember(p.id){mutableStateOf(false)}
-    var books by remember(p.id){mutableStateOf<List<Book>>(emptyList())}
-    var busy by remember(p.id){mutableStateOf(false)}
-    var error by remember(p.id){mutableStateOf("")}
     val chosen=feeds.firstOrNull{it.id==chosenId}?:feeds.firstOrNull()
+    val activeFeed=chosen?.id.takeIf{submitted.isBlank()}
+    var page by remember(p.id,p.rules,p.active,submitted,activeFeed){mutableIntStateOf(1)}
+    var canMore by remember(p.id,p.rules,p.active,submitted,activeFeed){mutableStateOf(false)}
+    var pagination by remember(p.id,p.rules,p.active,submitted,activeFeed){mutableStateOf(SourceBrowsePages501())}
+    val books=pagination.books
+    var busy by remember(p.id,p.rules,p.active,submitted,activeFeed){mutableStateOf(false)}
+    var error by remember(p.id,p.rules,p.active,submitted,activeFeed){mutableStateOf("")}
     val gridState=rememberLazyGridState()
     val feedback=sourceHaptic()
     val checked=l.sourceInfo[p.id]
@@ -948,38 +953,46 @@ private fun SourceBrowse(l:Library,p:Provider){
         focus.clearFocus();search="";submitted="";searchExpanded=false;page=1;retry++
     }
     BackHandler(enabled=searchExpanded&&!showDiagnostics&&!editing&&!editRules){closeSearch()}
-    LaunchedEffect(chosen?.id,submitted,retry,page,p.rules,p.active){
+    LaunchedEffect(activeFeed,submitted,retry,page,p.rules,p.active){
         val query=submitted.takeIf(String::isNotBlank)
-        if(page==1){books=emptyList();canMore=false;gridState.scrollToItem(0)}
+        val requestedPage=page
+        if(requestedPage==1){pagination=SourceBrowsePages501();canMore=false;gridState.scrollToItem(0)}
         error="";busy=false
         val feed=chosen
         if(!p.active||(!p.searchUsable&&query!=null)||(!p.discoveryUsable&&query==null)||query==null&&feed==null)return@LaunchedEffect
         busy=true
         try{
             val result=sourceToolNetwork{
-                if(query!=null)SourceRouter.searchPage(p,query,page)
+                if(query!=null)SourceRouter.searchPage(p,query,requestedPage)
                 else requireNotNull(feed).let{selectedFeed->
-                    SearchPageResult(SourceRouter.discover(p,selectedFeed,page=page),discoveryCanRequestPage(p,selectedFeed,page+1))
+                    SearchPageResult(SourceRouter.discover(p,selectedFeed,page=requestedPage),discoveryCanRequestPage(p,selectedFeed,requestedPage+1))
                 }
             }
             val fresh=withContext(Dispatchers.Default){result.books.mapNotNull(::normalizedComicBook).filter{it.sid==p.id}}
             if(query==null&&feed!=null)l.noteBrowseRecommendation50(p,feed,fresh)
-            val oldCount=books.size
-            books=(books+fresh).distinctBy{it.sid to it.url}.take(1600)
-            canMore=fresh.isNotEmpty()&&books.size>oldCount&&page<20&&books.size<1600&&result.hasNext
-            if(books.isEmpty())error=if(query==null)"此栏目暂时没有漫画" else "未找到匹配漫画"
+            pagination=pagination.accept(requestedPage,fresh,result.hasNext,
+                engineLimitReached=result.limitReached||(query==null&&requestedPage>=10))
+            canMore=pagination.stop==SourceBrowseStop501.More
+            if(pagination.books.isEmpty())error=if(query==null)"此栏目暂时没有漫画" else "未找到匹配漫画"
         }catch(e:CancellationException){throw e}
         catch(e:Exception){error=sourceDiagnostic(e.message);canMore=false}
         finally{busy=false}
     }
-    // Bounded near-end paging. It also fills a short first screen; empty pages,
-    // duplicates and transport errors stop the observer until explicit retry.
-    LaunchedEffect(gridState,books.size,canMore,busy){
-        if(canMore&&!busy&&books.isNotEmpty())snapshotFlow{
+    // One overlapping page with a next signal is allowed, even when the
+    // displayed count does not change. Two repeats, empty pages, limits and
+    // errors stop; explicit retry retains the failed page.
+    LaunchedEffect(gridState,page,books.size,canMore,busy,editRules){
+        if(!editRules&&canMore&&!busy&&books.isNotEmpty())snapshotFlow{
             val layout=gridState.layoutInfo
             layout.totalItemsCount>=books.size&&
                 (layout.visibleItemsInfo.lastOrNull()?.index?:-1)>=books.lastIndex-2
         }.collect{atEnd->if(atEnd&&!busy&&canMore){canMore=false;page++}}
+    }
+    // Advanced multi-field rules and debugging use the full management
+    // viewport instead of enlarging the compact presentation dialog.
+    if(editRules){
+        SourceDetail(l,p,{editRules=false})
+        return
     }
     Column(Modifier.fillMaxSize().testTag("source-browse-page")){
         Row(Modifier.fillMaxWidth().padding(start=9.dp,end=12.dp,top=6.dp,bottom=4.dp),
@@ -1068,8 +1081,8 @@ private fun SourceBrowse(l:Library,p:Provider){
                         TextButton(onClick={retry++}){Text("重试")}
                     }
                 }
-                if(!canMore&&!busy&&error.isBlank()&&books.isNotEmpty())item(span={GridItemSpan(3)}){
-                    Text("到底了～",color=mute,fontSize=12.sp,modifier=Modifier.fillMaxWidth().padding(vertical=8.dp),
+                if(pagination.stop!=SourceBrowseStop501.More&&!busy&&error.isBlank()&&books.isNotEmpty())item(span={GridItemSpan(3)}){
+                    Text(pagination.stop.label,color=mute,fontSize=12.sp,modifier=Modifier.fillMaxWidth().padding(vertical=8.dp),
                         textAlign=androidx.compose.ui.text.style.TextAlign.Center)
                 }
             }
@@ -1084,7 +1097,6 @@ private fun SourceBrowse(l:Library,p:Provider){
         l.persistSources(l.providers.map{if(it.id==p.id)sourceWithPresentation(it,name,groups,remark)else it})
         editing=false
     }
-    if(editRules)SourceDetail(l,p,{editRules=false})
 }
 
 @Composable
@@ -1097,8 +1109,15 @@ private fun SourceDetail(l:Library,p:Provider,close:()->Unit){
         "ruleRecommendUrl","ruleRecommendList","ruleRecommendName","ruleRecommendNoteUrl","ruleRecommendCoverUrl")
     var drafts by remember(p.id){mutableStateOf(keys.associateWith{p[it]})}
     val draftProvider=remember(p,drafts){editedSourceRules(p,drafts)}
-    Panel("编辑原生规则",close){
-        Column(verticalArrangement=Arrangement.spacedBy(6.dp)){
+    BackHandler{close()}
+    Column(Modifier.fillMaxSize().imePadding().testTag("source-rule-editor")){
+        Row(Modifier.fillMaxWidth().padding(start=9.dp,end=12.dp,top=6.dp,bottom=4.dp),
+            verticalAlignment=Alignment.CenterVertically){
+            Tool(Icons.Rounded.ArrowBack,"关闭"){close()}
+            Text("编辑原生规则",fontSize=22.sp,fontWeight=FontWeight.Bold,modifier=Modifier.weight(1f))
+        }
+        Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
+            .padding(horizontal=18.dp,vertical=10.dp),verticalArrangement=Arrangement.spacedBy(6.dp)){
             Text(sourceDisplayName(p),fontSize=16.sp,fontWeight=FontWeight.SemiBold)
             SourceCapabilities(p)
             ListMenuRow(if(edit)"收起规则编辑" else "编辑规则"){edit=!edit}

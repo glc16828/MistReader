@@ -51,6 +51,8 @@ data class Saved(
     val count: Int,
     val bytes: Long,
     val order: Int,
+    // Null for old records: never guess that current URL order matches them.
+    val pageAddressFingerprint: String? = null,
 )
 
 /** Import-only aliases are explicit declarative field names, not guessed script adapters. */
@@ -776,7 +778,7 @@ internal fun searchRequest(s:Provider,word:String,page:Int,headers:Map<String,St
     return builder.post(oneShot).tag(ApprovedSearchPost::class.java,ApprovedSearchPost()).build()
 }
 
-internal data class SearchPageResult(val books:List<Book>, val hasNext:Boolean)
+internal data class SearchPageResult(val books:List<Book>, val hasNext:Boolean, val limitReached:Boolean=false)
 
 internal fun searchTemplateHasNext(s:Provider,q:String,page:Int):Boolean {
     if(page !in 1 until 50 || s["ruleSearchQueryMode"]=="publicIndex")return false
@@ -2172,7 +2174,7 @@ object Network {
                 nextRule.isNotBlank()->explicitSearchNext(s.host,result,nextRule,flow.variables)
                 else->searchTemplateHasNext(s,q,page)
             }
-            return SearchPageResult(searchBooks(s,result.first,result.second,q,flow.variables),page<10 && hasNext)
+            return SearchPageResult(searchBooks(s,result.first,result.second,q,flow.variables),page<10 && hasNext,page>=10 && hasNext)
         }
         if(s["ruleSearchNextUrl"].isNotBlank()) {
             if(page !in 1..10)return SearchPageResult(emptyList(),false)
@@ -2181,7 +2183,8 @@ object Network {
             val (root,base)=cursorResponse(first,s["ruleSearchNextUrl"],page){next,ref->
                 fetch(next,ref,s,s["ruleSearchNextUrl"],paging=true,pipelineOrigin=s.host)
             } ?: return SearchPageResult(emptyList(),false)
-            return SearchPageResult(searchBooks(s,root,base,q),page<10 && explicitSearchNext(s.host,root to base,s["ruleSearchNextUrl"],emptyMap()))
+            val hasNext=explicitSearchNext(s.host,root to base,s["ruleSearchNextUrl"],emptyMap())
+            return SearchPageResult(searchBooks(s,root,base,q),page<10 && hasNext,page>=10 && hasNext)
         }
         if(s["ruleSearchQueryMode"]!="publicIndex") {
             val (root,base)=fetch(s.query(q,page),s.host,s,s["ruleSearchUrl"],search=q to page)

@@ -193,11 +193,8 @@ internal fun ReadingSettings43(l:Library) {
                 change={l.changeReadingPreference("readerShowStatusBar",it)})
             if(!l.readerShowStatusBar){
                 SettingsDivider()
-                SettingsToggle("显示时间",Icons.Outlined.Schedule,l.readerShowTime,
-                    "隐藏状态栏时显示当前时间",change={l.changeReadingPreference("readerShowTime",it)})
-                SettingsDivider()
-                SettingsToggle("显示页码",Icons.Outlined.Pin,l.readerShowPageNumber,
-                    "隐藏状态栏时显示本话页数",change={l.changeReadingPreference("readerShowPageNumber",it)})
+                SettingsToggle("展示底部信息",Icons.Outlined.Info,l.readerShowBottomInfo,
+                    "时间、电量和本话页数",change={l.changeReadingPreference(ReaderBottomInfoKey501,it)})
             }
             SettingsDivider()
             SettingsToggle("智能去白边",Icons.Outlined.Crop,l.readerAutoCrop,
@@ -319,7 +316,7 @@ private fun StorageSettings(l:Library){
     var refresh by remember{mutableIntStateOf(0)}
     var clearing by remember{mutableStateOf(false)}
     var confirm by remember{mutableStateOf<TemporaryCacheKind?>(null)}
-    LaunchedEffect(refresh,l.saved.map{it.folder},l.queue.map{it.id},l.localCopies.map{it.id}){
+    LaunchedEffect(refresh,l.saved.map{it.folder},l.queue.map{it.id},l.localCopies.map{it.id},l.pendingCacheCleanup501){
         storage=storageBreakdown(l)
     }
     val data=storage
@@ -361,7 +358,7 @@ private fun StorageSettings(l:Library){
     }
     SettingsNote("临时图片和预读章节按容量自动清理；离线缓存不会被临时清理删除。仅 Wi-Fi 缓存在离线缓存页设置。")
     val target=confirm
-    if(target!=null)CenteredGlassDialog50("清理${target.label}",{confirm=null},footer={
+    if(target!=null)CenteredGlassDialog50("清理${target.label}",{confirm=null},showClose=false,footer={
         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End){
             TextButton(onClick={haptic(l);confirm=null}){Text("取消")}
             TextButton(onClick={
@@ -403,7 +400,7 @@ fun Settings(l:Library,onSectionChange:(Boolean)->Unit={}){
     var opening by remember{mutableStateOf(false)}
     var backupError by remember{mutableStateOf(false)}
     fun inspectBackup(uri:Uri?){
-        if(opening||l.importing||l.sourcesSaving)return
+        if(opening||l.importing||l.sourcesSaving||l.shelfMutationBusy501)return
         opening=true
         scope.launch {
             try{val value=l.previewBackup(uri);if(section=="backup")preview=value}
@@ -511,18 +508,19 @@ fun Settings(l:Library,onSectionChange:(Boolean)->Unit={}){
                         SettingsDivider()
                         SettingsToggle("自动备份",Icons.Outlined.CloudOff,l.autoBackup,"默认仅在本机保存；可使用指定文件夹",change=l::changeAutoBackup)
                         SettingsDivider()
-                        SettingsRow("导出备份",Icons.Outlined.Save,sub="收藏、阅读进度、公开图源及设置"){
+                        SettingsRow("导出备份",Icons.Outlined.Save,sub="收藏、阅读进度、公开图源及设置",enabled=!l.shelfMutationBusy501&&!l.importing){
                             if(l.backupFolder.isBlank())export.launch("雾漫备份.json") else l.exportBackupToFolder()
                         }
                         SettingsDivider()
-                        SettingsRow("从文件恢复",Icons.Outlined.Restore,if(opening)"读取中…" else null,enabled=!opening&&!l.importing&&!l.sourcesSaving){restore.launch(arrayOf("application/json","*/*"))}
+                        SettingsRow("从文件恢复",Icons.Outlined.Restore,if(opening)"读取中…" else null,enabled=!opening&&!l.importing&&!l.sourcesSaving&&!l.shelfMutationBusy501){restore.launch(arrayOf("application/json","*/*"))}
                         SettingsDivider()
-                        SettingsRow("恢复本机自动备份",Icons.Outlined.History,enabled=!opening&&!l.importing&&!l.sourcesSaving){inspectBackup(null)}
+                        SettingsRow("恢复本机自动备份",Icons.Outlined.History,enabled=!opening&&!l.importing&&!l.sourcesSaving&&!l.shelfMutationBusy501){inspectBackup(null)}
                     }
                     SettingsNote(if(l.lastBackupAt>0L)"本机最近成功："+java.text.DateFormat.getDateTimeInstance().format(java.util.Date(l.lastBackupAt)) else "尚未记录本机成功备份")
                     SettingsNote(if(l.lastExternalBackupAt>0L)"外部最近成功："+java.text.DateFormat.getDateTimeInstance().format(java.util.Date(l.lastExternalBackupAt)) else "尚未记录外部成功备份")
                     if(l.backupFailure.isNotBlank())SettingsNote(l.backupFailure)
-                    SettingsNote("备份不含账号凭据、请求头、临时变量、漫画文件或缓存内容。请妥善保存文件。")
+                    if(l.backupCoverage501.isNotBlank())SettingsNote(l.backupCoverage501)
+                    SettingsNote("备份包含公开图源、收藏、书签、可移植设置及相关阅读进度。不含账号凭据、请求头、临时变量、本地漫画文件或缓存图片。仅缓存的进度需本机仍有对应缓存才会恢复；本地作品及其进度由本机保留，不随备份导出。请妥善保存原文件。")
                 }
                 else->LaunchedEffect(section){section=""}
             }
@@ -532,22 +530,25 @@ fun Settings(l:Library,onSectionChange:(Boolean)->Unit={}){
     if(report!=null)CenteredGlassDialog50("备份恢复预览",{preview=null},footer={
         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End){
             TextButton(onClick={haptic(l);preview=null}){Text("取消")}
-            TextButton(enabled=!l.importing&&!l.sourcesSaving,onClick={
+            TextButton(enabled=!l.importing&&!l.sourcesSaving&&!l.shelfMutationBusy501,onClick={
                 haptic(l,MistHaptic.Confirm);preview=null;l.restorePreviewedBackup(report)
             }){Text("确认恢复")}
         }
-    }){
+    },showClose=false){
         Text("图源 ${report.sources} · 收藏 ${report.books}")
         Text("阅读进度 ${report.history} · 书签 ${report.bookmarks}")
         Text("设置 ${report.settings} 项")
-        if(report.skipped>0)Text("不安全或不可移植记录 ${report.skipped} 项已跳过。",color=mute)
-        Text("仅合并现有数据，保留本地作品与主动缓存；备份中的有效偏好会更新本机设置。",fontSize=13.sp,color=mute)
+        if(report.skipped>0)Text("不安全、不可移植或无归属记录 ${report.skipped} 项已跳过。",color=mute)
+        if(report.skippedProgress>0)Text("跳过阅读进度 ${report.skippedProgress} 项（例如对应缓存已不存在）。",color=mute)
+        report.sourceIssues.take(20).forEach{Text(it,fontSize=13.sp,color=mute)}
+        if(report.sourceIssues.size>20)Text("另有 ${report.sourceIssues.size-20} 项图源未满足备份条件。",fontSize=13.sp,color=mute)
+        Text("仅合并现有数据，保留本地作品与主动缓存；按较新的记录恢复页码与页内位置。有效偏好会更新本机设置。",fontSize=13.sp,color=mute)
     }
     if(backupError)CenteredGlassDialog50("无法读取备份",{backupError=false},footer={
         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End){
             TextButton(onClick={haptic(l);backupError=false}){Text("知道了")}
         }
-    }){
+    },showClose=false){
         Text("文件不存在、格式不受支持或数据不完整。未修改本机记录。")
     }
 }

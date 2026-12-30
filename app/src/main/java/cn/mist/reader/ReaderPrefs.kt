@@ -234,6 +234,7 @@ fun flushReaderProgress(l: Library) {
     val cache = progressCaches[l] ?: return
     cache.pending?.let(progressHandler::removeCallbacks)
     cache.pending = null
+    if(l.rebindMutationBusy501)return
     cache.sync(l)
     if (!cache.scrollDirty && !cache.ratioDirty) return
     val edit = l.prefs.edit()
@@ -266,7 +267,15 @@ internal fun forgetReaderOffsets50(l:Library,spots:List<Spot>){
 }
 
 private fun scrollKey(cache: ReaderProgressCache, bookId: String, chapter: Chapter): String =
-    cache.hash(bookId + '\u0000' + chapter.url.ifBlank { chapter.name })
+    cache.hash(bookId + '\u0000' + chapterKey(chapter))
+
+/** Snapshot includes offsets still queued for the one-second write; this is
+ * read-only and does not reenter the automatic backup debounce. */
+internal fun snapshotReaderScrolls501(l:Library):String {
+    val cache=progressCache(l)
+    return if(cache.scrollDirty)gson.toJson(cache.scrolls.values.toList().asReversed())
+        else cache.scrollRaw ?: "[]"
+}
 
 internal fun readerScrollForBook(l: Library,bookId:String,chapter: Chapter,page:Int):Int {
     if(l.incognito)return 0
@@ -277,8 +286,22 @@ internal fun readerScrollForBook(l: Library,bookId:String,chapter: Chapter,page:
 fun readerScrollFor(l: Library, chapter: Chapter, page: Int): Int =
     readerScrollForBook(l,l.current.id,chapter,page)
 
+/** Stage the transferred viewport while retaining the original. No cache or
+ * preference mutation happens before the replacement transaction succeeds. */
+internal fun projectReboundScrolls501(l:Library,spot:Spot?,offset:Int):String {
+    val cache=progressCache(l)
+    val rows=LinkedHashMap(cache.scrolls)
+    if(spot!=null){
+        val key=scrollKey(cache,spot.book.id,spot.chapter)
+        rows.remove(key)
+        rows[key]=ScrollEntry(key,spot.page.coerceAtLeast(0),offset.coerceIn(0,1_000_000))
+        while(rows.size>400)rows.remove(rows.keys.first())
+    }
+    return gson.toJson(rows.values.toList().asReversed())
+}
+
 fun storeReaderScrollFor(l: Library, bookId: String, chapter: Chapter, page: Int, offset: Int) {
-    if (l.incognito) return
+    if (l.incognito || l.rebindMutationBusy501) return
     // Do not record viewport offsets for an unowned chapter before a genuine
     // decoded page has established the single recent resume position.
     if(l.history.none{it.book.id==bookId&&chapterKey(it.chapter)==chapterKey(chapter)} &&

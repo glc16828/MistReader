@@ -15,6 +15,10 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.ui.graphics.layer.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.ColorScheme
@@ -30,8 +34,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.*
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
@@ -61,6 +64,9 @@ private data class PanelRequest(
     val centered: Boolean,
     val heightFraction: Float?,
     val footer: (@Composable ColumnScope.() -> Unit)?,
+    val showClose:Boolean,
+    val closeDescription:String,
+    val bodySpacing:Int,
     val body: @Composable ColumnScope.() -> Unit,
     // Reader uses its neutral dark theme and source screens have their own
     // haptics scope. Preserve the caller's locals even when hosted above Root.
@@ -102,10 +108,15 @@ private val LocalPanelParent = staticCompositionLocalOf<PanelEntry?> { null }
  */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-internal fun PanelOverlayHost(content: @Composable () -> Unit) {
+internal fun PanelOverlayHost(glassEnabled:Boolean=true,content: @Composable () -> Unit) {
     val coordinator = remember { PanelCoordinator() }
     val entries = coordinator.entries.toList()
     val active = entries.lastOrNull()
+    val capture=glassEnabled&&active?.request?.value?.centered==true&&LocalView.current.isHardwareAccelerated
+    // Release the GPU layer when the modal closes; it must never retain a
+    // previous artwork or cover scene across normal navigation.
+    val backdrop=if(capture)rememberGraphicsLayer() else null
+    val cadence=remember(active){GlassCaptureCadence49()}
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val previous = remember { arrayOfNulls<PanelEntry>(1) }
@@ -121,12 +132,26 @@ internal fun PanelOverlayHost(content: @Composable () -> Unit) {
 
     CompositionLocalProvider(LocalPanelCoordinator provides coordinator, LocalPanelParent provides null) {
         Box(Modifier.fillMaxSize().testTag("panel-host")) {
-            Box(Modifier.fillMaxSize().then(
+            Box(Modifier.fillMaxSize().then(if(backdrop!=null)Modifier.drawWithContent{
+                // Record only while a centered modal is open, never during
+                // ordinary reading/scrolling. The live background is drawn
+                // normally between samples, and no separate window is used.
+                val hardware=drawContext.canvas.nativeCanvas.isHardwareAccelerated
+                if(cadence.shouldRecord(hardware,true,android.os.SystemClock.uptimeMillis(),
+                        size.width.toInt(),size.height.toInt())){
+                    backdrop.record { this@drawWithContent.drawContent() }
+                    drawLayer(backdrop)
+                }else drawContent()
+            }else Modifier).then(
                 if (active == null) Modifier
                 else Modifier.clearAndSetSemantics { }
                     .focusProperties { enter = { FocusRequester.Cancel } }
                     .focusGroup()
-            )) { content() }
+            )) {
+                // Existing Dock/reader backdrop capture uses static fallback
+                // while the modal owns capture, avoiding nested display lists.
+                CompositionLocalProvider(ModalBackdropCapture501 provides capture){content()}
+            }
             // Retain covered panels in composition (their search/scroll state
             // must survive closing a nested chooser); only the top can receive
             // back, accessibility focus, scrim clicks or handle drag.
@@ -134,7 +159,7 @@ internal fun PanelOverlayHost(content: @Composable () -> Unit) {
                 val request = entry.request.value
                 CompositionLocalProvider(request.locals) {
                     CompositionLocalProvider(LocalPanelParent provides entry) {
-                        PanelLayer(request, entry === active)
+                        PanelLayer(request, entry === active,glassEnabled,backdrop)
                     }
                 }
             }
@@ -159,13 +184,16 @@ fun Panel(
     centered: Boolean = false,
     heightFraction: Float? = null,
     footer: (@Composable ColumnScope.() -> Unit)? = null,
+    showClose:Boolean=true,
+    closeDescription:String="关闭",
+    bodySpacing:Int=0,
     body: @Composable ColumnScope.() -> Unit,
 ) {
     val coordinator = checkNotNull(LocalPanelCoordinator.current) { "Panel requires PanelOverlayHost" }
     val parent = LocalPanelParent.current
     val request = rememberUpdatedState(
         PanelRequest(title, close, containerColor, contentColor, colorScheme, scrollBody, centered, heightFraction,
-            footer, body, currentCompositionLocalContext)
+            footer,showClose,closeDescription,bodySpacing,body, currentCompositionLocalContext)
     )
     val entry = remember(coordinator, parent) { PanelEntry(request, parent) }
     DisposableEffect(coordinator, entry) {
@@ -176,7 +204,7 @@ fun Panel(
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
 @Composable
-private fun PanelLayer(request: PanelRequest, active: Boolean) {
+private fun PanelLayer(request: PanelRequest, active: Boolean,glassEnabled:Boolean,backdrop:GraphicsLayer?) {
     val feedback = FeedbackEnabled.current
     val reduced = ReduceMotion.current
     val view = LocalView.current
@@ -198,12 +226,12 @@ private fun PanelLayer(request: PanelRequest, active: Boolean) {
         // With hardware keyboard navigation start inside the modal and trap exit.
         if (active && inputMode.inputMode == InputMode.Keyboard) {
             withFrameNanos { }
-            closeFocus.requestFocus()
+            if(request.showClose)closeFocus.requestFocus() else focus.moveFocus(FocusDirection.Next)
         }
     }
 
     MaterialTheme(colorScheme = request.colorScheme ?: MaterialTheme.colorScheme) {
-        StaticGlass {
+        ModalGlassBackdrop501(if(request.centered&&glassEnabled)backdrop else null) {
             val interaction = remember { MutableInteractionSource() }
             val threshold = with(LocalDensity.current) { 72.dp.toPx() }
             val gesture = remember(threshold) { PanelHandleDrag45(threshold) }
@@ -245,10 +273,11 @@ private fun PanelLayer(request: PanelRequest, active: Boolean) {
                     val maxPanelHeight = (maxHeight - topGap).coerceAtLeast(0.dp)
                     val compact = maxPanelHeight < 240.dp
                     val handleHeight = if (compact) 16.dp else 30.dp
-                    val bottomPadding = if (compact) 4.dp else 12.dp
+                    val bottomPadding = if (compact) 4.dp else if(request.centered) 18.dp else 12.dp
+                    val horizontalPadding=if(request.centered) (if(compact)16.dp else 24.dp) else 19.dp
                     val shape = if(request.centered) RoundedCornerShape(28.dp) else RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp,
                         bottomStart = 24.dp, bottomEnd = 24.dp)
-                    Surface(
+                    ModalPanelSurface501(
                         modifier = Modifier.align(if(request.centered) Alignment.Center else Alignment.BottomCenter)
                             .then(if(request.centered) Modifier.padding(horizontal=22.dp,vertical=6.dp).widthIn(max=400.dp) else Modifier.widthIn(max=640.dp))
                             .fillMaxWidth().then(request.heightFraction?.let { fraction ->
@@ -266,24 +295,19 @@ private fun PanelLayer(request: PanelRequest, active: Boolean) {
                             // bounds and gesture hit bounds match from opening.
                             // Only explicit handle drag applies a translation.
                             .graphicsLayer { translationY = translation; alpha = opacity },
-                        color = request.containerColor ?: MaterialTheme.colorScheme.surface.copy(alpha = .98f),
-                        contentColor = request.contentColor ?: MaterialTheme.colorScheme.onSurface,
-                        tonalElevation = 0.dp,
-                        shape = shape,
-                        border = if (request.containerColor == null) null else BorderStroke(
-                            .6.dp, (request.contentColor ?: MaterialTheme.colorScheme.onSurface).copy(alpha = .18f)
-                        ),
+                        request=request,glassEnabled=glassEnabled,shape=shape,
                     ) {
                         val actions = request.footer
                         val footerContent: (@Composable () -> Unit)? = if (actions == null) null else {
                             {
                                 Column(Modifier.fillMaxWidth().clipToBounds().testTag("panel-footer")
-                                    .padding(horizontal = 19.dp)
+                                    .padding(horizontal = horizontalPadding)
                                     .verticalScroll(rememberScrollState()), content = actions)
                             }
                         }
                         PanelLanes(
                             modifier = Modifier.fillMaxWidth().padding(bottom = bottomPadding),
+                            centered=request.centered,
                             header = {
                                 Column(Modifier.fillMaxWidth().testTag("panel-header")) {
                                     if(!request.centered) Box(Modifier.fillMaxWidth().height(handleHeight)
@@ -317,12 +341,17 @@ private fun PanelLayer(request: PanelRequest, active: Boolean) {
                                             .clip(RoundedCornerShape(2.dp))
                                             .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .55f)))
                                     }
-                                    Row(inset.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    Row(Modifier.fillMaxWidth().padding(
+                                        start=horizontalPadding,end=horizontalPadding,
+                                        top=if(!request.centered)0.dp else if(compact)6.dp else 24.dp,
+                                        bottom=if(!request.centered)0.dp else if(compact)8.dp else 16.dp
+                                    ), verticalAlignment = Alignment.CenterVertically) {
                                         Text(request.title, Modifier.weight(1f),
                                             fontSize = if (compact) 18.sp else 20.sp,
-                                            fontWeight = FontWeight.Bold, maxLines = 1,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines=if(!request.centered)1 else if(compact)2 else 3,
                                             overflow = TextOverflow.Ellipsis)
-                                        Tool(Icons.Rounded.Close, "关闭",
+                                        if(request.showClose)Tool(Icons.Rounded.Close,request.closeDescription,
                                             mod = Modifier.focusRequester(closeFocus), feedback=false, action = ::dismiss)
                                     }
                                 }
@@ -333,9 +362,10 @@ private fun PanelLayer(request: PanelRequest, active: Boolean) {
                                 // inside the scroll, so the final row clears the
                                 // rounded edge rather than ending under it.
                                 Column(Modifier.fillMaxWidth().clipToBounds().testTag("panel-body")
-                                    .padding(horizontal = 19.dp)
+                                    .padding(horizontal = horizontalPadding)
                                     .then(if (request.scrollBody) Modifier.verticalScroll(rememberScrollState()) else Modifier)
-                                    .padding(bottom = if (compact) 6.dp else 12.dp),
+                                    .padding(bottom = if (compact) 6.dp else if(request.centered) 8.dp else 12.dp),
+                                    verticalArrangement=Arrangement.spacedBy(request.bodySpacing.dp),
                                     content = request.body)
                             },
                             footer = footerContent,
@@ -344,6 +374,33 @@ private fun PanelLayer(request: PanelRequest, active: Boolean) {
                 }
             }
         }
+    }
+}
+
+/** A centered confirmation is actual shared glass when enabled. Explicitly
+ * suppress empty-area hit-through (Surface supplies this automatically for
+ * ordinary sheets) so tapping unused modal space cannot dismiss it. */
+@Composable
+private fun ModalPanelSurface501(
+    modifier:Modifier,request:PanelRequest,glassEnabled:Boolean,
+    shape:RoundedCornerShape,content:@Composable ()->Unit,
+){
+    if(request.centered&&glassEnabled&&request.containerColor==null){
+        CompositionLocalProvider(LocalContentColor provides
+            (request.contentColor?:MaterialTheme.colorScheme.onSurface)){
+            Glass(modifier.pointerInput(Unit){
+                awaitPointerEventScope{while(true)awaitPointerEvent()}
+            },radius=28.dp,panel=true,modal=true,content={Box(Modifier.fillMaxWidth().testTag("centered-glass-material")){content()}})
+        }
+    }else{
+        Surface(modifier=modifier,
+            color=request.containerColor?:MaterialTheme.colorScheme.surface.copy(
+                alpha=if(request.centered||!glassEnabled)1f else .98f),
+            contentColor=request.contentColor?:MaterialTheme.colorScheme.onSurface,
+            tonalElevation=0.dp,shape=shape,
+            border=if(request.containerColor==null)null else BorderStroke(
+                .6.dp,(request.contentColor?:MaterialTheme.colorScheme.onSurface).copy(alpha=.18f)),
+            content={if(request.centered)Box(Modifier.fillMaxWidth().testTag("centered-solid-material")){content()} else content()})
     }
 }
 
@@ -357,6 +414,7 @@ private fun PanelLayer(request: PanelRequest, active: Boolean) {
 @Composable
 private fun PanelLanes(
     modifier: Modifier,
+    centered:Boolean,
     header: @Composable () -> Unit,
     body: @Composable () -> Unit,
     footer: (@Composable () -> Unit)?,
@@ -374,7 +432,12 @@ private fun PanelLanes(
         val available = constraints.maxHeight
         fun lane(height: Int) = Constraints(minWidth = width, maxWidth = width,
             minHeight = 0, maxHeight = height.coerceAtLeast(0))
-        val head = measurables[0].measure(lane(available))
+        // Long titles wrap, but reserve room for body/actions on short,
+        // large-font or IME-reduced screens so the modal stays operable.
+        val headerMax=if(centered)
+            (available-minOf(88.dp.roundToPx(),available/2)).coerceAtLeast(0)
+            else available
+        val head = measurables[0].measure(lane(headerMax))
         val remaining = (available - head.height).coerceAtLeast(0)
         val minBody = minOf(44.dp.roundToPx(), remaining / 3)
         val foot = if (measurables.size == 3) measurables[2].measure(lane(remaining - minBody)) else null

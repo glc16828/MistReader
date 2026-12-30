@@ -92,7 +92,7 @@ jobs:
             app/build/outputs/androidTest-results/
           if-no-files-found: ignore
 
-  upgrade-47-to-50-compat:
+  upgrade-47-to-501-compat:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -110,7 +110,7 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Seed 4.7 debug data and install 5.0 in place
+      - name: Seed 4.7 debug data and install 5.0.1 in place
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: 35
@@ -121,11 +121,11 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: Upgrade-47-to-50-compat
+          name: Upgrade-47-to-501-compat
           path: app/build/upgrade48/*.txt
           if-no-files-found: ignore
 
-  upgrade-48-to-50-compat:
+  upgrade-48-to-501-compat:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -143,7 +143,7 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Seed 4.8 debug data and install 5.0 in place
+      - name: Seed 4.8 debug data and install 5.0.1 in place
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: 35
@@ -154,13 +154,17 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: Upgrade-48-to-50-compat
+          name: Upgrade-48-to-501-compat
           path: app/build/upgrade49/*.txt
           if-no-files-found: ignore
 
-  upgrade-49-to-50-stable:
+  upgrade-49-50-to-501-stable:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        baseline: [49, 50]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -176,17 +180,20 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Seed exact 4.9 stable flavor, replace same package, and verify 5.0 package integrity
+      - name: Seed stable baseline, replace production minified package, verify fixture and updater
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: 35
           arch: x86_64
           target: google_apis
           disable-animations: false
-          script: bash tests/upgrade50.sh
+          script: bash tests/upgrade501.sh ${{ matrix.baseline }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: Upgrade-49-to-50-stable
-          path: app/build/upgrade50/*.txt
+          name: Upgrade-${{ matrix.baseline }}-to-501-stable
+          path: |
+            app/build/upgrade501-${{ matrix.baseline }}/*.txt
+            app/build/upgrade501-${{ matrix.baseline }}/minified-fixture.json
+            app/build/upgrade501-${{ matrix.baseline }}/signed-fixture/
           if-no-files-found: ignore

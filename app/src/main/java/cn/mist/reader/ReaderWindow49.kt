@@ -73,7 +73,7 @@ internal fun forwardWindowSmartFallback(direction:Int,smart:Boolean,incognito:Bo
 /** Validate saved chapter contents without following a stored path outside the
  * application's private root. Checking the row alone is not enough. */
 internal fun readerSavedChapterIntact(root:java.io.File,folder:String,count:Int):Boolean=runCatching{
-    if(count !in 1..2000)return@runCatching false
+    if(!validCachePageCount501(count))return@runCatching false
     val base=root.canonicalFile
     val dir=java.io.File(base,folder).canonicalFile
     if(!dir.isDirectory||!dir.path.startsWith(base.path+java.io.File.separator))return@runCatching false

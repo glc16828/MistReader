@@ -176,3 +176,92 @@ class SourceSearch49DeviceTest {
         }
     }
 }
+
+@RunWith(AndroidJUnit4::class)
+class SearchSession501DeviceTest {
+    @get:Rule val ui=createAndroidComposeRule<Main>()
+
+    @Test fun detailsReturnRetainsResultsAndViewportButFreshDockEntryClearsSession(){
+        ui.waitUntil(30_000){ui.activity.lib.ready}
+        val word="会话测试漫画"
+        val fixtures=(0..23).map{i->Book("search-session501-$i","$word $i",
+            pages=listOf("p00.jpg","p01.jpg"),local=true)}
+        lateinit var oldShelf:List<Book>
+        lateinit var oldProviders:List<Provider>
+        var oldHistory:String?=null
+        var oldPrivate=false
+        var oldMerge=false
+        ui.runOnIdle{
+            val l=ui.activity.lib
+            oldShelf=l.shelf;oldProviders=l.providers;oldPrivate=l.incognito
+            oldHistory=l.prefs.getString(SearchHistoryKey49,null)
+            oldMerge=ui.activity.appearance.mergedSearch
+            l.providers=emptyList();l.shelf=fixtures
+            l.changeIncognito(false);l.clearSearchHistory49()
+            ui.activity.appearance.selectMergedSearch(false)
+            l.go(Screen.Home)
+        }
+        try{
+            ui.onNodeWithContentDescription("搜索").performClick()
+            val field=ui.onNodeWithTag("manga-search-field")
+            field.assertIsFocused().performTextInput(word)
+            field.performImeAction()
+            ui.waitUntil(20_000){ui.activity.lib.pending==0&&ui.activity.lib.results.size==fixtures.size}
+            val grid=ui.onNodeWithTag("manga-search-results")
+            ui.waitUntil(20_000){ui.onAllNodesWithText(fixtures.first().title).fetchSemanticsNodes().isNotEmpty()}
+            grid.performScrollToIndex(15)
+            ui.onNodeWithText(fixtures[15].title).assertIsDisplayed().performClick()
+            ui.waitUntil(20_000){ui.activity.lib.screen==Screen.Detail&&!ui.activity.lib.busy}
+            ui.runOnIdle{ui.activity.lib.back()}
+            // Grouping runs on Dispatchers.Default after the saved grid returns.
+            ui.waitUntil(20_000){ui.onAllNodesWithText(fixtures[15].title).fetchSemanticsNodes().isNotEmpty()}
+            ui.onNodeWithText(fixtures[15].title).assertIsDisplayed()
+            ui.runOnIdle{
+                assertEquals(word,ui.activity.lib.query)
+                assertEquals(fixtures.size,ui.activity.lib.results.size)
+                assertEquals(1,ui.activity.lib.searchPage)
+                ui.activity.lib.back()
+                assertEquals(Screen.Home,ui.activity.lib.screen)
+            }
+            // A submitted query with real results is not a new Dock session.
+            ui.onNodeWithContentDescription("搜索").performClick()
+            field.assertIsFocused()
+            ui.onNodeWithText(word).assertIsDisplayed()
+            ui.runOnIdle{
+                assertEquals("",ui.activity.lib.query)
+                assertEquals(0,ui.activity.lib.searchPage)
+                assertTrue(ui.activity.lib.results.isEmpty())
+            }
+            ui.onNodeWithText(word).performClick()
+            ui.waitUntil(20_000){ui.activity.lib.pending==0&&ui.activity.lib.results.size==fixtures.size}
+            ui.waitUntil(20_000){ui.onAllNodesWithText(fixtures.first().title).fetchSemanticsNodes().isNotEmpty()}
+            field.performTextReplacement("尚未提交")
+            ui.onNodeWithText(fixtures[15].title).assertDoesNotExist()
+            ui.onNodeWithText("加载更多").assertDoesNotExist()
+            ui.runOnIdle{
+                assertTrue(ui.activity.lib.results.isEmpty())
+                assertEquals(0,ui.activity.lib.searchPage)
+                assertEquals(listOf(word),ui.activity.lib.searchHistory49)
+                ui.activity.lib.back()
+                assertEquals(Screen.Home,ui.activity.lib.screen)
+            }
+            ui.onNodeWithContentDescription("搜索").performClick()
+            field.assertIsFocused()
+            ui.onNodeWithText(word).assertIsDisplayed()
+            ui.runOnIdle{
+                assertEquals("",ui.activity.lib.query)
+                assertEquals(0,ui.activity.lib.searchPage)
+                assertTrue(ui.activity.lib.results.isEmpty())
+            }
+        }finally{
+            ui.runOnIdle{
+                val l=ui.activity.lib
+                l.stopSearch49();l.go(Screen.Home);l.changeIncognito(true)
+                if(oldHistory==null)l.prefs.edit().remove(SearchHistoryKey49).commit()
+                else l.prefs.edit().putString(SearchHistoryKey49,oldHistory).commit()
+                l.shelf=oldShelf;l.providers=oldProviders;l.changeIncognito(oldPrivate)
+                ui.activity.appearance.selectMergedSearch(oldMerge)
+            }
+        }
+    }
+}

@@ -1,4 +1,4 @@
-# 雾漫 · MistReader 5.0.0
+# 雾漫 · MistReader 5.0.1
 
 [![Android](https://github.com/glc16828/MistReader/actions/workflows/android.yml/badge.svg)](https://github.com/glc16828/MistReader/actions/workflows/android.yml)
 
@@ -13,7 +13,15 @@ Android 14（API 34）及以上的漫画阅读器。支持本地导入、自定�
 - **阅读器**　点画面中央隐藏工具栏，点页码跳转。默认条漫，支持左右翻页；阅读器内点击「屏幕」可调整亮度（横竖屏在全局阅读设置中切换），点击「画面」可调整阅读方式和背景；全局阅读设置控制自动裁边和音量键翻页。点击画面显示工具栏与进度。暂时的图片加载失败会有限次自动重试；阅读页顶部支持换源与刷新；阅读时滚动预缓存后两话，受网络及缓存额度约束。旧书签数据保留，不再在阅读工具栏提供新书签入口。
 - **偏好设置**　从底栏「设置」可选择独立或合并搜索、滑动时收起 Dock，以及液态玻璃效果。触感默认开启，动效尊重系统无障碍设置。使用原生着色器处理玻璃高光和折射，设备性能不足时可选择省电模式。
 
-## 5.0.0
+## 5.0.1 正式版
+
+- [GitHub Releases 下载](https://github.com/glc16828/MistReader/releases)：正式附件为 `MistReader-5.0.1.apk`。已有 5.0 用户可以在「设置 → 关于雾漫 → 检查更新」主动获取，同签名直接覆盖安装；无须先卸载。
+- 优先修复图源备份恢复、跨源章节匹配时保护收藏和阅读进度、长图续读、缓存完整性及任务恢复、删除失败反馈。优化大书架进度处理与单图源分页。
+- 统一图源编辑、删除确认与居中提示窗；新的首页搜索会话仍保留搜索历史，详情返回则保留当次搜索。阅读设置支持统一「展示底部信息」（时间、页码、电量）。
+- 保留原生声明式引擎、八款图标、默认雾狐、用户设置、应用名称及原签名。此次为正式版收尾，去水印不在本版范围。
+- 正式更新、数据边界和验收路径见 [更新与覆盖安装](docs/update-5.0.md)、[正式发版验收](docs/release-5.0.1.md)。覆盖升级保留收藏、主动缓存、本地作品进度及一次最近续读；不保留完整普通浏览历史。应用备份不打包漫画原图。
+
+## 5.0.0 候选版
 
 - 原生引擎与 AI 制源持续升级：以声明式规则、公开结构数据、有限执行与明确诊断为基础。实际阅读能力必须单独验证。
 - 图源浏览、收藏管理、缓存与阅读器交互统一；简化诊断及订阅界面，菜单采用紧凑布局。
@@ -178,7 +186,7 @@ python tests/smoke.py
 
 Windows 使用 gradlew.bat。项目检查、JUnit 规则测试和 Robolectric 界面测试均使用本地模拟数据。真机验证建议覆盖系统及手动亮度、刘海屏、音量键、长条图片、旧版迁移和低端设备动画。
 
-GitHub Actions 生成 MistReader-debug、R8 精简的 MistReader-compact-preview 和 MistReader-release-unsigned。后者需要开发者自行签名。项目不包含签名密钥。调试包使用独立应用 ID `cn.mist.reader.next.preview`，4.1 起体验 APK 使用固定 ID `cn.mist.reader.next.preview.stable`，均可和正式版并存；正式版本仍使用原 ID 和维护者签名。CI 的预览包使用测试签名，仅供自动化验证；对用户交付的体验 APK 由独立维护者预览密钥在 CI 外签名，未来同 ID 同证书可覆盖升级。旧体验版本需先导出备份，再安装新版、预览导入；不要卸载已有正式版来测试预览。
+GitHub Actions 生成 MistReader-debug、R8 精简的 MistReader-compact-preview 和 MistReader-release-unsigned。项目不包含签名密钥。调试包使用独立应用 ID `cn.mist.reader.next.preview`；历史 `release` 构建类型的未签名 APK 使用另一应用 ID `cn.mist.reader.next`，不是本次正式升级渠道。4.1 起实际交付的稳定 APK 以及 5.x 正式发行均使用 `cn.mist.reader.next.preview.stable`，由维护者使用原证书在 CI 外签名。CI 测试签名不应分发给用户。原包名原证书可直接覆盖升级，无须卸载。
 
 ## 维护
 

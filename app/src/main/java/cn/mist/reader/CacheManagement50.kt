@@ -62,6 +62,19 @@ internal fun ChapterCacheContent50(l:Library,modifier:Modifier=Modifier){
     val keys=remember(chapters){chapters.map(::chapterKey)}
     val saved=remember(book,l.saved){l.saved.filter{sameOwnedBook(it.book,book)}.associateBy{chapterKey(it.chapter)}}
     val queued=remember(book,l.queue){l.queue.filter{sameOwnedBook(it.book,book)}.associateBy{chapterKey(it.chapter)}}
+    val integrity=l.cacheIntegrity501
+    val confirmed=saved.keys.filterTo(mutableSetOf()){saved[it]?.folder?.let{folder->integrity[folder]}==true}
+    val damaged=saved.keys.filterTo(mutableSetOf()){saved[it]?.folder?.let{folder->integrity[folder]}==false}
+    var checkRevision by remember(book.id){mutableIntStateOf(0)}
+    var checking by remember(book.id){mutableStateOf(false)}
+    var checkedRevision by remember(book.id){mutableIntStateOf(-1)}
+    LaunchedEffect(saved,checkRevision){
+        checking=true
+        try{
+            l.checkCacheRecords501(saved.values.toList(),all=checkedRevision!=checkRevision)
+            checkedRevision=checkRevision
+        }finally{checking=false}
+    }
     var searching by rememberSaveable(book.id){mutableStateOf(false)}
     var term by rememberSaveable(book.id){mutableStateOf("")}
     var selected by remember(book.id){mutableStateOf(emptySet<String>())}
@@ -75,8 +88,8 @@ internal fun ChapterCacheContent50(l:Library,modifier:Modifier=Modifier){
     val playingFolders=remember(l.pages){l.pages.asSequence().filter{it.startsWith("/local/")}
         .map{it.removePrefix("/local/").substringBefore('/')}.toSet()}
     val currentCachePlaying=l.screen==Screen.Reader&&savedSelected.any{key->saved[key]?.folder in playingFolders}
-    val canCache=!l.offlineOnly&&book.sid.isNotBlank()&&l.providers.any{it.id==book.sid&&it.active&&it.readUsable}
-    val toCache=selectedVisible.filterTo(mutableSetOf()){it !in saved && (queued[it]==null || queued[it]?.status in setOf("失败","已暂停"))}
+    val canCache=!l.cacheMutationBusy501&&book.sid.isNotBlank()&&l.providers.any{it.id==book.sid&&it.active&&it.readUsable}
+    val toCache=selectedVisible.filterTo(mutableSetOf()){it !in confirmed && (queued[it]==null || queued[it]?.status in setOf("失败","已暂停"))}
     val state=rememberLazyListState()
     val focus=LocalFocusManager.current
     val revealThreshold=with(LocalDensity.current){44.dp.toPx()}
@@ -149,7 +162,9 @@ internal fun ChapterCacheContent50(l:Library,modifier:Modifier=Modifier){
     Column(modifier.fillMaxWidth().testTag("chapter-cache-content"),verticalArrangement=Arrangement.spacedBy(4.dp)){
         Row(Modifier.fillMaxWidth().heightIn(min=36.dp),verticalAlignment=Alignment.CenterVertically){
             Column(Modifier.weight(1f)){
-                Text("${chapters.size} 话 · 已缓存 ${saved.size} 话",fontWeight=FontWeight.Medium,fontSize=13.sp)
+                Text("${chapters.size} 话 · 已缓存 ${confirmed.size} 话"+(if(damaged.isNotEmpty())" · 待修复 ${damaged.size}" else ""),
+                    fontWeight=FontWeight.Medium,fontSize=13.sp)
+                if(checking)Text("正在检查缓存…",fontSize=11.sp,color=mute)
                 if(selectedVisible.isNotEmpty())Text("已选 ${selectedVisible.size} 话",color=mute,fontSize=11.sp)
             }
             if(queued.isNotEmpty())TextButton(onClick={
@@ -194,7 +209,9 @@ internal fun ChapterCacheContent50(l:Library,modifier:Modifier=Modifier){
             items(display,key={keys[it]}){index->
                 val chapter=chapters[index]
                 val key=keys[index]
-                val itemSaved=saved[key]!=null
+                val itemSaved=key in confirmed
+                val itemDamaged=key in damaged
+                val stored=saved[key]
                 val task=queued[key]
                 val chosen=key in selectedVisible
                 val ink=if(itemSaved)mute else LocalContentColor.current
@@ -208,6 +225,8 @@ internal fun ChapterCacheContent50(l:Library,modifier:Modifier=Modifier){
                         if(chosen) "已选择" else "未选择",tint=if(chosen)accent else mute,modifier=Modifier.size(20.dp))
                     Column(Modifier.weight(1f)){
                         Text(chapter.name,color=ink,fontSize=14.sp,maxLines=2,overflow=TextOverflow.Ellipsis)
+                        if(itemDamaged)Text("缓存不完整",fontSize=11.sp,color=MaterialTheme.colorScheme.error)
+                        else if(stored!=null&&!itemSaved)Text("待检查缓存",fontSize=11.sp,color=mute)
                         if(task!=null){
                             Text(cacheStatus50(task.status)+(if(task.total>0) " · ${task.completed}/${task.total} 页" else ""),
                                 fontSize=11.sp,color=if(task.status=="失败")MaterialTheme.colorScheme.error else mute)
@@ -219,6 +238,9 @@ internal fun ChapterCacheContent50(l:Library,modifier:Modifier=Modifier){
                         }
                     }
                     if(itemSaved)Icon(Icons.Rounded.OfflinePin,"已缓存",tint=mute,modifier=Modifier.size(19.dp))
+                    else if(itemDamaged&&task==null&&stored!=null)TextButton(onClick={l.repairCachedChapter501(stored)},enabled=canCache){
+                        Text("修复本话",fontSize=11.sp,maxLines=1)
+                    }
                     else if(task?.status in setOf("失败","已暂停"))IconButton(onClick={
                         if(task!=null)l.retryDownloads50(setOf(task.id))
                     },modifier=Modifier.size(36.dp)){
@@ -247,18 +269,20 @@ internal fun ChapterCacheContent50(l:Library,modifier:Modifier=Modifier){
         }
     }
     if(showMore)Panel("缓存操作",{showMore=false},centered=true){
-        TextButton(onClick={selected=visibleSet.intersect(saved.keys);showMore=false},
-            modifier=Modifier.fillMaxWidth(),enabled=visibleSet.any(saved::containsKey)){Text("选择已缓存")}
-        TextButton(onClick={selected=visibleSet-saved.keys;showMore=false},
-            modifier=Modifier.fillMaxWidth(),enabled=visibleSet.any{it !in saved}){Text("选择未缓存")}
+        TextButton(onClick={selected=visibleSet.intersect(confirmed);showMore=false},
+            modifier=Modifier.fillMaxWidth(),enabled=visibleSet.any(confirmed::contains)){Text("选择已缓存")}
+        TextButton(onClick={selected=visibleSet-confirmed;showMore=false},
+            modifier=Modifier.fillMaxWidth(),enabled=visibleSet.any{it !in confirmed}){Text("选择未缓存")}
+        TextButton(onClick={checkRevision++;showMore=false},modifier=Modifier.fillMaxWidth(),
+            enabled=saved.isNotEmpty()&&!checking){Text("检查缓存")}
         TextButton(onClick={deleteKeys=savedSelected;showMore=false},
-            modifier=Modifier.fillMaxWidth(),enabled=savedSelected.isNotEmpty()&&!currentCachePlaying){
+            modifier=Modifier.fillMaxWidth(),enabled=savedSelected.isNotEmpty()&&!currentCachePlaying&&!l.cacheMutationBusy501){
             Text("清除缓存",color=if(currentCachePlaying)mute else MaterialTheme.colorScheme.error)
         }
         if(currentCachePlaying)Text("正在阅读的缓存请退出阅读器后清理。",fontSize=11.sp,color=mute)
     }
     deleteKeys?.let{removing->
-        Panel("清除所选缓存？",{deleteKeys=null},centered=true,footer={
+        Panel("清除所选缓存？",{deleteKeys=null},centered=true,showClose=false,footer={
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
                 OutlinedButton(onClick={deleteKeys=null},modifier=Modifier.weight(1f)){Text("取消")}
                 Button(onClick={

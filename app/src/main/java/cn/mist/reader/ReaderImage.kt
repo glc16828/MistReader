@@ -262,8 +262,9 @@ internal fun ReaderPage(
         }
     }
     LaunchedEffect(failed,pendingRetry,foreground,terminalError,mountedRevision,mountedBook,path,activeChapter,l.requestId) {
-        if(failed && !pendingRetry && foreground && onlinePage && activeChapter && l.readerWindowRevision==mountedRevision) {
-            terminalError?.let { l.readerPageTerminalFailure(l.requestId,mountedBook,path,it) }
+        if(failed && !pendingRetry && foreground && activeChapter && l.readerWindowRevision==mountedRevision) {
+            if(onlinePage)terminalError?.let { l.readerPageTerminalFailure(l.requestId,mountedBook,path,it) }
+            else if(path.startsWith("/local/"))l.reportCachedPageFailure501(path)
         }
     }
     val zoomMotion = remember(path) { arrayOfNulls<Job>(1) }
@@ -383,6 +384,10 @@ internal fun ReaderPage(
                                 failed = false
                             }
                         }) { Text("此页加载失败 · 重试") }
+                        l.damagedSavedForPath501(path)?.let{row->
+                            Link("缓存不完整 · 修复本话"){l.repairCachedChapter501(row)}
+                        }
+                        if(l.repairedReaderPath501(path))Link("读取修复章节"){l.retryReaderLoad()}
                         if(onlinePage && l.current.sid.isNotBlank() && !l.busy) Link("换源") {
                             if(onSwitchSource!=null)onSwitchSource() else {
                                 l.sheet="alternatives"

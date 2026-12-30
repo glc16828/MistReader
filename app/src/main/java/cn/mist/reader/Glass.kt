@@ -39,6 +39,7 @@ import kotlin.math.*
 private val Backdrop = staticCompositionLocalOf<GraphicsLayer?> { null }
 private val Crystal = staticCompositionLocalOf { true }
 private val Quality = staticCompositionLocalOf { 0 }
+internal val ModalBackdropCapture501 = staticCompositionLocalOf { false }
 val ReduceMotion = staticCompositionLocalOf { false }
 
 /** Use the selected page background as the actual material base. The default
@@ -64,7 +65,7 @@ internal fun LayeredScene49(requestedQuality:Int,lens:Boolean,capture:Boolean,in
     // background is scrolling. Only reduce display-list recording frequency.
     // Reader and overlay visibility retain their existing capture policies.
     val hardware=androidx.compose.ui.platform.LocalView.current.isHardwareAccelerated
-    val quality=effectiveGlassQuality49(requestedQuality,capture&&hardware)
+    val quality=effectiveGlassQuality49(requestedQuality,capture&&hardware&&!ModalBackdropCapture501.current)
     val brush=sceneBrush()
     Box(Modifier.fillMaxSize()) {
         Box(Modifier.fillMaxSize().drawWithContent {
@@ -101,6 +102,14 @@ internal fun LayeredScene49(requestedQuality:Int,lens:Boolean,capture:Boolean,in
 @Composable
 fun StaticGlass(content:@Composable ()->Unit){
     CompositionLocalProvider(Backdrop provides null, Crystal provides false, content=content)
+}
+
+/** Centered modal uses one bounded frosted panel and the already composed
+ * activity scene. No pixel readback or software screenshot. */
+@Composable
+internal fun ModalGlassBackdrop501(layer:GraphicsLayer?,content:@Composable ()->Unit){
+    CompositionLocalProvider(Backdrop provides layer,Crystal provides false,
+        Quality provides if(layer==null)2 else 1,content=content)
 }
 
 /**
@@ -182,6 +191,7 @@ fun Glass(
     radius: Dp = 32.dp,
     lifted: Boolean = false,
     panel: Boolean = false,
+    modal: Boolean = false,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val layer = Backdrop.current
@@ -198,8 +208,8 @@ fun Glass(
     // component is independent of geometry and can be reused for the whole
     // motion rather than rebuilding the blur effect whenever width changes.
     val strength=density * (if(lifted) 1.4f else if(reader) 3.6f else 5.2f)
-    val blur=remember(layer,quality,panel,strength){
-        if(!panel&&layer!=null&&quality!=2&&Build.VERSION.SDK_INT>=33)gaussianBlur49(strength) else null
+    val blur=remember(layer,quality,panel,modal,strength){
+        if((!panel||modal)&&layer!=null&&quality!=2&&Build.VERSION.SDK_INT>=33)gaussianBlur49(strength) else null
     }
     val effect = remember(bounds, shader, blur, reader, density, radius, dark, lifted) {
         if (blur!=null&&bounds.width>1&&bounds.height>1)
@@ -211,13 +221,13 @@ fun Glass(
     val tint =
         if (reader) Color(0xff111017).copy(alpha = if (effect == null) .78f else if(!effect.optical) .56f else .25f)
         else (if(panel) colors.surface else if(dark) colors.surfaceVariant else colors.surface).copy(
-            alpha=if(panel) .91f else if(effect==null) .88f else if(lifted) .35f else if(dark) .46f else .65f
+            alpha=if(modal) { if(effect==null) .88f else .80f } else if(panel) .91f else if(effect==null) .88f else if(lifted) .35f else if(dark) .46f else .65f
         )
     Box(
         mod.shadow(if(lifted) 12.dp else if(panel) 1.dp else 5.dp, shape, clip=false,
             ambientColor=Color.Black.copy(.11f), spotColor=Color.Black.copy(.24f))
             .clip(shape)
-            .then(if(layer!=null&&!panel&&quality!=2)Modifier.onGloballyPositioned{
+            .then(if(layer!=null&&(!panel||modal)&&quality!=2)Modifier.onGloballyPositioned{
                 origin=it.positionInRoot();bounds=it.size
             }else Modifier)
     ) {

@@ -198,19 +198,42 @@ fun ReaderDialogs(l: Library) {
             DisposableEffect(Unit) { onDispose { l.cancelAlternatives(); l.cancelAlternativeChapterChoice() } }
             ReaderPanel(l,"选择其他图源", dismiss,scrollBody=false) {
                 var target by remember(b.id) { mutableStateOf<Book?>(null) }
+                var resetSelection by remember(b.id,l.pendingAlternativeBook) { mutableStateOf<Chapter?>(null) }
                 val pendingBook=l.pendingAlternativeBook
                 val chosen = target
                 if(pendingBook!=null){
-                    Hint("请选择来自 ${pendingBook.source} 的《${pendingBook.title}》中的对应章节。确认同一作品并匹配章节名时按进度定位，旧阅读记录仍会保留。")
-                    Link("返回候选列表") { if(!l.busy){l.cancelAlternativeChapterChoice();target=null} }
-                    LazyColumn(Modifier.heightIn(max=390.dp)){
-                        items(l.pendingAlternativeChapters){chapter->
-                            Row(Modifier.fillMaxWidth().clip(rounded).clickable(enabled=!l.busy){
+                    val resetChapter=resetSelection
+                    if(resetChapter!=null){
+                        Hint("无法确认旧阅读章节与「${resetChapter.name}」对应。仅打开新源不会替换原收藏。若替换收藏，旧位置可能不再用于续读；原离线缓存和目标源已有进度保留。")
+                        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                            Link("返回"){if(!l.busy)resetSelection=null}
+                            Spacer(Modifier.weight(1f))
+                            Button(onClick={
                                 readerFeedback(l)
-                                l.migrateTo(pendingBook,chapter,matchConfirmed=l.pendingAlternativeSameWork49,allowMerge=l.pendingAlternativeSameWork49)
-                            }.padding(13.dp),verticalAlignment=Alignment.CenterVertically){
-                                Text(chapter.name,Modifier.weight(1f),maxLines=2,overflow=TextOverflow.Ellipsis)
-                                Icon(Icons.Rounded.ChevronRight,null,tint=mute)
+                                l.migrateTo(pendingBook,resetChapter,matchConfirmed=l.pendingAlternativeSameWork49,
+                                    allowMerge=false,confirmedReset=false)
+                            },enabled=!l.busy){Text("仅打开")}
+                        }
+                        Link("确认替换收藏并重置旧进度"){
+                            if(!l.busy){
+                                readerFeedback(l)
+                                l.migrateTo(pendingBook,resetChapter,matchConfirmed=l.pendingAlternativeSameWork49,
+                                    allowMerge=l.pendingAlternativeSameWork49,confirmedReset=true)
+                            }
+                        }
+                    }else{
+                        Hint("请选择来自 ${pendingBook.source} 的《${pendingBook.title}》中的对应章节。仅确认旧、新目录唯一匹配时迁移收藏进度；否则可仅打开新源。")
+                        Link("返回候选列表") { if(!l.busy){l.cancelAlternativeChapterChoice();target=null} }
+                        LazyColumn(Modifier.heightIn(max=390.dp)){
+                            items(l.pendingAlternativeChapters){chapter->
+                                Row(Modifier.fillMaxWidth().clip(rounded).clickable(enabled=!l.busy){
+                                    readerFeedback(l)
+                                    if(l.alternativeResetNeeded501(chapter))resetSelection=chapter
+                                    else l.migrateTo(pendingBook,chapter,matchConfirmed=l.pendingAlternativeSameWork49,allowMerge=l.pendingAlternativeSameWork49)
+                                }.padding(13.dp),verticalAlignment=Alignment.CenterVertically){
+                                    Text(chapter.name,Modifier.weight(1f),maxLines=2,overflow=TextOverflow.Ellipsis)
+                                    Icon(Icons.Rounded.ChevronRight,null,tint=mute)
+                                }
                             }
                         }
                     }
@@ -323,8 +346,9 @@ private fun ReaderChapterSheet(l: Library, dismiss: () -> Unit) {
     val chapters = l.chapters
     val current = l.part
     val downloaded = remember(book.id, l.saved) {
-        l.saved.filter { sameOwnedBook(it.book,book) }.map { chapterKey(it.chapter) }.toSet()
+        l.saved.filter { sameOwnedBook(it.book,book) }.associateBy { chapterKey(it.chapter) }
     }
+    LaunchedEffect(downloaded){l.checkCacheRecords501(downloaded.values.toList(),all=false)}
     val read = l.bookMeta[book.id]?.read.orEmpty()
     var term by rememberSaveable(book.id) { mutableStateOf("") }
     var reverse by rememberSaveable(book.id) { mutableStateOf(false) }
@@ -356,7 +380,7 @@ private fun ReaderChapterSheet(l: Library, dismiss: () -> Unit) {
             if(searching)Field(term,"搜索章节名称"){term=it}
             Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
                 TextButton(onClick={readerFeedback(l);downloadedOnly=!downloadedOnly}){
-                    Text(if(downloadedOnly)"全部章节" else "已缓存",fontSize=12.sp)
+                    Text(if(downloadedOnly)"全部章节" else "离线章节",fontSize=12.sp)
                 }
                 Text("${indices.size} 话",fontSize=11.sp,color=ReaderChromeMuted,modifier=Modifier.weight(1f))
                 TextButton(onClick={readerFeedback(l);searching=false;term="";downloadedOnly=false;reposition++}){
@@ -377,9 +401,9 @@ private fun ReaderChapterSheet(l: Library, dismiss: () -> Unit) {
                         val chapter = chapters[index]
                         val key = chapterKey(chapter)
                         val selected = index == current
-                        val saved = key in downloaded
+                        val saved = downloaded[key]
                         val done = key in read
-                        val accessible = !l.offlineOnly || selected || saved || book.local
+                        val accessible = !l.offlineOnly || selected || saved!=null || book.local
                         Row(
                             Modifier.fillMaxWidth().clip(rounded)
                                 .background(if (selected) accent.copy(alpha = .16f)
@@ -402,9 +426,13 @@ private fun ReaderChapterSheet(l: Library, dismiss: () -> Unit) {
                                 color = if (selected) accent else LocalContentColor.current.copy(
                                     alpha = if (!accessible) .42f else if (done) .66f else 1f),
                                 fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            if (saved) Icon(Icons.Rounded.OfflinePin, "已缓存", Modifier.size(17.dp), tint = accent)
+                            if(saved!=null)when(l.cacheIntegrity501[saved.folder]){
+                                true->Icon(Icons.Rounded.OfflinePin,"已缓存",Modifier.size(17.dp),tint=accent)
+                                false->Text("缓存不完整",color=Color(0xffedb875),fontSize=11.sp)
+                                null->Icon(Icons.Rounded.OfflinePin,"缓存待检查",Modifier.size(17.dp),tint=ReaderChromeMuted)
+                            }
                             if (selected) Icon(Icons.Rounded.Check, "当前章节", Modifier.size(20.dp), tint = accent)
-                            else if (done && !saved) Icon(Icons.Rounded.Check, "已读", Modifier.size(16.dp))
+                            else if (done && saved==null) Icon(Icons.Rounded.Check, "已读", Modifier.size(16.dp))
                         }
                     }
                 }
@@ -418,6 +446,7 @@ private fun ReaderChapterSheet(l: Library, dismiss: () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun Reader(l: Library) {
     // The reader session owns chrome visibility, not a page request/chapter/layout.
@@ -461,6 +490,9 @@ fun Reader(l: Library) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(l.error, color = ink)
                 TextButton(onClick={readerFeedback(l);l.retryReaderLoad()},colors=colors){Text("重试")}
+                l.damagedReaderCache501?.let{row->
+                    TextButton(onClick={readerFeedback(l);l.repairCachedChapter501(row)},colors=colors){Text("修复本话")}
+                }
                 if (l.current.sid.isNotBlank() && !l.offlineOnly) TextButton(onClick={readerFeedback(l);
                     l.sheet = "alternatives"
                     l.findAlternatives(l.current)
@@ -1053,41 +1085,16 @@ private fun Reading(l: Library, landscape: Boolean, foreground:Boolean,tools:Boo
                             }
                         }
                     }
-                    if(!tools&&l.sheet.isEmpty()&&!l.readerShowStatusBar&&(l.readerShowTime||l.readerShowPageNumber))
-                        ReaderQuietIndicators(l,foreground,l.pos+1,images.size,fadeText,Modifier.align(Alignment.BottomCenter))
+                    if(!tools&&l.sheet.isEmpty()&&!l.readerShowStatusBar&&l.readerShowBottomInfo)
+                        ReaderBottomInfo501(l,foreground,readerScrolling,l.pos+1,images.size,fadeText==Color.Black,
+                            Triple(currentKey,decoded.size,decoded[currentKey]),Modifier.align(Alignment.BottomCenter)
+                                .windowInsetsPadding(WindowInsets.navigationBarsIgnoringVisibility))
                 }
             }
         },
     )
 }
 
-
-@Composable
-private fun ReaderQuietIndicators(l:Library,foreground:Boolean,page:Int,total:Int,ink:Color,modifier:Modifier){
-    var time by remember{mutableStateOf("")}
-    LaunchedEffect(l.readerShowTime,foreground){
-        if(l.readerShowTime&&foreground){
-            val formatter=android.text.format.DateFormat.getTimeFormat(l.host)
-            while(isActive){
-                val now=System.currentTimeMillis()
-                time=formatter.format(java.util.Date(now))
-                delay((60_000L-now%60_000L).coerceAtLeast(1L))
-            }
-        }
-    }
-    val chipBackground=if(ink==Color.Black)Color.White.copy(.16f)else Color.Black.copy(.16f)
-    val shadow=Shadow(if(ink==Color.Black)Color.White.copy(.75f)else Color.Black.copy(.75f),Offset(0f,1f),2f)
-    val style=androidx.compose.ui.text.TextStyle(color=ink,fontSize=12.sp,fontWeight=FontWeight.Medium,shadow=shadow)
-    val timeVisible=l.readerShowTime&&time.isNotBlank()
-    val pageVisible=l.readerShowPageNumber
-    Row(modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=10.dp),
-        horizontalArrangement=if(timeVisible&&pageVisible)Arrangement.SpaceBetween else Arrangement.Center,
-        verticalAlignment=Alignment.CenterVertically){
-        val chip=Modifier.clip(RoundedCornerShape(6.dp)).background(chipBackground).padding(horizontal=5.dp,vertical=2.dp)
-        if(timeVisible)Text(time,style=style,modifier=chip.testTag("reader-quiet-time"))
-        if(pageVisible)Text("$page/$total",style=style,modifier=chip.testTag("reader-quiet-page"))
-    }
-}
 
 private fun readerFeedback(l:Library){
     haptic(l)

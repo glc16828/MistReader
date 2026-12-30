@@ -14,7 +14,7 @@ import java.io.File
 
 class ReleaseUpdate50Test {
     private val payload="synthetic APK bytes, not an actual package".toByteArray()
-    private val version=ReleaseVersion50(5,1,0)
+    private val version=ReleaseVersion50(5,0,1)
     private val cert=releaseSha25650("test installed signing certificate".toByteArray())
     private val current=InstalledRelease50(StableUpdatePackage50,"5.0.0",23,setOf(cert))
     private val offer=ReleaseOffer50(version,stableUpdateAssetUrl50(version),payload.size.toLong(),releaseSha25650(payload))
@@ -42,7 +42,7 @@ class ReleaseUpdate50Test {
         assertTrue(ReleaseVersion50.parse("5.12.0")!!>ReleaseVersion50.parse("5.2.9")!!)
         assertNull(ReleaseVersion50.parse("5.0.0-preview"))
         assertNull(ReleaseVersion50.parse("99999999.0.0"))
-        assertNull(parseReleaseOffer50(release().toString(),current.copy(versionName="5.1.0",versionCode=24)))
+        assertNull(parseReleaseOffer50(release().toString(),current.copy(versionName="5.0.1",versionCode=24)))
         assertNull(parseReleaseOffer50(release().toString(),current.copy(versionName="6.0.0",versionCode=25)))
         reject{parseReleaseOffer50(release().toString(),current.copy(packageName="cn.mist.reader.next.preview"))}
     }

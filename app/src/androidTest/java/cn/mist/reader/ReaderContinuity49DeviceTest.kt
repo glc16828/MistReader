@@ -88,14 +88,13 @@ class ReaderContinuity49DeviceTest {
         ui.runOnIdle{assertEquals(1,ui.activity.lib.pos)}
     }
 
-    @Test fun quietTimeAndPageCountersAreIndependentAndDirectResumeSkipsDetails(){
+    @Test fun mergedBottomInfoShowsAllThreeCountersAndDirectResumeSkipsDetails(){
         ui.waitUntil(30_000){ui.activity.lib.ready}
         ui.runOnIdle{
             val l=ui.activity.lib
             l.changeReadingPreference("remindFavorite",false)
             l.changeReadingPreference("readerShowStatusBar",false)
-            l.changeReadingPreference("readerShowTime",true)
-            l.changeReadingPreference("readerShowPageNumber",true)
+            l.changeReadingPreference(ReaderBottomInfoKey501,true)
             changeReaderProfile(l){it.copy(mode=1)}
             val spot=Spot(fixture,Chapter("全一话"),0,2)
             l.go(Screen.Shelf)
@@ -107,11 +106,18 @@ class ReaderContinuity49DeviceTest {
         ui.onNodeWithTag("reader-artwork").performTouchInput{click(center)}
         ui.onNodeWithTag("reader-quiet-time").assertExists()
         ui.onNodeWithTag("reader-quiet-page").assertTextEquals("1/2")
-        ui.runOnIdle{ui.activity.lib.changeReadingPreference("readerShowTime",false)}
-        ui.onNodeWithTag("reader-quiet-time").assertDoesNotExist()
-        ui.onNodeWithTag("reader-quiet-page").assertExists()
+        ui.onNodeWithTag("reader-quiet-battery").assertExists()
+        // Chrome and merged footer never compete for space.
+        ui.onNodeWithTag("reader-artwork").performTouchInput{click(center)}
+        ui.onNodeWithTag("reader-bottom-info").assertDoesNotExist()
+        ui.onNodeWithTag("reader-artwork").performTouchInput{click(center)}
+        ui.onNodeWithTag("reader-bottom-info").assertExists()
+        ui.runOnIdle{ui.activity.lib.changeReadingPreference(ReaderBottomInfoKey501,false)}
+        ui.onNodeWithTag("reader-bottom-info").assertDoesNotExist()
+        ui.runOnIdle{ui.activity.lib.changeReadingPreference(ReaderBottomInfoKey501,true)}
+        ui.onNodeWithTag("reader-bottom-info").assertExists()
         ui.runOnIdle{ui.activity.lib.changeReadingPreference("readerShowStatusBar",true)}
-        ui.onNodeWithTag("reader-quiet-page").assertDoesNotExist()
+        ui.onNodeWithTag("reader-bottom-info").assertDoesNotExist()
         ui.runOnIdle{ui.activity.lib.back();assertEquals(Screen.Shelf,ui.activity.lib.screen)}
     }
 }

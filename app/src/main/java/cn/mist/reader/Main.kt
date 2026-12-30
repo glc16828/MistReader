@@ -266,7 +266,7 @@ class Main : ComponentActivity() {
                 ReduceMotion provides reduced, FeedbackEnabled provides lib.touch,
                 LocalOverscrollConfiguration provides null,
             ) {
-                MaterialTheme(colorScheme = colors) { PanelOverlayHost { Root(lib) } }
+                MaterialTheme(colorScheme = colors) { PanelOverlayHost(glassEnabled=appearance.quality!=2) { Root(lib) } }
             }
         }
     }
