@@ -205,11 +205,11 @@ internal fun ChapterCacheContent50(l:Library,modifier:Modifier=Modifier){
                     .testTag("cache-row-$index").padding(horizontal=8.dp,vertical=10.dp),
                     horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically){
                     Icon(if(chosen)Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
-                        if(chosen)"已选择"else"未选择",tint=if(chosen)accent else mute,modifier=Modifier.size(20.dp))
+                        if(chosen) "已选择" else "未选择",tint=if(chosen)accent else mute,modifier=Modifier.size(20.dp))
                     Column(Modifier.weight(1f)){
                         Text(chapter.name,color=ink,fontSize=14.sp,maxLines=2,overflow=TextOverflow.Ellipsis)
                         if(task!=null){
-                            Text(cacheStatus50(task.status)+if(task.total>0)" · ${task.completed}/${task.total} 页"else"",
+                            Text(cacheStatus50(task.status)+(if(task.total>0) " · ${task.completed}/${task.total} 页" else ""),
                                 fontSize=11.sp,color=if(task.status=="失败")MaterialTheme.colorScheme.error else mute)
                             if(task.total>0)LinearProgressIndicator(progress={
                                 (task.completed.toFloat()/task.total).coerceIn(0f,1f)
