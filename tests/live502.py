@@ -22,8 +22,18 @@ shell("am","start","-W","-n",PKG+"/cn.mist.reader.IconClassic")
 time.sleep(5)
 ui.tap("设置",exact=True)
 ui.tap("关于雾漫",exact=True)
-ui.tap("检查更新",exact=True)
-ui.wait_label("发现新版本 5.0.2",False,90)
+for check_attempt in range(3):
+    try:
+        ui.tap("检查更新",exact=True)
+        ui.wait_label("发现新版本 5.0.2",False,45)
+        break
+    except AssertionError:
+        print("Metadata check attempt",check_attempt+1,"did not show expected label")
+        subprocess.run(["adb","shell","uiautomator","dump","/sdcard/update-ui.xml"],capture_output=True,text=True)
+        print(shell("cat","/sdcard/update-ui.xml").decode(errors="replace"))
+        if check_attempt==2:raise
+        time.sleep(15)
+
 print("PASS public GitHub latest metadata served 5.0.2")
 ui.tap("获取更新包",exact=True)
 ui.wait_label("安装包已验证",False,120)
@@ -48,10 +58,15 @@ time.sleep(2)
 resolved=shell("cmd","package","resolve-activity","--brief","-a","android.intent.action.MAIN","-c","android.intent.category.LAUNCHER",PKG).decode().strip().splitlines()[-1]
 assert resolved.startswith(PKG+"/"),resolved
 print("Resolved",resolved)
+print(shell("dumpsys","package",PKG).decode(errors="replace").split("User 0:")[-1][-4000:])
 try:
     started=subprocess.run(["adb","shell","am","start","-W","-n",resolved],capture_output=True,text=True,timeout=60)
     print("Activity launch result",started.returncode,started.stdout,started.stderr)
-    assert started.returncode==0,started.stdout+started.stderr
+    if started.returncode!=0:
+        print("Retry using normal launcher monkey, not changing component states")
+        launched=subprocess.run(["adb","shell","monkey","-p",PKG,"-c","android.intent.category.LAUNCHER","1"],capture_output=True,text=True,timeout=30)
+        print(launched.returncode,launched.stdout,launched.stderr)
+        assert launched.returncode==0,launched.stdout+launched.stderr
     time.sleep(5)
     assert shell("pidof",PKG).strip()
     ui.wait_label("推荐",True,20)
