@@ -64,7 +64,7 @@ class SmartSwitch502DeviceTest {
                 s.onActivity{h->
                     val l=h.lib
                     l.current=original;l.chapters=listOf(oldChapter);l.pages=listOf(oldPath)
-                    l.part=0;l.pos=0;l.scrollOffset=0;l.requestId++;l.readerWindowRevision++
+                    l.part=0;l.pos=0;l.scrollOffset=0;l.requestId++
                     l.screen=Screen.Reader
                     l.readerPageTerminalFailure(l.requestId,original.id,oldPath,IOException("fixture endpoint unavailable"))
                 }
