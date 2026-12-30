@@ -81,7 +81,7 @@ class PanelGesture47DeviceTest {
         }
         ui.onNodeWithContentDescription("切换推荐图源").performClick()
         val initial = ui.onNodeWithTag("glass-menu-surface").getUnclippedBoundsInRoot()
-        assertTrue(initial.height<=292.dp)
+        assertTrue((initial.bottom-initial.top)<=292.dp)
         assertTrue(ui.fullRow("测试图源 0", "recommendation-picker-list"))
         assertTrue(!ui.fullRow("测试图源 39", "recommendation-picker-list"))
         ui.reachByTouch("测试图源 39", "recommendation-picker-list", true)
@@ -118,7 +118,7 @@ class PanelGesture47DeviceTest {
         }
         ui.onNodeWithContentDescription("分类").performClick()
         val initial = ui.onNodeWithTag("glass-menu-surface").getUnclippedBoundsInRoot()
-        assertTrue(initial.height<=292.dp)
+        assertTrue((initial.bottom-initial.top)<=292.dp)
         assertTrue(!ui.fullRow("测试分组 34", "source-category-list"))
         ui.reachByTouch("测试分组 34", "source-category-list", true)
         repeat(2) { ui.swipeList("source-category-list", true) }

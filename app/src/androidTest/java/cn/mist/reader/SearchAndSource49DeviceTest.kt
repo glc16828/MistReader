@@ -85,7 +85,8 @@ class SearchHistory49DeviceTest {
             ui.onNodeWithContentDescription("搜索").performClick()
             val field=ui.onNodeWithTag("manga-search-field")
             field.assertIsFocused()
-            field.performTextInput(ordinary).performImeAction()
+            field.performTextInput(ordinary)
+            field.performImeAction()
             ui.waitUntil(10_000){ui.activity.lib.pending==0}
             ui.runOnIdle{
                 assertEquals(listOf(ordinary),ui.activity.lib.searchHistory49)
