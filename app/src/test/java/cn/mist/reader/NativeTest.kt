@@ -156,14 +156,25 @@ class NativeTest {
         ui.onNodeWithText("失败图源测试").performClick()
         ui.onNodeWithText("打开原网站").assertDoesNotExist()
         ui.runOnIdle { assertNull(org.robolectric.Shadows.shadowOf(ui.activity).nextStartedActivity) }
-        ui.onNodeWithContentDescription("规则与诊断").performClick()
+        ui.runOnIdle { assertEquals(Screen.SourceBrowse,ui.activity.lib.screen) }
+        ui.onNodeWithContentDescription("图源诊断").performClick()
+        ui.onNodeWithText("导出诊断").assertExists()
+        ui.onNodeWithText("刷新诊断").assertExists()
+        ui.onNodeWithText("制源调试器").assertDoesNotExist()
+        ui.onNodeWithContentDescription("关闭窗口").performClick()
+        // Advanced rule debugging remains available under deliberate rule editing,
+        // not in the compact user-facing diagnostics menu.
+        ui.onNodeWithContentDescription("更多").performClick()
+        ui.onNodeWithText("编辑图源").performClick()
+        ui.onNodeWithText("编辑原生规则").performScrollTo().performClick()
         ui.onNodeWithText("制源调试器").assertExists().performScrollTo().performClick()
         ui.onNodeWithText("开始分步调试").assertExists()
         ui.onNodeWithText("搜索",substring=false).assertExists()
         ui.onNodeWithText("画页",substring=false).assertExists()
         ui.onNodeWithText("推荐",substring=false).assertExists()
         ui.onNodeWithContentDescription("关闭").performClick()
-        ui.onNodeWithContentDescription("关闭").performClick()
+        ui.onNodeWithContentDescription("返回").performClick()
+        ui.runOnIdle { assertEquals(Screen.Sources,ui.activity.lib.screen) }
         ui.runOnIdle { ui.activity.lib.persistSources(emptyList()) }
         ui.waitUntil(12000){!ui.activity.lib.sourcesSaving}
     }
@@ -271,7 +282,7 @@ class NativeTest {
         ui.onNodeWithContentDescription("导入图源").performClick()
         ui.onNodeWithText("链接导入").assertExists().performClick()
         ui.onNodeWithText("链接导入").assertExists()
-        ui.onNodeWithContentDescription("关闭").performClick()
+        ui.onNodeWithContentDescription("关闭窗口").performClick()
         ui.runOnIdle { ui.activity.lib.back() }
         ui.onNodeWithText("设置").performClick()
         ui.onNodeWithText("属于你的雾漫").assertDoesNotExist()
