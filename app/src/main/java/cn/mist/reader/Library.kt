@@ -297,6 +297,10 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         private set
     private var cacheCleanupJob501:Job?=null
     private var committedCacheCleanup501=pendingCacheCleanup501
+    internal var pendingLocalCleanup502 by mutableStateOf(
+        prefs.getStringSet("pendingLocalCleanup502",emptySet()).orEmpty().filter(::validLocalCopyId502).toSet())
+        private set
+    private var localCleanupJob502:Job?=null
     internal var cacheIntegrity501 by mutableStateOf<Map<String,Boolean>>(emptyMap())
         private set
     private val cachedDecodeFailures501=mutableMapOf<String,MutableSet<Int>>()
@@ -2467,10 +2471,6 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     }
 
     /** Only used by the dedicated, confirmed delete-local-copy action. */
-    internal var pendingLocalCleanup502 by mutableStateOf(
-        prefs.getStringSet("pendingLocalCleanup502",emptySet()).orEmpty().filter(::validLocalCopyId502).toSet())
-        private set
-    private var localCleanupJob502:Job?=null
     internal fun retryLocalCleanup502(){
         if(shelfMutationBusy501||!ready||pendingLocalCleanup502.isEmpty()||localCleanupJob502?.isActive==true)return
         localCleanupJob502=scope.launch{cleanupLocalCopies502()}
