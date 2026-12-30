@@ -17,11 +17,21 @@
 - **离线**：本地漫画、主动缓存与临时缓存独立管理；可恢复缓存任务，支持本机备份和恢复。
 - **外观**：液态玻璃 Dock、封面取色、深浅色及纯黑模式、八款动物图标；触感、玻璃和动态效果可调。
 
-<!-- showcase502 -->
+## 界面预览
+
+以下为 Android 15（API 35）模拟器上实际正式签名版雾漫 5.0.2 的运行截图，使用仓库 AI 原创示例和合成测试图源。推荐展示未启用在线来源时的真实空态；不展示真实用户数据或第三方漫画内容。
+
+| 推荐空态 | 收藏 | 作品详情 |
+| :---: | :---: | :---: |
+| <img src="docs/showcase/5.0.2/01-recommendation.png" width="230" alt="推荐空态" /> | <img src="docs/showcase/5.0.2/02-shelf.png" width="230" alt="收藏" /> | <img src="docs/showcase/5.0.2/03-detail.png" width="230" alt="作品详情" /> |
+
+| 图源 | 设置 | 深色模式 |
+| :---: | :---: | :---: |
+| <img src="docs/showcase/5.0.2/05-sources.png" width="230" alt="图源" /> | <img src="docs/showcase/5.0.2/06-settings.png" width="230" alt="设置" /> | <img src="docs/showcase/5.0.2/07-dark.png" width="230" alt="深色模式" /> |
 
 ## 安装与更新
 
-从 [GitHub Releases](https://github.com/glc16828/MistReader/releases/latest) 下载 `MistReader-X.Y.Z.apk`，安装时由 Android 系统确认。同包名、同签名的用户可在「设置 → 关于雾漫 → 检查更新」升级，无须卸载；建议先备份重要数据。自动检查更新可关闭，第一次进入 5.0.2 不检查，随后正式签名前台应用最多每天检查一次，只请求 GitHub Release 元数据，不自动下载或安装。签名、包名、版本、附件摘要和大小不符时拒绝安装。详见 [更新规范](docs/update-5.0.md)。
+从 [GitHub Releases](https://github.com/glc16828/MistReader/releases/latest) 下载 `MistReader-X.Y.Z.apk`，安装时由 Android 系统确认。同包名、同签名的用户可在「设置 → 关于雾漫 → 检查更新」升级，无须卸载；建议先备份重要数据。自动检查更新可关闭，第一次进入 5.0.2 不检查，随后正式签名前台应用最多每天检查一次，只请求 GitHub Release 元数据，不自动下载或安装。签名、包名、版本、附件摘要和大小不符时拒绝安装。详见 [更新规范](docs/update-5.0.md) 与 [5.0.2 验证记录](docs/release-5.0.2.md)。
 
 ## 开始使用
 
