@@ -1,4 +1,4 @@
-@file:OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@file:OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 
 package cn.mist.reader
 
@@ -446,7 +446,6 @@ private fun ReaderChapterSheet(l: Library, dismiss: () -> Unit) {
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun Reader(l: Library) {
     // The reader session owns chrome visibility, not a page request/chapter/layout.
