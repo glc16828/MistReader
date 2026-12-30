@@ -100,4 +100,4 @@ launch new-restart IconDawn 25 5.0.2
 # The real, restarted signed build also renders the seeded source and favorite.
 # The fixture files are verified separately by digest; no UI click changes
 # the original viewport before comparing the persisted resume record.
-python "$work/verify_signed501_ui.py" | tee "$report_dir/new-ui.txt"
+python "$work/verify_signed502_ui.py" | tee "$report_dir/new-ui.txt"
