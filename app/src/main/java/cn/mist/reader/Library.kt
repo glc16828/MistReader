@@ -304,6 +304,10 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
     internal var cacheIntegrity501 by mutableStateOf<Map<String,Boolean>>(emptyMap())
         private set
     private val cachedDecodeFailures501=mutableMapOf<String,MutableSet<Int>>()
+    private val visibleCacheChecks502=Semaphore(2)
+    private val cacheStamps502=object:LinkedHashMap<String,CacheStamp502>(64,.75f,true){
+        override fun removeEldestEntry(eldest:MutableMap.MutableEntry<String,CacheStamp502>?)=size>512
+    }
     // Deterministic instrumentation seams for the real cache worker and index
     // transaction. Production defaults always use the native engine and disk.
     internal var cacheCatalogOverride501:(suspend (Provider,Book)->Pair<Book,List<Chapter>>)?=null
@@ -3761,6 +3765,16 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         return usable
     }
 
+    internal suspend fun checkVisibleCacheRecord502(row:Saved)=visibleCacheChecks502.withPermit{
+        // Only visible list rows get a lightweight metadata fingerprint.
+        // A repeated visit with unchanged files does not decode every page.
+        val stamp=withContext(Dispatchers.IO){cacheFileStamp502(files,row)}
+        if(cacheIntegrity501[row.folder]==null||cacheStamps502[row.folder]!=stamp){
+            checkCacheRecord501(row,deep=true)
+            if(saved.any{it==row})cacheStamps502[row.folder]=stamp
+        }
+    }
+
     internal suspend fun checkCacheRecords501(rows:List<Saved>,all:Boolean=true){
         // Scan once on entering/checking a cache view. With newly added rows
         // only the unknown records need checking; completion already verified.
@@ -3843,7 +3857,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
         if(cleaned.isNotEmpty()){
             pendingCacheCleanup501=pendingCacheCleanup501-cleaned
             cacheIntegrity501=cacheIntegrity501-cleaned
-            cleaned.forEach{cachedDecodeFailures501.remove(it)}
+            cleaned.forEach{cachedDecodeFailures501.remove(it);cacheStamps502.remove(it)}
             saveQueue()
         }
     }
@@ -3915,6 +3929,7 @@ class Library(val host: Main, val scope: CoroutineScope, private val allowStartu
                 pendingCacheCleanup501=after.pendingCleanup
                 committedCacheCleanup501=after.pendingCleanup
                 cacheIntegrity501=cacheIntegrity501-removedSaved.map{it.folder}.toSet()
+                removedSaved.forEach{cacheStamps502.remove(it.folder)}
                 compactProgress50();flushHistory()
                 scheduleBackup()
                 cleanupOrphans501()

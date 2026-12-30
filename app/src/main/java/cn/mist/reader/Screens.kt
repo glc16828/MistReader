@@ -1176,8 +1176,7 @@ fun Downloads(l: Library) {
                 }
                 items(l.saved,key={it.folder}){saved->
                     LaunchedEffect(saved,checking){
-                        if(!checking&&l.cacheIntegrity501[saved.folder]==null)
-                            l.checkCacheRecord501(saved,deep=true)
+                        if(!checking)l.checkVisibleCacheRecord502(saved)
                     }
                     Glass(Modifier.fillMaxWidth(),radius=22.dp,panel=true){
                     Row(Modifier.fillMaxWidth().clickable{l.openDownloaded(saved)}.padding(14.dp),
@@ -1478,5 +1477,9 @@ fun Root(l: Library) {
             })
     }
     Dialogs(l)
+    if(l.restoreMutationBusy502)CenteredGlassDialog50("正在恢复备份",{},showClose=false){
+        Text("正在合并图源及个人记录，完成后即可继续操作。")
+        LinearProgressIndicator(Modifier.fillMaxWidth())
+    }
 }
 

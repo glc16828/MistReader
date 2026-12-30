@@ -64,3 +64,19 @@ internal data class SmartReaderFixture502(
     val pages:(Provider,Book,Chapter)->List<String>,
     val image:(String)->ByteArray
 )
+
+
+internal data class CacheStamp502(val pageCount:Int,val metadataHash:Long)
+/** File sizes/mtimes are cheap invalidation evidence, not decode proof.
+ * Same-length same-mtime corruption still requires an explicit deep check. */
+internal fun cacheFileStamp502(root:File,row:Saved):CacheStamp502 {
+    val dir=readCacheDir501(root,row.folder)
+    if(dir==null||!validCachePageCount501(row.count))return CacheStamp502(row.count,-1)
+    var hash=dir.lastModified()
+    for(index in 0 until row.count){
+        val file=cachePageFile501(dir,index)
+        hash=hash*31+(file?.lastModified()?:-1L)
+        hash=hash*31+(file?.length()?:-1L)
+    }
+    return CacheStamp502(row.count,hash)
+}

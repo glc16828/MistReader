@@ -80,6 +80,22 @@ class Maintenance502Test {
         }finally{dir.deleteRecursively();outside.deleteRecursively()}
     }
 
+    @Test fun cacheMetadataFingerprintChangesWhenVisibleFileChanges(){
+        val root=Files.createTempDirectory("mist502-stamp").toFile()
+        try{
+            val folder="00000000-0000-0000-0000-000000000502"
+            val dir=File(root,folder).apply{mkdir()}
+            val file=File(dir,"0").apply{writeText("a")}
+            val row=Saved(Book("book","fixture"),Chapter("chapter"),folder,1,1L,0)
+            val first=cacheFileStamp502(root,row)
+            assertEquals(first,cacheFileStamp502(root,row))
+            file.writeText("different length")
+            assertNotEquals(first,cacheFileStamp502(root,row))
+            file.delete()
+            assertNotEquals(first,cacheFileStamp502(root,row))
+        }finally{root.deleteRecursively()}
+    }
+
     @Test fun automaticMetadataCheckAtMostDaily(){
         val now=1_800_000_000_000L
         assertTrue(automaticCheckDue502(now,0))
